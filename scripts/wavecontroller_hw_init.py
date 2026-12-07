@@ -7,12 +7,16 @@ Clipguard, and LED colors to Elgato Wave hardware before GDM login.
 """
 
 import os
+import re
 import sys
 import glob
 import json
+import shutil
 import struct
 import ctypes
 import ctypes.util
+import argparse
+import subprocess
 
 # USB Protocol Constants
 BREQUEST_READ = 0x85
@@ -153,11 +157,211 @@ def init_libusb():
     except Exception:
         return None, None
 
-def apply_hardware_settings():
+ALSA_WAVE_USBIDS = {
+    "0fd9:007d": {"name": "Wave XLR", "gain_max_db": 75.0},
+    "0fd9:00b6": {"name": "Wave XLR MK2", "gain_max_db": 75.0},
+    "0fd9:0070": {"name": "Wave:3", "gain_max_db": 40.0},
+    "0fd9:0088": {"name": "Wave:1", "gain_max_db": 40.0},
+}
+
+
+def find_wave_alsa_cards(asound_root: str = "/proc/asound") -> list:
+    """Finds attached Elgato Wave ALSA cards by reading /proc/asound/card*/usbid."""
+    cards = []
+    for usbid_path in sorted(glob.glob(os.path.join(asound_root, "card*", "usbid"))):
+        card_dir = os.path.basename(os.path.dirname(usbid_path))
+        if not card_dir.startswith("card"):
+            continue
+        card_num = card_dir[4:]
+        if not card_num.isdigit():
+            continue
+        try:
+            with open(usbid_path, "r", encoding="utf-8") as f:
+                usbid = f.read().strip().lower()
+        except Exception:
+            continue
+        if usbid in ALSA_WAVE_USBIDS:
+            cards.append((card_num, usbid, ALSA_WAVE_USBIDS[usbid]))
+    return cards
+
+
+def compute_alsa_step(
+    target_db: float,
+    target_fraction: float,
+    raw_min: int,
+    raw_max: int,
+    db_min=None,
+    db_max=None,
+) -> int:
+    """Maps a target dB (or 0..1 fraction fallback) into an ALSA integer control step."""
+    if raw_max <= raw_min:
+        return raw_min
+    if db_min is not None and db_max is not None and db_max > db_min:
+        ratio = (target_db - db_min) / (db_max - db_min)
+    else:
+        ratio = target_fraction
+    ratio = max(0.0, min(1.0, float(ratio)))
+    return int(round(raw_min + ratio * (raw_max - raw_min)))
+
+
+def parse_amixer_cget(cget_output: str) -> dict:
+    """Parses min/max/values/dBminmax metadata from `amixer cget` output."""
+    meta = {"values": 1, "min": None, "max": None, "db_min": None, "db_max": None}
+    m_vals = re.search(r"\bvalues=(\d+)", cget_output)
+    if m_vals:
+        meta["values"] = max(1, int(m_vals.group(1)))
+    m_range = re.search(r"\bmin=(-?\d+),max=(-?\d+)", cget_output)
+    if m_range:
+        meta["min"] = int(m_range.group(1))
+        meta["max"] = int(m_range.group(2))
+    m_db = re.search(r"dBminmax-min=(-?\d+(?:\.\d+)?)dB,max=(-?\d+(?:\.\d+)?)dB", cget_output)
+    if m_db:
+        meta["db_min"] = float(m_db.group(1))
+        meta["db_max"] = float(m_db.group(2))
+    return meta
+
+
+def sync_alsa_mixer(gain_db: float, hp_pct: int, asound_root: str = "/proc/asound") -> int:
+    """
+    Synchronizes Linux ALSA UAC2 mixer controls for attached Elgato Wave cards
+    to match the user's saved gain (dB) and headphone volume (%).
+
+    Prevents snd-usb-audio's kernel ALSA cache and /var/lib/alsa/asound.state
+    from holding 100% (+75 dB gain / 0 dB HP), which causes 90-alsa-restore.rules
+    and alsa-restore.service to blast the hardware preamp to +75 dB on boot.
+    """
+    amixer = shutil.which("amixer") or ("/usr/bin/amixer" if os.path.isfile("/usr/bin/amixer") else None)
+    if not amixer:
+        return 0
+
+    clamped_hp = max(0, min(100, int(hp_pct)))
+    hp_db = (clamped_hp / 100.0 * 60.0) - 60.0
+    cards_synced = 0
+
+    for card_num, _usbid, meta in find_wave_alsa_cards(asound_root=asound_root):
+        gain_max_db = float(meta["gain_max_db"])
+        clamped_gain = max(0.0, min(gain_max_db, float(gain_db)))
+        try:
+            controls_out = subprocess.check_output(
+                [amixer, "-c", card_num, "controls"],
+                text=True,
+                stderr=subprocess.DEVNULL,
+                timeout=3,
+            )
+        except Exception as e:
+            print(
+                f"[WaveController Boot Init] Warning: Could not query ALSA controls for card {card_num}: {e}",
+                file=sys.stderr,
+            )
+            continue
+
+        card_updated = False
+        for line in controls_out.splitlines():
+            m = re.match(r"numid=(\d+),iface=MIXER,name='([^']+)'", line.strip())
+            if not m:
+                continue
+            numid, ctl_name = m.group(1), m.group(2)
+            ctl_low = ctl_name.lower()
+
+            try:
+                cget_out = subprocess.check_output(
+                    [amixer, "-c", card_num, "cget", f"numid={numid}"],
+                    text=True,
+                    stderr=subprocess.DEVNULL,
+                    timeout=3,
+                )
+            except Exception:
+                continue
+
+            info = parse_amixer_cget(cget_out)
+            val_count = info["values"]
+
+            if "capture volume" in ctl_low and info["min"] is not None and info["max"] is not None:
+                step = compute_alsa_step(
+                    target_db=clamped_gain,
+                    target_fraction=(clamped_gain / gain_max_db) if gain_max_db > 0 else 0.0,
+                    raw_min=info["min"],
+                    raw_max=info["max"],
+                    db_min=info["db_min"],
+                    db_max=info["db_max"],
+                )
+                val_arg = ",".join([str(step)] * val_count)
+                subprocess.run(
+                    [amixer, "-c", card_num, "-q", "cset", f"numid={numid}", "--", val_arg],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=3,
+                )
+                card_updated = True
+            elif "playback volume" in ctl_low and info["min"] is not None and info["max"] is not None:
+                step = compute_alsa_step(
+                    target_db=hp_db,
+                    target_fraction=clamped_hp / 100.0,
+                    raw_min=info["min"],
+                    raw_max=info["max"],
+                    db_min=info["db_min"],
+                    db_max=info["db_max"],
+                )
+                val_arg = ",".join([str(step)] * val_count)
+                subprocess.run(
+                    [amixer, "-c", card_num, "-q", "cset", f"numid={numid}", "--", val_arg],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=3,
+                )
+                card_updated = True
+            elif "capture switch" in ctl_low or "playback switch" in ctl_low:
+                val_arg = ",".join(["on"] * val_count)
+                subprocess.run(
+                    [amixer, "-c", card_num, "-q", "cset", f"numid={numid}", "--", val_arg],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=3,
+                )
+                card_updated = True
+
+        if card_updated:
+            cards_synced += 1
+            print(
+                f"[WaveController Boot Init] Synced ALSA card {card_num} ({meta['name']}) -> "
+                f"Gain: {clamped_gain:.1f}dB, HP Vol: {clamped_hp}%"
+            )
+
+    return cards_synced
+
+
+def persist_alsa_state() -> bool:
+    """Persists current ALSA mixer state to /var/lib/alsa/asound.state via alsactl."""
+    alsactl = shutil.which("alsactl") or ("/usr/sbin/alsactl" if os.path.isfile("/usr/sbin/alsactl") else None)
+    if not alsactl:
+        return False
+    try:
+        os.makedirs("/run/alsa", exist_ok=True)
+    except Exception:
+        pass
+    try:
+        res = subprocess.run(
+            [alsactl, "-E", "HOME=/run/alsa", "-E", "XDG_RUNTIME_DIR=/run/alsa/runtime", "store"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=5,
+        )
+        if res.returncode == 0:
+            print("[WaveController Boot Init] Persisted safe ALSA state to /var/lib/alsa/asound.state")
+            return True
+        if res.stderr.strip():
+            print(f"[WaveController Boot Init] Warning: alsactl store failed: {res.stderr.strip()}", file=sys.stderr)
+    except Exception as e:
+        print(f"[WaveController Boot Init] Warning: alsactl store error: {e}", file=sys.stderr)
+    return False
+
+
+def apply_hardware_settings(sync_alsa_only: bool = False, persist_alsa: bool = False):
     hw_settings = find_saved_config()
     gain_db = float(hw_settings.get("gain_db", 30))
     hp_pct = int(hw_settings.get("headphone_volume", 50))
-    phantom = bool(hw_settings.get("phantom_power", True))
+    phantom = bool(hw_settings.get("phantom_power", False))
     clipguard = bool(hw_settings.get("clipguard", True))
     low_cut_str = str(hw_settings.get("low_cut", "80Hz"))
     low_z = bool(hw_settings.get("low_impedance", False))
@@ -168,6 +372,15 @@ def apply_hardware_settings():
         "mix": "#FF9500",
         "mute": "#FF0000"
     })
+
+    # Always synchronize ALSA UAC2 mixer controls first so snd-usb-audio's kernel cache
+    # matches the user's saved gain/HP levels before atomic USB DSP configuration.
+    cards_synced = sync_alsa_mixer(gain_db=gain_db, hp_pct=hp_pct)
+
+    if sync_alsa_only:
+        if persist_alsa and cards_synced > 0:
+            persist_alsa_state()
+        return cards_synced
 
     lib, ctx = init_libusb()
     if not lib or not ctx:
@@ -223,7 +436,7 @@ def apply_hardware_settings():
 
             # 2. Apply Preamp Gain
             clamped_gain = max(0.0, min(prof["gain_max_db"], gain_db))
-            raw_gain = int((clamped_gain / prof["gain_max_db"]) * prof["gain_raw_max"])
+            raw_gain = int(round((clamped_gain / prof["gain_max_db"]) * prof["gain_raw_max"]))
             struct.pack_into("<H", cfg, prof["off_gain"], raw_gain)
 
             # 3. Apply Hardware Mute Byte (0x00 = Unmuted)
@@ -247,7 +460,7 @@ def apply_hardware_settings():
             if prof.get("off_hp_vol") is not None:
                 clamped_hp = max(0, min(100, hp_pct))
                 db = (clamped_hp / 100.0 * 60.0) - 60.0
-                raw_hp = int(db * prof["hp_scale"])
+                raw_hp = int(round(db * prof["hp_scale"]))
                 struct.pack_into(prof["hp_fmt"], cfg, prof["off_hp_vol"], raw_hp)
 
             # 8. Apply Monitor Mix (0% Mic to 100% PC)
@@ -304,7 +517,10 @@ def apply_hardware_settings():
                 )
                 continue
             devices_configured += 1
-            print(f"[WaveController Boot Init] Successfully initialized {prof['name']} -> Gain: {gain_db}dB, HP Vol: {hp_pct}%, 48V: {phantom}")
+            print(
+                f"[WaveController Boot Init] Successfully initialized {prof['name']} -> "
+                f"Gain: {gain_db}dB, HP Vol: {hp_pct}%, Mix: {monitor_mix_pct}%, 48V: {phantom}"
+            )
         except Exception as e:
             print(f"[WaveController Boot Init] Warning: Failed to configure {prof['name']}: {e}", file=sys.stderr)
         finally:
@@ -317,7 +533,27 @@ def apply_hardware_settings():
             except Exception:
                 pass
 
+    if persist_alsa and (cards_synced > 0 or devices_configured > 0):
+        persist_alsa_state()
+
     return devices_configured
 
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="WaveController Elgato Wave hardware boot pre-initialization helper")
+    parser.add_argument(
+        "--sync-alsa-only",
+        action="store_true",
+        help="Only synchronize ALSA UAC2 mixer controls without opening libusb.",
+    )
+    parser.add_argument(
+        "--persist-alsa-state",
+        action="store_true",
+        help="Persist ALSA mixer state to /var/lib/alsa/asound.state after syncing.",
+    )
+    args = parser.parse_args(argv)
+    apply_hardware_settings(sync_alsa_only=args.sync_alsa_only, persist_alsa=args.persist_alsa_state)
+
+
 if __name__ == "__main__":
-    apply_hardware_settings()
+    main()

@@ -22,6 +22,7 @@ ICON_PNG_DIR="${HOME}/.local/share/icons/hicolor/512x512/apps"
 ICON_SVG_DIR="${HOME}/.local/share/icons/hicolor/scalable/apps"
 SYSTEMD_USER_DIR="${HOME}/.config/systemd/user"
 WIREPLUMBER_CONF_DIR="${HOME}/.config/wireplumber/wireplumber.conf.d"
+WIREPLUMBER_SCRIPTS_DIR="${HOME}/.local/share/wireplumber/scripts/linking"
 CONFIG_DIR="${HOME}/.config/WaveController"
 AUTOSTART_DIR="${HOME}/.config/autostart"
 
@@ -87,7 +88,11 @@ show_help() {
     echo -e "  - Application:    ${INSTALL_DIR}"
     echo -e "  - CLI Launcher:   ${BIN_DIR}/wavecontroller"
     echo -e "  - Systemd Unit:   ${SYSTEMD_USER_DIR}/wavecontroller.service"
+    echo -e "  - Boot Service:   /etc/systemd/system/wavecontroller-boot.service"
+    echo -e "  - HW Pre-Init:    /usr/local/bin/wavecontroller-hw-init (symlinked at /usr/bin/wavecontroller-hw-init)"
     echo -e "  - WirePlumber:    ${WIREPLUMBER_CONF_DIR}/51-wavecontroller-wave-xlr.conf"
+    echo -e "  - Route Guard:    ${WIREPLUMBER_CONF_DIR}/52-wavecontroller-routing.conf"
+    echo -e "  - Sys WirePlumber:/etc/wireplumber/wireplumber.conf.d/51-wavecontroller-wave-xlr.conf"
     echo -e "  - Desktop Entry:  ${DESKTOP_DIR}/com.oparada.WaveController.desktop"
     echo -e "  - Config State:   ${CONFIG_DIR}/config.json"
     echo ""
@@ -167,20 +172,32 @@ check_dependencies() {
     echo -e "${GREEN}[OK] All required system dependencies and Python libraries are available.${NC}"
 }
 
-# Install / Update Udev Rules & Boot Pre-Init Helper
+# Install / Update Udev Rules, Boot Pre-Init Helper & System Boot Service
 install_udev_rules() {
     ensure_repo_dir
-    echo -e "${BLUE}[2/6] Checking hardware USB permissions & boot pre-init helper (udev rules)...${NC}"
+    echo -e "${BLUE}[2/6] Checking hardware USB permissions, boot pre-init helper, and boot service...${NC}"
     local udev_file="${REPO_DIR}/data/99-elgato-wave.rules"
     local udev_dest="/etc/udev/rules.d/99-elgato-wave.rules"
     local init_script="${REPO_DIR}/scripts/wavecontroller_hw_init.py"
     local init_dest="/usr/local/bin/wavecontroller-hw-init"
+    local init_usr_link="/usr/bin/wavecontroller-hw-init"
+    local boot_service_src="${REPO_DIR}/data/wavecontroller-boot.service"
+    local boot_service_dest="/etc/systemd/system/wavecontroller-boot.service"
 
     if [ -f "${init_script}" ]; then
-        if [ ! -f "${init_dest}" ] || ! cmp -s "${init_script}" "${init_dest}"; then
+        if [ -L "${init_dest}" ] || [ ! -f "${init_dest}" ] || ! cmp -s "${init_script}" "${init_dest}"; then
             echo -e "${YELLOW}Installing WaveController hardware boot pre-init helper (sudo password required)...${NC}"
+            if [ -L "${init_dest}" ]; then
+                sudo rm -f "${init_dest}"
+            fi
             sudo cp "${init_script}" "${init_dest}"
             sudo chmod +x "${init_dest}"
+        fi
+
+        # Ensure /usr/bin/wavecontroller-hw-init resolves for udev rules & wavecontroller-boot.service
+        if [ ! -e "${init_usr_link}" ] || { [ -L "${init_usr_link}" ] && [ "$(readlink "${init_usr_link}" 2>/dev/null || true)" != "${init_dest}" ]; }; then
+            echo -e "${YELLOW}Linking ${init_usr_link} -> ${init_dest}...${NC}"
+            sudo ln -sf "${init_dest}" "${init_usr_link}"
         fi
     fi
 
@@ -189,8 +206,7 @@ install_udev_rules() {
             echo -e "${YELLOW}Installing Elgato Wave hardware udev rules...${NC}"
             sudo cp "${udev_file}" "${udev_dest}"
             sudo udevadm control --reload-rules
-            sudo udevadm trigger
-            echo -e "${GREEN}[OK] udev rules & boot pre-init helper installed and activated successfully.${NC}"
+            echo -e "${GREEN}[OK] udev rules & boot pre-init helper installed and reloaded.${NC}"
         else
             echo -e "${GREEN}[OK] Hardware udev rules are up to date.${NC}"
         fi
@@ -198,8 +214,40 @@ install_udev_rules() {
         echo -e "${YELLOW}Downloading latest udev rules from GitHub...${NC}"
         curl -fsSL https://raw.githubusercontent.com/oparada1988/WaveController/main/data/99-elgato-wave.rules | sudo tee "${udev_dest}" > /dev/null
         sudo udevadm control --reload-rules
-        sudo udevadm trigger
-        echo -e "${GREEN}[OK] udev rules installed and activated successfully.${NC}"
+        echo -e "${GREEN}[OK] udev rules installed and reloaded.${NC}"
+    fi
+
+    # Install & enable system-level boot pre-init service (runs after alsa-restore.service, before display-manager)
+    if command -v systemctl &>/dev/null; then
+        local boot_unit_changed=false
+        if [ -f "${boot_service_src}" ]; then
+            if [ -L "${boot_service_dest}" ] || [ ! -f "${boot_service_dest}" ] || ! cmp -s "${boot_service_src}" "${boot_service_dest}"; then
+                echo -e "${YELLOW}Installing wavecontroller-boot.service for early boot hardware restoration...${NC}"
+                if [ -L "${boot_service_dest}" ]; then
+                    sudo rm -f "${boot_service_dest}"
+                fi
+                sudo cp "${boot_service_src}" "${boot_service_dest}"
+                sudo chmod 644 "${boot_service_dest}"
+                boot_unit_changed=true
+            fi
+        else
+            echo -e "${YELLOW}Downloading wavecontroller-boot.service from GitHub...${NC}"
+            curl -fsSL https://raw.githubusercontent.com/oparada1988/WaveController/main/data/wavecontroller-boot.service | sudo tee "${boot_service_dest}" > /dev/null
+            sudo chmod 644 "${boot_service_dest}"
+            boot_unit_changed=true
+        fi
+
+        if [ "${boot_unit_changed}" = true ]; then
+            sudo systemctl daemon-reload
+            sudo systemctl enable wavecontroller-boot.service
+            echo -e "${GREEN}[OK] wavecontroller-boot.service installed and enabled.${NC}"
+        elif [ -f "${boot_service_dest}" ] && ! systemctl is-enabled wavecontroller-boot.service &>/dev/null; then
+            echo -e "${YELLOW}Enabling wavecontroller-boot.service...${NC}"
+            sudo systemctl enable wavecontroller-boot.service
+            echo -e "${GREEN}[OK] wavecontroller-boot.service enabled.${NC}"
+        else
+            echo -e "${GREEN}[OK] wavecontroller-boot.service is up to date and enabled.${NC}"
+        fi
     fi
 }
 
@@ -332,17 +380,87 @@ EOF
     fi
 }
 
-# Deploy WirePlumber Studio Audio Profile (anti-suspend, 48kHz clock pinning)
+# Deploy WirePlumber Studio Audio Profile (anti-suspend, soft-mixer isolation, 48kHz clock pinning)
 install_wireplumber_config() {
-    echo -e "${BLUE}[4/6] Installing WirePlumber studio audio configuration...${NC}"
+    echo -e "${BLUE}[4/6] Installing WirePlumber studio audio configuration (user + system-wide)...${NC}"
     mkdir -p "${WIREPLUMBER_CONF_DIR}"
-    local wp_conf="${REPO_DIR}/data/51-wavecontroller-wave-xlr.conf"
-    if [ -f "${wp_conf}" ]; then
-        cp "${wp_conf}" "${WIREPLUMBER_CONF_DIR}/51-wavecontroller-wave-xlr.conf"
-        echo -e "${GREEN}[OK] WirePlumber 48kHz clock-lock and anti-suspend profile installed.${NC}"
+    local wp_src=""
+    if [ -f "${REPO_DIR}/data/51-wavecontroller-wave-xlr.conf" ]; then
+        wp_src="${REPO_DIR}/data/51-wavecontroller-wave-xlr.conf"
     elif [ -f "${INSTALL_DIR}/data/51-wavecontroller-wave-xlr.conf" ]; then
-        cp "${INSTALL_DIR}/data/51-wavecontroller-wave-xlr.conf" "${WIREPLUMBER_CONF_DIR}/51-wavecontroller-wave-xlr.conf"
-        echo -e "${GREEN}[OK] WirePlumber 48kHz clock-lock and anti-suspend profile installed.${NC}"
+        wp_src="${INSTALL_DIR}/data/51-wavecontroller-wave-xlr.conf"
+    fi
+
+    local user_wp_dest="${WIREPLUMBER_CONF_DIR}/51-wavecontroller-wave-xlr.conf"
+    local sys_wp_dir="/etc/wireplumber/wireplumber.conf.d"
+    local sys_wp_dest="${sys_wp_dir}/51-wavecontroller-wave-xlr.conf"
+    local route_conf_src=""
+    local route_lua_src=""
+    if [ -f "${REPO_DIR}/data/52-wavecontroller-routing.conf" ]; then
+        route_conf_src="${REPO_DIR}/data/52-wavecontroller-routing.conf"
+    elif [ -f "${INSTALL_DIR}/data/52-wavecontroller-routing.conf" ]; then
+        route_conf_src="${INSTALL_DIR}/data/52-wavecontroller-routing.conf"
+    fi
+    if [ -f "${REPO_DIR}/data/wireplumber/wavecontroller-route-guard.lua" ]; then
+        route_lua_src="${REPO_DIR}/data/wireplumber/wavecontroller-route-guard.lua"
+    elif [ -f "${INSTALL_DIR}/data/wireplumber/wavecontroller-route-guard.lua" ]; then
+        route_lua_src="${INSTALL_DIR}/data/wireplumber/wavecontroller-route-guard.lua"
+    fi
+    local user_route_conf_dest="${WIREPLUMBER_CONF_DIR}/52-wavecontroller-routing.conf"
+    local user_route_lua_dest="${WIREPLUMBER_SCRIPTS_DIR}/wavecontroller-route-guard.lua"
+    local wp_changed=false
+
+    if [ -n "${route_conf_src}" ] && [ -n "${route_lua_src}" ]; then
+        mkdir -p "${WIREPLUMBER_SCRIPTS_DIR}"
+        if [ ! -f "${user_route_lua_dest}" ] || ! cmp -s "${route_lua_src}" "${user_route_lua_dest}"; then
+            cp "${route_lua_src}" "${user_route_lua_dest}"
+            wp_changed=true
+        fi
+        if [ ! -f "${user_route_conf_dest}" ] || ! cmp -s "${route_conf_src}" "${user_route_conf_dest}"; then
+            cp "${route_conf_src}" "${user_route_conf_dest}"
+            wp_changed=true
+        fi
+        echo -e "${GREEN}[OK] WirePlumber proactive route guard installed.${NC}"
+    fi
+
+    if [ -n "${wp_src}" ]; then
+        if [ ! -f "${user_wp_dest}" ] || ! cmp -s "${wp_src}" "${user_wp_dest}"; then
+            cp "${wp_src}" "${user_wp_dest}"
+            wp_changed=true
+        fi
+        # Install system-wide so GDM greeter and all sessions apply soft-mixer isolation on boot
+        if [ ! -f "${sys_wp_dest}" ] || ! cmp -s "${wp_src}" "${sys_wp_dest}"; then
+            echo -e "${YELLOW}Installing system-wide WirePlumber profile to ${sys_wp_dest} (for GDM & all sessions)...${NC}"
+            sudo mkdir -p "${sys_wp_dir}"
+            sudo cp "${wp_src}" "${sys_wp_dest}"
+            sudo chmod 644 "${sys_wp_dest}"
+            wp_changed=true
+        fi
+        echo -e "${GREEN}[OK] WirePlumber studio & soft-mixer isolation profile installed.${NC}"
+
+        # Reload WirePlumber before scrubbing ALSA state so soft-mixer isolation is active immediately
+        local wc_was_active=false
+        if [ "${wp_changed}" = true ] && command -v systemctl &>/dev/null; then
+            if systemctl --user is-active wireplumber.service &>/dev/null; then
+                if systemctl --user is-active wavecontroller.service &>/dev/null; then
+                    wc_was_active=true
+                fi
+                echo -e "${YELLOW}Reloading WirePlumber to activate Wave soft-mixer isolation...${NC}"
+                systemctl --user restart wireplumber.service || true
+                sleep 1.5
+            fi
+        fi
+
+        # Sync live ALSA UAC2 mixer controls & scrub /var/lib/alsa/asound.state to saved gain/HP
+        if [ -x "/usr/bin/wavecontroller-hw-init" ]; then
+            echo -e "${YELLOW}Syncing ALSA mixer state & persisting safe boot levels...${NC}"
+            sudo /usr/bin/wavecontroller-hw-init --sync-alsa-only --persist-alsa-state || true
+        fi
+
+        # Restart WaveController daemon after WirePlumber & ALSA sync so exact USB DSP config is applied last
+        if [ "${wc_was_active}" = true ]; then
+            systemctl --user restart wavecontroller.service || true
+        fi
     fi
 }
 
@@ -442,8 +560,25 @@ uninstall_app() {
     # 2. Remove files
     rm -rf "${INSTALL_DIR}"
     rm -f "${BIN_DIR}/wavecontroller"
+    if [ -f "/etc/systemd/system/wavecontroller-boot.service" ]; then
+        sudo systemctl disable wavecontroller-boot.service 2>/dev/null || true
+        sudo rm -f "/etc/systemd/system/wavecontroller-boot.service" 2>/dev/null || true
+        sudo systemctl daemon-reload 2>/dev/null || true
+    fi
+    if [ -L "/usr/bin/wavecontroller-hw-init" ]; then
+        sudo rm -f "/usr/bin/wavecontroller-hw-init" 2>/dev/null || true
+    fi
     sudo rm -f "/usr/local/bin/wavecontroller-hw-init" 2>/dev/null || true
+    if [ -f "/etc/udev/rules.d/99-elgato-wave.rules" ]; then
+        sudo rm -f "/etc/udev/rules.d/99-elgato-wave.rules" 2>/dev/null || true
+        sudo udevadm control --reload-rules 2>/dev/null || true
+    fi
     rm -f "${WIREPLUMBER_CONF_DIR}/51-wavecontroller-wave-xlr.conf"
+    rm -f "${WIREPLUMBER_CONF_DIR}/52-wavecontroller-routing.conf"
+    rm -f "${WIREPLUMBER_SCRIPTS_DIR}/wavecontroller-route-guard.lua"
+    if [ -f "/etc/wireplumber/wireplumber.conf.d/51-wavecontroller-wave-xlr.conf" ]; then
+        sudo rm -f "/etc/wireplumber/wireplumber.conf.d/51-wavecontroller-wave-xlr.conf" 2>/dev/null || true
+    fi
     rm -f "${DESKTOP_DIR}/com.oparada.WaveController.desktop"
     rm -f "${AUTOSTART_DIR}/com.oparada.WaveController.desktop"
     rm -f "${ICON_PNG_DIR}/com.oparada.WaveController.png"

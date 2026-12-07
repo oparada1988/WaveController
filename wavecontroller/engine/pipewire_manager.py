@@ -33,6 +33,16 @@ from wavecontroller.utils.pipewire_utils import safe_pw_dump, invalidate_pw_dump
 
 log = get_logger("PipeWireManager")
 
+ROUTE_GUARD_METADATA_KEY = "wavecontroller.route_guard"
+_ROUTE_GUARD_GENERIC_TOKENS = frozenset({
+    "music", "audio", "sound", "video", "media", "playback",
+    "chromium", "webrtc", "webrtc voiceengine", "webrtc_voiceengine", "webrtc_audio_sink",
+    "stream", "client", "player", "companion", "app", "game", "assistant",
+    "desktop", "system", "browser", "chat", "voice", "mic", "microphone",
+    "input", "output", "sink", "source", "default", "unknown",
+    "alsa", "pipewire", "pulse", "pulseaudio", "pavucontrol",
+})
+
 class PipeWireManager:
     """
     High-performance PipeWire manager with stream node caching, debounced
@@ -125,6 +135,11 @@ class PipeWireManager:
         self._pw_links_cache = {}
         self._pw_links_cache_ts = 0.0
         self._pw_links_lock = threading.Lock()
+        self._last_route_guard_json = None
+        self._route_guard_lock = threading.Lock()
+        self._stream_watch_timer = None
+        self._stream_watch_timer_lock = threading.Lock()
+        self._stream_watch_reconcile_lock = threading.Lock()
 
         # Dedicated Isolated Routing Sub-Managers
         self.source_manager = MicrophoneSourceManager(self, hardware_mgr=self.hardware_mgr)
@@ -307,6 +322,7 @@ class PipeWireManager:
         self.running = True
         self.refresh_devices()
         self._ensure_virtual_mix_nodes()
+        self._publish_wireplumber_route_guard(force=True)
         self._refresh_node_cache()
         self.apply_pipewire_quantum()
         self._ensure_client_streams_unity_volume()
@@ -523,6 +539,15 @@ class PipeWireManager:
     def stop(self):
         self.running = False
         self._volume_event.set()
+        self._clear_wireplumber_route_guard()
+
+        timer_lock = getattr(self, "_stream_watch_timer_lock", None)
+        if timer_lock is not None:
+            with timer_lock:
+                timer = getattr(self, "_stream_watch_timer", None)
+                if timer is not None:
+                    timer.cancel()
+                    self._stream_watch_timer = None
 
         proc = getattr(self, "_stream_watch_proc", None)
         if proc:
@@ -856,10 +881,11 @@ class PipeWireManager:
     def _realtime_stream_watch_loop(self):
         """
         Watches the live PipeWire event stream (via `pw-mon`) for newly-created
-        Stream/Output/Audio nodes (e.g. a new Chrome tab starting playback) and
-        immediately triggers a fast reconciliation pass, instead of waiting up to
-        ~1s for the periodic poll in _external_sync_loop to notice and re-route it.
-        This is a supplementary fast-path; the periodic poll remains as a fallback.
+        Stream/Output/Audio nodes (e.g. Spotify or a Chrome tab starting playback)
+        and immediately triggers a fast non-blocking reconciliation pass, instead
+        of waiting for the periodic poll in _external_sync_loop.
+        Also re-publishes the WirePlumber route-guard metadata if WirePlumber
+        restarts and recreates the `default` metadata object.
         """
         backoff = 1.0
         while self.running:
@@ -877,11 +903,35 @@ class PipeWireManager:
 
                 block_lines = []
                 block_kind = None  # "added" / "changed" / "removed" of the block being buffered
+                node_states = {}  # {node_id_str: last_state}
+                pending_stream_nodes = set()  # non-WaveController Stream/Output/Audio node IDs awaiting ports
 
                 def _flush(kind, lines):
-                    if kind != "added":
+                    if not kind or not lines:
                         return
                     text = "\n".join(lines)
+                    if kind == "added" and "PipeWire:Interface:Metadata" in text and 'metadata.name = "default"' in text:
+                        threading.Thread(
+                            target=self._publish_wireplumber_route_guard,
+                            kwargs={"force": True},
+                            daemon=True,
+                        ).start()
+                        return
+
+                    if kind == "removed":
+                        m_id = re.search(r"^\s*id:\s*(\d+)", text, re.M)
+                        if m_id:
+                            node_states.pop(m_id.group(1), None)
+                            pending_stream_nodes.discard(m_id.group(1))
+                        return
+
+                    if kind == "added" and "PipeWire:Interface:Port" in text and pending_stream_nodes:
+                        m_port_nid = re.search(r'node\.id\s*=\s*"(\d+)"', text)
+                        if m_port_nid and m_port_nid.group(1) in pending_stream_nodes:
+                            if 'port.direction = "out"' in text or 'port.name = "output_' in text:
+                                self._schedule_stream_watch_reconcile()
+                        return
+
                     if "PipeWire:Interface:Node" not in text:
                         return
                     if 'media.class = "Stream/Output/Audio"' not in text:
@@ -890,7 +940,28 @@ class PipeWireManager:
                     node_name = m.group(1) if m else ""
                     if node_name.startswith(("WaveController_", "output.WaveController_", "input.WaveController_", "wave_", "output.wave_", "input.wave_")):
                         return
-                    self._schedule_stream_watch_reconcile()
+
+                    m_id = re.search(r"^\s*id:\s*(\d+)", text, re.M)
+                    m_state = re.search(r'state:\s*"([^"]+)"', text)
+                    nid = m_id.group(1) if m_id else None
+                    new_state = m_state.group(1) if m_state else None
+
+                    if kind == "added":
+                        if nid:
+                            pending_stream_nodes.add(nid)
+                            if len(pending_stream_nodes) > 128:
+                                pending_stream_nodes.clear()
+                                pending_stream_nodes.add(nid)
+                            if new_state:
+                                node_states[nid] = new_state
+                        self._schedule_stream_watch_reconcile()
+                    elif kind == "changed" and nid and new_state:
+                        prev_state = node_states.get(nid)
+                        node_states[nid] = new_state
+                        if new_state == "running":
+                            pending_stream_nodes.discard(nid)
+                            if prev_state != "running":
+                                self._schedule_stream_watch_reconcile()
 
                 for line in proc.stdout:
                     stripped = line.rstrip("\n")
@@ -922,20 +993,38 @@ class PipeWireManager:
             backoff = min(backoff * 2, 10.0)
 
     def _schedule_stream_watch_reconcile(self):
-        """Debounces rapid bursts of new-stream events (e.g. a page with several audio elements) into one reconcile call."""
+        """Debounces rapid bursts of stream events on a dedicated background timer (never blocking the GTK main thread)."""
         def _fire():
-            self._stream_watch_debounce_id = None
+            if not self.running:
+                return
+            reconcile_lock = getattr(self, "_stream_watch_reconcile_lock", None)
+            if reconcile_lock is not None:
+                acquired = reconcile_lock.acquire(blocking=False)
+                if not acquired:
+                    return
             try:
+                invalidate_pw_dump_cache()
                 invalidate_port_metadata_cache()
                 self.invalidate_pw_links_cache()
                 self._reconcile_app_streams_fast()
             except Exception:
                 pass
-            return False
+            finally:
+                if reconcile_lock is not None:
+                    reconcile_lock.release()
 
-        if self._stream_watch_debounce_id is not None:
-            GLib.source_remove(self._stream_watch_debounce_id)
-        self._stream_watch_debounce_id = GLib.timeout_add(30, _fire)
+        timer_lock = getattr(self, "_stream_watch_timer_lock", None)
+        if timer_lock is None:
+            timer_lock = threading.Lock()
+            self._stream_watch_timer_lock = timer_lock
+        with timer_lock:
+            existing = getattr(self, "_stream_watch_timer", None)
+            if existing is not None:
+                existing.cancel()
+            timer = threading.Timer(0.008, _fire)
+            timer.daemon = True
+            self._stream_watch_timer = timer
+            timer.start()
 
     def _enforce_exclusive_volume_guard(self):
         """
@@ -980,29 +1069,48 @@ class PipeWireManager:
                         if excl_mic and src.get("id") and "wavecontroller" not in str(src.get("name", "")).lower():
                             in_node_ids.add(str(src["id"]))
 
-        # Fallback to scanning pw-dump if discovered_devices is not fully populated yet
-        if (excl_out and not out_node_ids) or (excl_mic and not in_node_ids):
-            try:
-                objs = safe_pw_dump()
-                for obj in objs:
-                    if obj.get("type") != "PipeWire:Interface:Node":
-                        continue
-                    props = obj.get("info", {}).get("props", {})
+        # Verify api.alsa.soft-mixer=true on Elgato ALSA devices before ever writing 1.0 via wpctl.
+        # Without soft-mixer enabled in WirePlumber, wpctl set-volume 1.0 writes +75dB / 100%
+        # directly to UAC2 hardware mixer controls, causing feedback and poisoning asound.state.
+        soft_mixer_nodes = set()
+        need_fallback_scan = (excl_out and not out_node_ids) or (excl_mic and not in_node_ids)
+        try:
+            objs = safe_pw_dump()
+            soft_mixer_devices = set()
+            for obj in objs:
+                if obj.get("type") == "PipeWire:Interface:Device":
+                    props = (obj.get("info") or {}).get("props") or {}
+                    if str(props.get("api.alsa.soft-mixer", "")).lower() == "true":
+                        soft_mixer_devices.add(str(obj.get("id")))
+            for obj in objs:
+                if obj.get("type") != "PipeWire:Interface:Node":
+                    continue
+                props = (obj.get("info") or {}).get("props") or {}
+                nid = str(obj.get("id"))
+                dev_id = str(props.get("device.id", ""))
+                if str(props.get("api.alsa.soft-mixer", "")).lower() == "true" or dev_id in soft_mixer_devices:
+                    soft_mixer_nodes.add(nid)
+                if need_fallback_scan:
                     n_name = props.get("node.name", "").lower()
                     media_class = props.get("media.class", "")
                     is_alsa = props.get("device.api") == "alsa" or n_name.startswith("alsa_")
                     is_elgato_hw = is_alsa and ("elgato" in n_name or "0fd9" in n_name or any(k in n_name for k in ("wave_xlr", "wave:3", "wave:1", "wave_neo")))
                     if is_elgato_hw:
                         if excl_out and media_class == "Audio/Sink":
-                            out_node_ids.add(str(obj["id"]))
+                            out_node_ids.add(nid)
                         elif excl_mic and (media_class == "Audio/Source" or "source" in media_class.lower()):
-                            in_node_ids.add(str(obj["id"]))
-            except Exception:
-                pass
+                            in_node_ids.add(nid)
+        except Exception:
+            pass
 
-        # Enforce Output Sink Lock (100% volume in ALSA/PipeWire if exclusive_output_lock is True)
+        # Enforce Output Sink Lock (100% unity software volume if exclusive_output_lock & soft-mixer are active)
         if excl_out:
             for sink_id in out_node_ids:
+                if str(sink_id) not in soft_mixer_nodes:
+                    if not getattr(self, "_warned_hw_mixer_guard", False):
+                        self._warned_hw_mixer_guard = True
+                        log.warning("[WaveController.PipeWire] Skipping wpctl 1.0 lock on Elgato ALSA node (api.alsa.soft-mixer not active yet; restart wireplumber)")
+                    continue
                 try:
                     out = subprocess.check_output(["wpctl", "get-volume", str(sink_id)], text=True, stderr=subprocess.DEVNULL).strip()
                     m = re.search(r'Volume:\s*([\d\.]+)', out)
@@ -1013,9 +1121,14 @@ class PipeWireManager:
                 except Exception:
                     pass
 
-        # Enforce Mic Capture Lock (100% capture volume in ALSA/PipeWire if exclusive_mic_lock is True)
+        # Enforce Mic Capture Lock (100% unity software volume if exclusive_mic_lock & soft-mixer are active)
         if excl_mic:
             for src_id in in_node_ids:
+                if str(src_id) not in soft_mixer_nodes:
+                    if not getattr(self, "_warned_hw_mixer_guard", False):
+                        self._warned_hw_mixer_guard = True
+                        log.warning("[WaveController.PipeWire] Skipping wpctl 1.0 lock on Elgato ALSA node (api.alsa.soft-mixer not active yet; restart wireplumber)")
+                    continue
                 try:
                     out = subprocess.check_output(["wpctl", "get-volume", str(src_id)], text=True, stderr=subprocess.DEVNULL).strip()
                     m = re.search(r'Volume:\s*([\d\.]+)', out)
@@ -1174,6 +1287,167 @@ class PipeWireManager:
 
         return False
 
+    @staticmethod
+    def _build_route_guard_tokens(assigned_apps: list) -> list:
+        """
+        Builds a high-specificity, conservative list of application/binary/app_id tokens
+        for the proactive WirePlumber Lua route guard. Intentionally avoids broad single
+        words (e.g. 'music', 'chromium', 'webrtc') to prevent false-positive interception
+        of unassigned desktop apps or browser tabs.
+        """
+        tokens = set()
+        if not assigned_apps:
+            return []
+
+        for raw_app in assigned_apps:
+            raw = str(raw_app or "").strip().lower()
+            if len(raw) < 3:
+                continue
+            explicit_chromium = raw in ("chromium", "org.chromium.chromium")
+
+            no_punct = re.sub(r"[:'\"!?,®™©]+", "", raw).strip()
+            no_punct = re.sub(r"\s+", " ", no_punct)
+            candidates = {raw, no_punct}
+            for base in list(candidates):
+                for ext in (".exe", ".x86_64", ".x86", ".bin", ".sh"):
+                    if base.endswith(ext) and len(base) > len(ext) + 2:
+                        candidates.add(base[:-len(ext)].strip())
+
+            for cand in list(candidates):
+                if len(cand) < 3:
+                    continue
+                for variant in (cand, cand.replace(" ", "-"), cand.replace(" ", "_")):
+                    if len(variant) >= 3 and (explicit_chromium or variant not in _ROUTE_GUARD_GENERIC_TOKENS):
+                        tokens.add(variant)
+
+            for bin_key, (disp, alt) in KNOWN_AUDIO_BINARIES.items():
+                bin_low = bin_key.lower()
+                disp_low = disp.lower()
+                alt_low = alt.lower()
+                if raw in (bin_low, disp_low, alt_low) or no_punct in (bin_low, disp_low, alt_low):
+                    for extra in (bin_low, disp_low, alt_low):
+                        if len(extra) >= 3 and (explicit_chromium or extra not in _ROUTE_GUARD_GENERIC_TOKENS):
+                            tokens.add(extra)
+
+        return sorted(tokens)
+
+    def _build_route_guard_payload(self) -> dict:
+        """Constructs the JSON payload for WirePlumber's proactive route-guard hook."""
+        with self._lock:
+            channels = list(self.channels)
+            mixes = list(self.mixes)
+            assigned_map = {k: list(v) for k, v in self.assigned_apps.items()}
+            channel_states = {
+                ch_id: {m_id: dict(st) for m_id, st in m_map.items()}
+                for ch_id, m_map in getattr(self, "channel_states", {}).items()
+            }
+
+        has_active_sink_mix = any(
+            m.get("type") == "sink" or m.get("id") in ("personal", "personal_mix")
+            for m in mixes
+        )
+        if not has_active_sink_mix:
+            return {"active": False, "channels": []}
+
+        ordered_mixes = sorted(
+            mixes,
+            key=lambda m: (
+                0 if m.get("id") in ("personal", "personal_mix") else (1 if m.get("type") == "sink" else 2),
+            ),
+        )
+
+        entries = []
+        for ch in channels:
+            ch_id = ch.get("id")
+            if not ch_id:
+                continue
+            ch_type = ch.get("type", "sink")
+            is_source = (ch_type == "source") or (
+                ch_type not in ("app", "sink", "group", "virtual")
+                and any(k in str(ch_id).lower() for k in ("mic", "fefine", "fifine", "microphone", "elgato_wave_xlr", "input", "capture"))
+            )
+            if is_source:
+                continue
+
+            assigned = assigned_map.get(ch_id, [])
+            if not assigned:
+                continue
+
+            tokens = self._build_route_guard_tokens(assigned)
+            if not tokens:
+                continue
+
+            if ch.get("expose_sink", False):
+                target_sink = f"WaveController_Channel_{ch_id}"
+                target_nodes = [target_sink]
+            else:
+                target_sink = None
+                ch_mix_states = channel_states.get(ch_id, {})
+                target_nodes = []
+                for m in ordered_mixes:
+                    m_id = m.get("id")
+                    if not m_id:
+                        continue
+                    st = ch_mix_states.get(m_id, {})
+                    if st.get("enabled", False) and not st.get("muted", False):
+                        target_nodes.append(f"input.WaveController_submix_{ch_id}_{m_id}")
+
+            entries.append({
+                "id": ch_id,
+                "tokens": tokens,
+                "target_sink": target_sink,
+                "target_nodes": target_nodes,
+            })
+
+        return {"active": bool(entries), "channels": entries}
+
+    def _publish_wireplumber_route_guard(self, force: bool = False):
+        """Publishes current assigned-app guard rules to PipeWire `default` metadata."""
+        try:
+            payload = self._build_route_guard_payload()
+            payload_json = json.dumps(payload, separators=(",", ":"), sort_keys=True)
+            guard_lock = getattr(self, "_route_guard_lock", None)
+            if guard_lock is None:
+                guard_lock = threading.Lock()
+                self._route_guard_lock = guard_lock
+            with guard_lock:
+                if not force and getattr(self, "_last_route_guard_json", None) == payload_json:
+                    return
+                res = subprocess.run(
+                    ["pw-metadata", "-n", "default", "0", ROUTE_GUARD_METADATA_KEY, payload_json, "Spa:String:JSON"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=2,
+                )
+                if res.returncode == 0:
+                    self._last_route_guard_json = payload_json
+        except Exception:
+            pass
+
+    def _clear_wireplumber_route_guard(self):
+        """Removes WaveController's proactive route-guard metadata so WirePlumber routes normally."""
+        try:
+            guard_lock = getattr(self, "_route_guard_lock", None)
+            if guard_lock is not None:
+                with guard_lock:
+                    self._last_route_guard_json = None
+                    subprocess.run(
+                        ["pw-metadata", "-n", "default", "-d", "0", ROUTE_GUARD_METADATA_KEY],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=2,
+                    )
+            else:
+                self._last_route_guard_json = None
+                subprocess.run(
+                    ["pw-metadata", "-n", "default", "-d", "0", ROUTE_GUARD_METADATA_KEY],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=2,
+                )
+        except Exception:
+            pass
+
     def _bind_app_to_wireplumber_target(self, app_name: str, channel_id: str):
         """Notifies WirePlumber via PipeWire metadata that an application belongs to its dedicated channel sink."""
         try:
@@ -1244,6 +1518,7 @@ class PipeWireManager:
 
     def _release_all_apps_to_system_default(self):
         """Releases all application streams from WaveController and routes them directly to the system-wide physical default sink."""
+        self._clear_wireplumber_route_guard()
         try:
             data = safe_pw_dump()
             for obj in data:
@@ -1579,13 +1854,20 @@ class PipeWireManager:
 
             with self._lock:
                 channels_copy = list(self.channels)
+                mixes_copy = list(self.mixes)
+                channel_states_copy = {
+                    ch_id: {m_id: dict(st) for m_id, st in m_map.items()}
+                    for ch_id, m_map in getattr(self, "channel_states", {}).items()
+                }
 
             links_map = self._get_pw_links_map()
             port_meta = self._get_active_port_metadata_map()
             in_ports = None  # fetched lazily below only if a channel actually needs a resync
 
             reconciled_any = False
+            needs_meter_refresh = False
             port_owner_map = self._build_playback_port_owner_map(app_ports, channels_copy, port_meta)
+            has_active_sink_mix = any(m.get("type") == "sink" or m.get("id") in ("personal", "personal_mix") for m in mixes_copy)
             for ch in channels_copy:
                 if ch.get("type") == "source":
                     continue
@@ -1607,8 +1889,14 @@ class PipeWireManager:
                 need_sync = False
                 channel_sink_prefix = f"WaveController_Channel_{ch_id}:"
                 submix_prefix = f"input.WaveController_submix_{ch_id}_"
-                has_active_sink_mix = any(m.get("type") == "sink" or m.get("id") in ("personal", "personal_mix") for m in self.mixes)
-                has_enabled_submixes = any(self.is_channel_mix_enabled(ch_id, m["id"]) for m in self.mixes) or self.is_channel_sink_exposed(ch_id)
+                is_exposed = self.is_channel_sink_exposed(ch_id)
+                ch_mix_states = channel_states_copy.get(ch_id, {})
+                expected_submix_prefixes = [] if is_exposed else [
+                    f"input.WaveController_submix_{ch_id}_{m['id']}:"
+                    for m in mixes_copy
+                    if self.is_channel_mix_enabled(ch_id, m["id"])
+                    and not ch_mix_states.get(m["id"], {}).get("muted", False)
+                ]
                 for sp in matched_ports:
                     clean_sp = re.sub(r'^\d+\s+', '', sp).strip()
                     sp_id = sp.split()[0] if sp and sp.split()[0].isdigit() else None
@@ -1618,11 +1906,13 @@ class PipeWireManager:
                         connected_dests = set(links_map.get(sp, set())) | set(links_map.get(clean_sp, set()))
 
                     sp_target = sp_id if sp_id else clean_sp
+                    clean_dests = []
                     # 1. Immediately sever direct leaks to physical hardware or unauthorized mix sinks
                     for dp in connected_dests:
                         dp_clean = re.sub(r'^\d+\s+', '', dp).strip()
                         if not dp_clean or dp_clean.isdigit():
                             continue
+                        clean_dests.append(dp_clean)
                         is_auth = dp_clean.startswith(channel_sink_prefix) or dp_clean.startswith(submix_prefix) or dp_clean.startswith("wave_meter_") or dp_clean.startswith("WaveController_fx_") or dp_clean.startswith("input.WaveController_fx_") or (not has_active_sink_mix and dp_clean.startswith("alsa_output."))
                         if not is_auth:
                             dp_target = dp.split()[0] if dp and dp.split()[0].isdigit() else dp
@@ -1632,11 +1922,22 @@ class PipeWireManager:
                                 pass
                             need_sync = True
 
-                    # 2. Verify app is cleanly attached to its pre-fader channel ingestion sink or active submixes
-                    if has_enabled_submixes:
-                        is_attached = any(re.sub(r'^\d+\s+', '', dp).strip().startswith(channel_sink_prefix) or re.sub(r'^\d+\s+', '', dp).strip().startswith(submix_prefix) or re.sub(r'^\d+\s+', '', dp).strip().startswith("WaveController_fx_") or re.sub(r'^\d+\s+', '', dp).strip().startswith("input.WaveController_fx_") for dp in connected_dests)
-                        if not is_attached:
+                    # 2. Verify app is cleanly attached to its pre-fader channel ingestion sink or ALL active submixes
+                    if is_exposed:
+                        if not any(dc.startswith(channel_sink_prefix) for dc in clean_dests):
                             need_sync = True
+                    elif expected_submix_prefixes:
+                        has_fx = any(dc.startswith(("WaveController_fx_", "input.WaveController_fx_")) for dc in clean_dests)
+                        if not has_fx:
+                            for exp_pref in expected_submix_prefixes:
+                                if not any(dc.startswith(exp_pref) for dc in clean_dests):
+                                    need_sync = True
+                                    break
+
+                    # 3. Ensure pre-fader app telemetry meter attaches promptly even when WirePlumber
+                    # already linked the sole submix directly (so need_sync remained False).
+                    if not any(dc.startswith("wave_meter_") for dc in clean_dests):
+                        needs_meter_refresh = True
 
                 if need_sync:
                     if in_ports is None:
@@ -1655,9 +1956,11 @@ class PipeWireManager:
 
             if reconciled_any:
                 self._notify_peak_monitor_refresh()
-
-            # Reconcile unassigned application streams to WaveController_Fallback_Sink
-            self._sync_unassigned_app_streams(out_ports=out_ports, links_map=links_map, port_meta=port_meta)
+            else:
+                if needs_meter_refresh:
+                    self._notify_peak_monitor_refresh()
+                # Reconcile unassigned application streams when _sync_channel_audio_routing didn't already run it
+                self._sync_unassigned_app_streams(out_ports=out_ports, links_map=links_map, port_meta=port_meta)
         except Exception:
             pass
 
@@ -2183,6 +2486,7 @@ class PipeWireManager:
             self._notify_peak_monitor_refresh()
 
         def _bg():
+            self._publish_wireplumber_route_guard()
             # 0. Force-unmute the application and clear any drawer volume overrides
             canon_app = str(app_name).lower().strip()
             with self._lock:
@@ -2274,6 +2578,7 @@ class PipeWireManager:
             pass
 
         def _bg():
+            self._publish_wireplumber_route_guard()
             # 0. Force-unmute the application and clear any drawer volume overrides
             canon_app = str(app_name).lower().strip()
             with self._lock:
@@ -2320,6 +2625,7 @@ class PipeWireManager:
 
         def _bg():
             self._ensure_virtual_mix_nodes()
+            self._publish_wireplumber_route_guard()
             self._refresh_node_cache()
             self._sync_channel_audio_routing(channel_id=channel_id)
             self._notify_peak_monitor_refresh()
@@ -3603,6 +3909,9 @@ class PipeWireManager:
                     self._stop_submix_loopback(ch_id, m_id)
                     self._link_stereo_ports(ch_out_ports, target_in_ports, unlink=True, links_map=links_map)
 
+        # Keep WirePlumber proactive route-guard metadata aligned (deduplicated; no-op when unchanged)
+        self._publish_wireplumber_route_guard()
+
         # Synchronize physical output target devices for all Sink mixes
         self._sync_mix_physical_output_routing(mix_id, out_ports, in_ports)
 
@@ -3825,6 +4134,7 @@ class PipeWireManager:
             self._volume_event.set()
 
         def _bg_provision():
+            self._publish_wireplumber_route_guard()
             for app in (assigned_apps or []):
                 self._bind_app_to_wireplumber_target(app, ch_id)
             self._ensure_virtual_mix_nodes()
@@ -3921,6 +4231,7 @@ class PipeWireManager:
             self._notify_peak_monitor_refresh()
 
         def _bg_teardown():
+            self._publish_wireplumber_route_guard()
             for proc in procs_to_terminate:
                 try:
                     proc.terminate()
@@ -4154,6 +4465,7 @@ class PipeWireManager:
 
         def _bg_mix_provision():
             self._ensure_virtual_mix_nodes()
+            self._publish_wireplumber_route_guard()
             self._refresh_node_cache()
             self._sync_channel_audio_routing(mix_id=mix_id)
 
@@ -4460,6 +4772,7 @@ class PipeWireManager:
             self.set_mix_system_default(fallback_default_mix_id, True)
 
         def _bg_mix_teardown():
+            self._publish_wireplumber_route_guard()
             for proc in procs_to_terminate:
                 try:
                     proc.terminate()

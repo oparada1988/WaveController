@@ -8,12 +8,17 @@ echo "Installing WaveController background daemon systemd service..."
 
 mkdir -p "$SYSTEMD_USER_DIR"
 
-# Deploy WirePlumber Studio Audio Profile (anti-suspend, 48kHz clock pinning)
+# Deploy WirePlumber Studio Audio Profile & Proactive Route Guard
 WIREPLUMBER_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/wireplumber/wireplumber.conf.d"
-mkdir -p "$WIREPLUMBER_DIR"
+WIREPLUMBER_SCRIPTS_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/wireplumber/scripts/linking"
+mkdir -p "$WIREPLUMBER_DIR" "$WIREPLUMBER_SCRIPTS_DIR"
 if [ -f "$SCRIPT_DIR/data/51-wavecontroller-wave-xlr.conf" ]; then
     echo "Deploying WaveController WirePlumber configuration..."
     cp "$SCRIPT_DIR/data/51-wavecontroller-wave-xlr.conf" "$WIREPLUMBER_DIR/51-wavecontroller-wave-xlr.conf"
+fi
+if [ -f "$SCRIPT_DIR/data/52-wavecontroller-routing.conf" ] && [ -f "$SCRIPT_DIR/data/wireplumber/wavecontroller-route-guard.lua" ]; then
+    cp "$SCRIPT_DIR/data/wireplumber/wavecontroller-route-guard.lua" "$WIREPLUMBER_SCRIPTS_DIR/wavecontroller-route-guard.lua"
+    cp "$SCRIPT_DIR/data/52-wavecontroller-routing.conf" "$WIREPLUMBER_DIR/52-wavecontroller-routing.conf"
 fi
 
 cat << EOF_UNIT > "$SYSTEMD_USER_DIR/wavecontroller.service"

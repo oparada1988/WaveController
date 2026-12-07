@@ -1,0 +1,15 @@
+[Unit]
+Description=WaveController - Elgato Wave Hardware Boot Pre-Init
+Documentation=https://github.com/oparada1988/WaveController
+After=local-fs.target systemd-udevd.service systemd-udev-trigger.service alsa-restore.service
+Before=display-manager.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/wavecontroller-hw-init --persist-alsa-state
+ExecStop=/usr/bin/wavecontroller-hw-init --sync-alsa-only
+TimeoutStartSec=10
+
+[Install]
+WantedBy=multi-user.target

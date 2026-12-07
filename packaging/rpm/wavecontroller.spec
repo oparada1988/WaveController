@@ -7,7 +7,8 @@ URL:            https://github.com/oparada1988/WaveController
 Source0:        wavecontroller-%{version}.tar.gz
 BuildArch:      x86_64
 
-# Define systemd userunitdir if not provided by macros
+# Define systemd unit directories if not provided by macros
+%{!?_unitdir: %global _unitdir %{_prefix}/lib/systemd/system}
 %{!?_userunitdir: %global _userunitdir %{_prefix}/lib/systemd/user}
 
 # Disable debuginfo package generation
@@ -44,8 +45,10 @@ mkdir -p %{buildroot}%{_datadir}/icons/hicolor/512x512/apps
 mkdir -p %{buildroot}%{_datadir}/icons/hicolor/scalable/apps
 mkdir -p %{buildroot}%{_datadir}/icons/hicolor/symbolic/apps
 mkdir -p %{buildroot}%{_prefix}/lib/udev/rules.d
+mkdir -p %{buildroot}%{_unitdir}
 mkdir -p %{buildroot}%{_userunitdir}
 mkdir -p %{buildroot}%{_datadir}/wireplumber/wireplumber.conf.d
+mkdir -p %{buildroot}%{_datadir}/wireplumber/scripts/linking
 mkdir -p %{buildroot}%{_prefix}/lib/ladspa
 
 # Launcher wrapper
@@ -80,11 +83,14 @@ for f in assets/icons/*.svg; do
     [ -f "$f" ] && install -m 0644 "$f" %{buildroot}%{_datadir}/icons/hicolor/scalable/apps/
 done
 
-# Systemd user service unit
+# Systemd system boot pre-init unit & user service unit
+install -m 0644 packaging/common/wavecontroller-boot.service %{buildroot}%{_unitdir}/wavecontroller-boot.service
 install -m 0644 packaging/common/wavecontroller.service %{buildroot}%{_userunitdir}/wavecontroller.service
 
-# WirePlumber studio profile
+# WirePlumber studio profile & proactive route guard
 install -m 0644 data/51-wavecontroller-wave-xlr.conf %{buildroot}%{_datadir}/wireplumber/wireplumber.conf.d/51-wavecontroller-wave-xlr.conf
+install -m 0644 data/52-wavecontroller-routing.conf %{buildroot}%{_datadir}/wireplumber/wireplumber.conf.d/52-wavecontroller-routing.conf
+install -m 0644 data/wireplumber/wavecontroller-route-guard.lua %{buildroot}%{_datadir}/wireplumber/scripts/linking/wavecontroller-route-guard.lua
 
 # Udev rules
 install -m 0644 packaging/common/99-elgato-wave.rules %{buildroot}%{_prefix}/lib/udev/rules.d/99-elgato-wave.rules
@@ -95,6 +101,8 @@ if [ ! -e /usr/local/bin/wavecontroller-hw-init ] && [ -d /usr/local/bin ]; then
 fi
 udevadm control --reload-rules 2>/dev/null || true
 udevadm trigger --subsystem-match=usb 2>/dev/null || true
+systemctl daemon-reload 2>/dev/null || true
+systemctl enable wavecontroller-boot.service 2>/dev/null || true
 touch --no-create %{_datadir}/icons/hicolor &>/dev/null || :
 gtk-update-icon-cache %{_datadir}/icons/hicolor &>/dev/null || :
 update-desktop-database &>/dev/null || :
@@ -104,6 +112,8 @@ if [ $1 -eq 0 ]; then
     if [ -L /usr/local/bin/wavecontroller-hw-init ]; then
         rm -f /usr/local/bin/wavecontroller-hw-init || true
     fi
+    systemctl disable wavecontroller-boot.service 2>/dev/null || true
+    systemctl daemon-reload 2>/dev/null || true
     udevadm control --reload-rules 2>/dev/null || true
     touch --no-create %{_datadir}/icons/hicolor &>/dev/null || :
     gtk-update-icon-cache %{_datadir}/icons/hicolor &>/dev/null || :
@@ -116,8 +126,11 @@ fi
 %{_datadir}/wavecontroller
 %{_datadir}/applications/com.oparada.WaveController.desktop
 %{_datadir}/icons/hicolor/*/apps/*
+%{_unitdir}/wavecontroller-boot.service
 %{_userunitdir}/wavecontroller.service
 %{_datadir}/wireplumber/wireplumber.conf.d/51-wavecontroller-wave-xlr.conf
+%{_datadir}/wireplumber/wireplumber.conf.d/52-wavecontroller-routing.conf
+%{_datadir}/wireplumber/scripts/linking/wavecontroller-route-guard.lua
 %{_prefix}/lib/udev/rules.d/99-elgato-wave.rules
 %{_prefix}/lib/ladspa/*.so
 

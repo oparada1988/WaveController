@@ -19,6 +19,8 @@ echo "Removing PipeWire configuration drop-ins..."
 rm -f "$PIPEWIRE_CONF_DIR/99-wavecontroller.conf"
 rm -f "${XDG_CONFIG_HOME:-$HOME/.config}/pipewire/pipewire-pulse.conf.d/99-wavecontroller.conf"
 rm -f "${XDG_CONFIG_HOME:-$HOME/.config}/wireplumber/wireplumber.conf.d/51-wavecontroller-wave-xlr.conf"
+rm -f "${XDG_CONFIG_HOME:-$HOME/.config}/wireplumber/wireplumber.conf.d/52-wavecontroller-routing.conf"
+rm -f "${XDG_DATA_HOME:-$HOME/.local/share}/wireplumber/scripts/linking/wavecontroller-route-guard.lua"
 
 # 3. Clean up WaveController configuration & socket directory
 echo "Removing WaveController configuration & IPC socket directory..."

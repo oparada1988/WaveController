@@ -76,8 +76,10 @@ if [ "${BUILD_DEB}" = true ]; then
     mkdir -p "${STAGE_DIR}/usr/share/icons/hicolor/scalable/apps"
     mkdir -p "${STAGE_DIR}/usr/share/icons/hicolor/symbolic/apps"
     mkdir -p "${STAGE_DIR}/usr/lib/udev/rules.d"
+    mkdir -p "${STAGE_DIR}/usr/lib/systemd/system"
     mkdir -p "${STAGE_DIR}/usr/lib/systemd/user"
     mkdir -p "${STAGE_DIR}/usr/share/wireplumber/wireplumber.conf.d"
+    mkdir -p "${STAGE_DIR}/usr/share/wireplumber/scripts/linking"
     mkdir -p "${STAGE_DIR}/usr/lib/ladspa"
 
     # Control files
@@ -122,11 +124,14 @@ EOF
     # Udev Rules
     install -m 0644 "${REPO_DIR}/packaging/common/99-elgato-wave.rules" "${STAGE_DIR}/usr/lib/udev/rules.d/99-elgato-wave.rules"
 
-    # Systemd User Unit
+    # Systemd System Boot Pre-Init Unit & User Unit
+    install -m 0644 "${REPO_DIR}/packaging/common/wavecontroller-boot.service" "${STAGE_DIR}/usr/lib/systemd/system/wavecontroller-boot.service"
     install -m 0644 "${REPO_DIR}/packaging/common/wavecontroller.service" "${STAGE_DIR}/usr/lib/systemd/user/wavecontroller.service"
 
-    # WirePlumber Configuration
+    # WirePlumber Configuration & Proactive Route Guard
     install -m 0644 "${REPO_DIR}/data/51-wavecontroller-wave-xlr.conf" "${STAGE_DIR}/usr/share/wireplumber/wireplumber.conf.d/51-wavecontroller-wave-xlr.conf"
+    install -m 0644 "${REPO_DIR}/data/52-wavecontroller-routing.conf" "${STAGE_DIR}/usr/share/wireplumber/wireplumber.conf.d/52-wavecontroller-routing.conf"
+    install -m 0644 "${REPO_DIR}/data/wireplumber/wavecontroller-route-guard.lua" "${STAGE_DIR}/usr/share/wireplumber/scripts/linking/wavecontroller-route-guard.lua"
 
     # LADSPA Plugins
     if [ -d "${REPO_DIR}/wavecontroller/assets/plugins" ]; then

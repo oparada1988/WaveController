@@ -3,6 +3,12 @@ set -e
 
 case "$1" in
     remove|purge)
+        # Disable boot pre-init service and reload systemd
+        if command -v systemctl >/dev/null 2>&1; then
+            systemctl disable wavecontroller-boot.service 2>/dev/null || true
+            systemctl daemon-reload 2>/dev/null || true
+        fi
+
         # Clean up legacy symlink if created
         if [ -L /usr/local/bin/wavecontroller-hw-init ]; then
             rm -f /usr/local/bin/wavecontroller-hw-init || true

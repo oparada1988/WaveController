@@ -24,8 +24,10 @@ case "$1" in
             gtk-update-icon-cache -q -t -f /usr/share/icons/hicolor || true
         fi
 
-        # Reload systemd user units if systemd is active
+        # Reload systemd units and enable boot hardware pre-init service
         if command -v systemctl >/dev/null 2>&1; then
+            systemctl daemon-reload 2>/dev/null || true
+            systemctl enable wavecontroller-boot.service 2>/dev/null || true
             systemctl --global daemon-reload 2>/dev/null || true
         fi
         ;;

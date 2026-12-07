@@ -1215,10 +1215,9 @@ class USBHardwareManager:
 
     def set_output_volume(self, sink_id_or_key: str = None, volume_pct: int = 75, transient: bool = False):
         self.headphone_volume = max(0, min(100, volume_pct))
-        if not transient:
-            hw = dict(config_manager.get("hardware_settings", {}))
-            hw["headphone_volume"] = self.headphone_volume
-            config_manager.set("hardware_settings", hw, immediate=False)
+        hw = dict(config_manager.get("hardware_settings", {}))
+        hw["headphone_volume"] = self.headphone_volume
+        config_manager.set("hardware_settings", hw, immediate=False)
         target = self._resolve_sink_target(sink_id_or_key)
         vol_frac = max(0.0, min(1.5, self.headphone_volume / 100.0))
         is_elgato = self._is_target_elgato(sink_id_or_key)
@@ -1246,10 +1245,9 @@ class USBHardwareManager:
     def set_monitor_mix(self, pct: int, transient: bool = False):
         self.monitor_mix = max(0, min(100, int(pct)))
         self.mic_pc_crossfade = self.monitor_mix
-        if not transient:
-            hw = dict(config_manager.get("hardware_settings", {}))
-            hw["monitor_mix"] = self.monitor_mix
-            config_manager.set("hardware_settings", hw, immediate=False)
+        hw = dict(config_manager.get("hardware_settings", {}))
+        hw["monitor_mix"] = self.monitor_mix
+        config_manager.set("hardware_settings", hw, immediate=False)
         elgato_dev = elgato_manager.get_device()
         if elgato_dev:
             elgato_dev.set_monitor_mix(self.monitor_mix, transient=transient)
