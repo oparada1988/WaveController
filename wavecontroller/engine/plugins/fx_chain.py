@@ -14,9 +14,10 @@ from typing import Dict, List, Optional, Any
 
 from ..config_manager import config_manager
 from .models import PluginFormat
+from .native_dsp_client import NativeChannelDSPClient, find_dsp_host_binary
 from .scanner import plugin_scanner
 from wavecontroller.utils.logger import get_logger
-from wavecontroller.utils.pipewire_utils import safe_pw_dump
+from wavecontroller.utils.pipewire_utils import pw_list_ports, safe_pw_dump
 
 log = get_logger("FXChainManager")
 
@@ -30,11 +31,21 @@ class ChannelFXChain:
 
     CONFIG_DIR = os.path.expanduser("~/.config/WaveController/filters")
 
-    def __init__(self, channel_id: str):
+    def __init__(self, channel_id: str, on_recovery_callback=None):
         self.channel_id = channel_id
         self.node_tag = f"WaveController_fx_{channel_id}"
-        self.input_prefix = f"input.{self.node_tag}:input_"
-        self.output_prefix = f"output.{self.node_tag}:output_"
+        self._using_native = bool(find_dsp_host_binary())
+        self.input_prefix = (
+            f"{self.node_tag}:input_" if self._using_native else f"input.{self.node_tag}:input_"
+        )
+        self.output_prefix = (
+            f"{self.node_tag}:output_" if self._using_native else f"output.{self.node_tag}:output_"
+        )
+        self._native = NativeChannelDSPClient(
+            channel_id=channel_id,
+            node_name=self.node_tag,
+            on_recovery_callback=on_recovery_callback,
+        )
         self._process: Optional[subprocess.Popen] = None
         self._lock = threading.RLock()
         os.makedirs(self.CONFIG_DIR, exist_ok=True)
@@ -42,11 +53,222 @@ class ChannelFXChain:
     @property
     def is_running(self) -> bool:
         with self._lock:
+            if self._native.is_running:
+                return True
             return self._process is not None and self._process.poll() is None
 
-    def start(self, dsp_settings: Optional[Dict[str, Any]] = None) -> bool:
-        """Starts or restarts the PipeWire filter-chain process for this channel."""
+    @property
+    def using_native_host(self) -> bool:
+        return self._using_native and self._native.is_running
+
+    def get_telemetry(self, refresh: bool = False) -> Dict[str, Any]:
+        """Returns live latency, per-stage status, and quarantine telemetry for this channel."""
         with self._lock:
+            if self._native.is_running or self._using_native:
+                st = self._native.get_status(refresh=refresh)
+                st["backend"] = "native"
+                return st
+            return {
+                "channel_id": self.channel_id,
+                "node_name": self.node_tag,
+                "backend": "pipewire-filter-chain",
+                "running": self.is_running,
+                "master_bypass": False,
+                "sample_rate": 48_000,
+                "total_latency_samples": 0,
+                "total_latency_ms": 0.0,
+                "stages": [],
+                "quarantined": {},
+            }
+
+    def clear_quarantine(self, stage_id: Optional[str] = None) -> None:
+        self._native.clear_quarantine(stage_id)
+
+    def set_bypass(self, bypassed: bool) -> bool:
+        with self._lock:
+            if self._native.is_running:
+                return self._native.set_bypass(bypassed) is not None
+        return False
+
+    def _build_native_stages(self, dsp_settings: Optional[Dict[str, Any]] = None) -> Optional[List[Dict[str, Any]]]:
+        """Builds the ordered stage specification list for `wavecontroller-dsp-host`."""
+        ch_fx = config_manager.get("channel_fx", {}).get(self.channel_id, {})
+        settings = dict(ch_fx) if ch_fx else (dict(dsp_settings) if dsp_settings else {})
+
+        if not settings.get("enabled", True) and "enabled" in settings:
+            return None
+
+        def _is_enabled(key: str, global_default: bool) -> bool:
+            if not config_manager.get(key, global_default):
+                return False
+            return bool(settings.get(key, True))
+
+        def _intensity(key: str) -> float:
+            return float(self._normalize_intensity(settings.get(f"{key}_intensity", 50)))
+
+        stages: List[Dict[str, Any]] = []
+
+        # 1. Low-Cut / High-Pass Filter
+        if _is_enabled("dsp_highpass", True):
+            stages.append({
+                "id": "dsp_highpass",
+                "name": "Low-Cut Filter",
+                "kind": "builtin",
+                "builtin": "highpass",
+                "enabled": True,
+                "intensity": _intensity("dsp_highpass"),
+            })
+
+        # 2. AI Noise Suppression (DeepFilterNet 3 default, or RNNoise ultra-low-latency)
+        if _is_enabled("dsp_noise_suppression", True):
+            engine = str(config_manager.get("dsp_noise_engine", "deepfilter")).strip().lower()
+            rnnoise_path = self._find_rnnoise_plugin()
+            if engine == "rnnoise" and rnnoise_path:
+                stages.append({
+                    "id": "dsp_noise_suppression",
+                    "name": "AI Noise Suppression (RNNoise)",
+                    "kind": "rnnoise",
+                    "binary_path": rnnoise_path,
+                    "label": "noise_suppressor_mono",
+                    "enabled": True,
+                    "intensity": _intensity("dsp_noise_suppression"),
+                })
+            else:
+                stages.append({
+                    "id": "dsp_noise_suppression",
+                    "name": "AI Noise Suppression (DeepFilterNet 3)",
+                    "kind": "deepfilter",
+                    "enabled": True,
+                    "intensity": _intensity("dsp_noise_suppression"),
+                })
+
+        # 3. Broadcast Noise Gate
+        if _is_enabled("dsp_noise_gate", False):
+            stages.append({
+                "id": "dsp_noise_gate",
+                "name": "Noise Gate",
+                "kind": "builtin",
+                "builtin": "noise_gate",
+                "enabled": True,
+                "intensity": _intensity("dsp_noise_gate"),
+            })
+
+        # 4. 3-Band Parametric Equalizer
+        if _is_enabled("dsp_equalizer", True):
+            stages.append({
+                "id": "dsp_equalizer",
+                "name": "Parametric Equalizer",
+                "kind": "builtin",
+                "builtin": "equalizer",
+                "enabled": True,
+                "intensity": _intensity("dsp_equalizer"),
+            })
+
+        # 5. Broadcast Vocal Compressor
+        if _is_enabled("dsp_compressor", True):
+            stages.append({
+                "id": "dsp_compressor",
+                "name": "Vocal Compressor",
+                "kind": "builtin",
+                "builtin": "compressor",
+                "enabled": True,
+                "intensity": _intensity("dsp_compressor"),
+            })
+
+        # 6. Dynamic Split-Band Vocal De-Esser
+        if _is_enabled("dsp_deesser", False):
+            stages.append({
+                "id": "dsp_deesser",
+                "name": "Vocal De-Esser",
+                "kind": "builtin",
+                "builtin": "deesser",
+                "enabled": True,
+                "intensity": _intensity("dsp_deesser"),
+            })
+
+        # 7. External Audio Plugins (LV2 + VST3 + CLAP + LADSPA)
+        for plugin, intensity in self._get_enabled_external_plugins(settings):
+            fmt_kind = plugin.format.value.lower()
+            spec: Dict[str, Any] = {
+                "id": plugin.id,
+                "name": plugin.name,
+                "kind": fmt_kind,
+                "path": plugin.path,
+                "binary_path": plugin.binary_path,
+                "plugin_uri": plugin.plugin_uri,
+                "enabled": True,
+                "intensity": float(intensity),
+            }
+            stages.append(spec)
+
+        # 8. Lookahead Brickwall Limiter (always last as safety ceiling guard)
+        if _is_enabled("dsp_limiter", True):
+            stages.append({
+                "id": "dsp_limiter",
+                "name": "Peak Limiter",
+                "kind": "builtin",
+                "builtin": "limiter",
+                "enabled": True,
+                "intensity": _intensity("dsp_limiter"),
+            })
+
+        return stages if stages else None
+
+    def start(self, dsp_settings: Optional[Dict[str, Any]] = None) -> bool:
+        """
+        Starts or live-reconfigures the channel DSP host.
+        Uses `wavecontroller-dsp-host` (native Rust PipeWire RT filter with DeepFilterNet 3,
+        LV2, VST3, CLAP, LADSPA, crash isolation, and latency reporting) whenever available,
+        falling back to legacy `pipewire -c fx_*.conf` if the native binary is absent.
+        """
+        with self._lock:
+            if find_dsp_host_binary():
+                stages = self._build_native_stages(dsp_settings)
+                if not stages:
+                    self.stop()
+                    return False
+
+                # Stop legacy filter-chain if it was somehow running
+                self._stop_legacy_locked()
+                self._using_native = True
+                self.input_prefix = f"{self.node_tag}:input_"
+                self.output_prefix = f"{self.node_tag}:output_"
+
+                was_running = self._native.is_running
+                if not self._native.start(stages):
+                    log.warning(
+                        f"Native DSP host failed to start for '{self.channel_id}'; falling back to PipeWire filter-chain."
+                    )
+                    self._native.stop()
+                else:
+                    if not was_running:
+                        expected = (self.input_prefix, self.output_prefix)
+                        published = False
+                        for _ in range(25):
+                            if not self._native.is_running:
+                                break
+                            ports_list = pw_list_ports("all", with_ids=True)
+                            if all(any(prefix in port for port in ports_list) for prefix in expected):
+                                published = True
+                                break
+                            time.sleep(0.03)
+                        if not published:
+                            log.error(
+                                f"Native DSP host for '{self.channel_id}' did not publish PipeWire filter ports."
+                            )
+                            self._native.stop()
+                            return False
+                    st = self._native.get_cached_status()
+                    log.info(
+                        f"Native DSP host active for '{self.channel_id}' "
+                        f"({len(stages)} stages, latency={st.get('total_latency_ms', 0.0):.2f} ms)."
+                    )
+                    return True
+
+            # Legacy PipeWire filter-chain fallback
+            self._using_native = False
+            self.input_prefix = f"input.{self.node_tag}:input_"
+            self.output_prefix = f"output.{self.node_tag}:output_"
             self.stop()
 
             conf_path = self._generate_config(dsp_settings)
@@ -68,8 +290,6 @@ class ChannelFXChain:
                 self._process = None
                 return False
 
-            # A running child is not enough: the filter must publish both
-            # adapter nodes into the user's PipeWire graph before routing uses it.
             expected = (self.input_prefix, self.output_prefix)
             for _ in range(20):
                 if self._process.poll() is not None:
@@ -83,12 +303,11 @@ class ChannelFXChain:
                     self._process = None
                     return False
                 try:
-                    ports = subprocess.check_output(["pw-link", "-I", "-o"], text=True, stderr=subprocess.DEVNULL)
-                    ports += subprocess.check_output(["pw-link", "-I", "-i"], text=True, stderr=subprocess.DEVNULL)
-                    if all(any(prefix in port for port in ports.splitlines()) for prefix in expected):
+                    ports_list = pw_list_ports("all", with_ids=True)
+                    if all(any(prefix in port for port in ports_list) for prefix in expected):
                         log.info(f"Started PipeWire FX filter-chain for channel '{self.channel_id}' (PID {self._process.pid}).")
                         return True
-                except (OSError, subprocess.CalledProcessError):
+                except Exception:
                     pass
                 time.sleep(0.05)
 
@@ -96,23 +315,29 @@ class ChannelFXChain:
             self.stop()
             return False
 
-    def stop(self):
-        """Terminates the PipeWire filter-chain process gracefully."""
-        with self._lock:
-            if self._process:
+    def _stop_legacy_locked(self):
+        if self._process:
+            try:
+                if hasattr(os, "killpg") and hasattr(os, "getpgid"):
+                    os.killpg(os.getpgid(self._process.pid), signal.SIGTERM)
+                else:
+                    self._process.terminate()
+                self._process.wait(timeout=1.0)
+            except Exception:
                 try:
-                    if hasattr(os, "killpg") and hasattr(os, "getpgid"):
-                        os.killpg(os.getpgid(self._process.pid), signal.SIGTERM)
-                    else:
-                        self._process.terminate()
-                    self._process.wait(timeout=1.0)
+                    self._process.kill()
                 except Exception:
-                    try:
-                        self._process.kill()
-                    except Exception:
-                        pass
-                log.info(f"Stopped PipeWire FX filter-chain for channel '{self.channel_id}'.")
-                self._process = None
+                    pass
+            log.info(f"Stopped PipeWire FX filter-chain for channel '{self.channel_id}'.")
+            self._process = None
+
+    def stop(self):
+        """Terminates either the native DSP host or legacy filter-chain process gracefully."""
+        with self._lock:
+            if self._native.is_running:
+                self._native.stop()
+                log.info(f"Stopped native DSP host for channel '{self.channel_id}'.")
+            self._stop_legacy_locked()
 
     def _find_plugin(self, filename: str) -> Optional[str]:
         """Locates a LADSPA plugin (.so) in bundled assets, user directories, or system paths."""
@@ -132,6 +357,31 @@ class ChannelFXChain:
     def _find_rnnoise_plugin(self) -> Optional[str]:
         """Locates librnnoise_ladspa.so on the system or in bundled assets."""
         return self._find_plugin("librnnoise_ladspa.so")
+
+    def _get_enabled_external_plugins(self, settings: Dict[str, Any]) -> List[tuple]:
+        """Returns all enabled hostable external plugins (LV2, VST3, CLAP, LADSPA)."""
+        enabled = settings.get("external_plugins", {})
+        if not isinstance(enabled, dict):
+            return []
+
+        globally_enabled = config_manager.get("external_plugin_enabled", {})
+        if not isinstance(globally_enabled, dict):
+            globally_enabled = {}
+
+        intensity_map = settings.get("external_plugin_intensity", {})
+        if not isinstance(intensity_map, dict):
+            intensity_map = {}
+
+        plugins = []
+        for plugin_id, active in enabled.items():
+            if not active or not globally_enabled.get(plugin_id, True):
+                continue
+            plugin = plugin_scanner.get_plugin(plugin_id)
+            if not plugin or not FXChainManager.is_plugin_hostable(plugin):
+                continue
+            intensity = self._normalize_intensity(intensity_map.get(plugin_id, 50))
+            plugins.append((plugin, intensity))
+        return plugins
 
     def _get_enabled_external_lv2_plugins(self, settings: Dict[str, Any]) -> List[tuple]:
         enabled = settings.get("external_plugins", {})
@@ -260,16 +510,28 @@ class ChannelFXChain:
         return {}
 
     def update_builtin_intensity_live(self, dsp_key: str, intensity: int) -> bool:
-        return self._set_live_controls(self._builtin_intensity_controls(dsp_key, self._normalize_intensity(intensity)))
+        val = self._normalize_intensity(intensity)
+        if self._native.is_running:
+            return self._native.set_stage_intensity(dsp_key, float(val))
+        return self._set_live_controls(self._builtin_intensity_controls(dsp_key, val))
+
+    def update_external_plugin_intensity_live(self, plugin_id: str, intensity: int) -> bool:
+        val = self._normalize_intensity(intensity)
+        if self._native.is_running:
+            return self._native.set_stage_intensity(plugin_id, float(val))
+        return self.update_external_lv2_intensity_live(plugin_id, val)
 
     def update_external_lv2_intensity_live(self, plugin_id: str, intensity: int) -> bool:
+        val = self._normalize_intensity(intensity)
+        if self._native.is_running:
+            return self._native.set_stage_intensity(plugin_id, float(val))
         plugin = plugin_scanner.get_plugin(plugin_id)
         if not plugin or plugin.format != PluginFormat.LV2:
             return False
         stage_name = self._external_stage_name(plugin.id)
         controls = {
             f"{stage_name}:{symbol}": value
-            for symbol, value in self._build_external_lv2_controls(plugin, self._normalize_intensity(intensity)).items()
+            for symbol, value in self._build_external_lv2_controls(plugin, val).items()
         }
         return self._set_live_controls(controls)
 
@@ -586,22 +848,64 @@ class ChannelFXChain:
 
 
 class FXChainManager:
-    """Manages channel FX chain instances and lifecycle."""
+    """Manages channel FX chain instances, native DSP hosting, and telemetry."""
 
     def __init__(self):
         self._chains: Dict[str, ChannelFXChain] = {}
         self._lock = threading.RLock()
-        # Clean up any orphaned filter processes from previous crashes/restarts
+        self._recovery_callback = None
+        # Clean up any orphaned DSP processes from previous crashes/restarts
         try:
             subprocess.run(["pkill", "-f", "pipewire -c .*/filters/fx_.*\\.conf"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            subprocess.run(["pkill", "-f", "wavecontroller-dsp-host --channel"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         except Exception:
             pass
+
+    @staticmethod
+    def is_native_host_available() -> bool:
+        return bool(find_dsp_host_binary())
+
+    @staticmethod
+    def is_plugin_hostable(plugin) -> bool:
+        """Determines whether an indexed external plugin can be hosted live."""
+        if plugin is None or getattr(plugin, "is_builtin", False):
+            return False
+        if find_dsp_host_binary():
+            if plugin.format == PluginFormat.LV2:
+                return bool(plugin.path) and (
+                    bool(plugin.plugin_uri) or os.path.isdir(plugin.path)
+                )
+            if plugin.format == PluginFormat.VST3:
+                return bool(plugin.path or plugin.binary_path)
+            if plugin.format == PluginFormat.CLAP:
+                return bool(plugin.path or plugin.binary_path)
+            if plugin.format == PluginFormat.LADSPA:
+                return bool(plugin.is_user_installed and (plugin.binary_path or plugin.path))
+            return False
+        # Legacy PipeWire filter-chain fallback supports stereo LV2 only
+        return (
+            plugin.format == PluginFormat.LV2
+            and bool(plugin.plugin_uri)
+            and len(getattr(plugin, "audio_input_ports", [])) >= 2
+            and len(getattr(plugin, "audio_output_ports", [])) >= 2
+        )
+
+    def set_recovery_callback(self, callback) -> None:
+        with self._lock:
+            self._recovery_callback = callback
+            for ch in self._chains.values():
+                ch._native.on_recovery_callback = callback
 
     def get_chain(self, channel_id: str) -> ChannelFXChain:
         with self._lock:
             if channel_id not in self._chains:
-                self._chains[channel_id] = ChannelFXChain(channel_id)
+                self._chains[channel_id] = ChannelFXChain(
+                    channel_id, on_recovery_callback=self._recovery_callback
+                )
             return self._chains[channel_id]
+
+    def get_channel_telemetry(self, channel_id: str, refresh: bool = False) -> Dict[str, Any]:
+        return self.get_chain(channel_id).get_telemetry(refresh=refresh)
 
     def is_fx_enabled(self, channel_id: str) -> bool:
         """Determines if the master FX switch is enabled for this channel."""

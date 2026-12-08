@@ -3,6 +3,7 @@ import json
 import socket
 import threading
 from .config_manager import config_manager
+from .profile_manager import profile_manager as default_profile_manager
 from ..utils.logger import get_logger
 
 log = get_logger("IPCServer")
@@ -17,11 +18,13 @@ class IPCServer:
     Unix Domain Socket IPC Server allowing WaveController Plugin and StreamController
     to interact directly with WaveController sub-mixes, faders, and meters.
     """
-    def __init__(self, pipewire_mgr, peak_monitor, hardware_mgr, app=None):
+    def __init__(self, pipewire_mgr, peak_monitor, hardware_mgr, app=None, profile_mgr=None, ducking_engine=None):
         self.pipewire_mgr = pipewire_mgr
         self.peak_monitor = peak_monitor
         self.hardware_mgr = hardware_mgr
         self.app = app
+        self.profile_mgr = profile_mgr if profile_mgr is not None else default_profile_manager
+        self.ducking_engine = ducking_engine if ducking_engine is not None else getattr(pipewire_mgr, "ducking_engine", None)
         self.running = False
         self.server_sock = None
         self.thread = None
@@ -204,6 +207,10 @@ class IPCServer:
             res["master_states"] = self.pipewire_mgr.channel_master_states
             res["mix_states"] = self.pipewire_mgr.mix_states
             res["assigned_apps"] = self.pipewire_mgr.assigned_apps
+            if self.profile_mgr:
+                res["active_profile"] = self.profile_mgr.get_active_profile()
+            if self.ducking_engine:
+                res["ducking"] = self.ducking_engine.get_live_status()
         elif cmd == "get_volume":
             raw_target = req.get("channel_id") or req.get("target") or "mic"
             ch = self._match_channel_id(raw_target)
@@ -232,7 +239,8 @@ class IPCServer:
                 if vol is not None:
                     self.pipewire_mgr.set_channel_master_volume(ch, int(vol))
                     if self._is_wave_channel(ch):
-                        gain_db = int(round((int(vol) / 100.0) * 75.0))
+                        max_gain = float(self.hardware_mgr.get_max_gain_db()) if hasattr(self.hardware_mgr, "get_max_gain_db") else 75.0
+                        gain_db = int(round((int(vol) / 100.0) * max_gain))
                         self.hardware_mgr.set_gain(gain_db, transient=True)
                 if muted is not None:
                     self.pipewire_mgr.set_channel_master_mute(ch, bool(muted))
@@ -327,6 +335,10 @@ class IPCServer:
             res["monitor_mix_pct"] = self.hardware_mgr.get_monitor_mix()
             res["led_colors"] = getattr(self.hardware_mgr, "led_colors", {})
             res["elgato_info"] = self.hardware_mgr.get_elgato_device_info()
+            if hasattr(self.hardware_mgr, "get_elgato_capabilities"):
+                res["capabilities"] = self.hardware_mgr.get_elgato_capabilities()
+            if hasattr(self.hardware_mgr, "get_max_gain_db"):
+                res["gain_max_db"] = self.hardware_mgr.get_max_gain_db()
             from .elgato_wave import elgato_manager
             res["poll_thread_alive"] = bool(elgato_manager._poll_thread and elgato_manager._poll_thread.is_alive())
             res["on_state_changed_set"] = bool(elgato_manager.on_state_changed is not None)
@@ -338,8 +350,11 @@ class IPCServer:
                 self.hardware_mgr.set_gain(int(gain_val), transient=req.get("transient", False))
             elif "delta" in req:
                 curr = self.hardware_mgr.hardware_gain_db
-                self.hardware_mgr.set_gain(max(0, min(75, curr + int(req["delta"]))), transient=req.get("transient", False))
+                max_gain = int(self.hardware_mgr.get_max_gain_db()) if hasattr(self.hardware_mgr, "get_max_gain_db") else 75
+                self.hardware_mgr.set_gain(max(0, min(max_gain, curr + int(req["delta"]))), transient=req.get("transient", False))
             res["gain_db"] = self.hardware_mgr.hardware_gain_db
+            if hasattr(self.hardware_mgr, "get_max_gain_db"):
+                res["gain_max_db"] = self.hardware_mgr.get_max_gain_db()
         elif cmd == "set_monitor_mix":
             pct = req.get("percent", req.get("pct", 50))
             self.hardware_mgr.set_monitor_mix(int(pct), transient=req.get("transient", False))
@@ -560,6 +575,109 @@ class IPCServer:
             if self.pipewire_mgr.on_external_change_callback:
                 from gi.repository import GLib
                 GLib.idle_add(self.pipewire_mgr.on_external_change_callback)
+        elif cmd == "list_profiles":
+            res["profiles"] = self.profile_mgr.list_profiles() if self.profile_mgr else []
+            res["active_profile"] = self.profile_mgr.get_active_profile() if self.profile_mgr else ""
+        elif cmd == "get_active_profile":
+            res["active_profile"] = self.profile_mgr.get_active_profile() if self.profile_mgr else ""
+        elif cmd in ["switch_profile", "load_profile"]:
+            name = str(req.get("name") or "").strip()
+            if not name:
+                res["status"] = "error"
+                res["error"] = "Missing profile name"
+            elif not self.profile_mgr:
+                res["status"] = "error"
+                res["error"] = "ProfileManager unavailable"
+            else:
+                ok, msg = self.profile_mgr.load_profile(
+                    name,
+                    pipewire_mgr=self.pipewire_mgr,
+                    hardware_mgr=self.hardware_mgr,
+                    ducking_engine=self.ducking_engine,
+                )
+                res["status"] = "ok" if ok else "error"
+                res["message"] = msg
+                res["active_profile"] = self.profile_mgr.get_active_profile()
+                if ok and self.app:
+                    try:
+                        from gi.repository import GLib
+                        def _refresh_ui():
+                            win = getattr(self.app.props, "active_window", None)
+                            if win and hasattr(win, "refresh_after_profile_change"):
+                                win.refresh_after_profile_change()
+                            return False
+                        GLib.idle_add(_refresh_ui)
+                    except Exception:
+                        pass
+        elif cmd == "save_profile":
+            name = str(req.get("name") or "").strip()
+            desc = str(req.get("description") or "").strip()
+            if not name:
+                res["status"] = "error"
+                res["error"] = "Missing profile name"
+            elif not self.profile_mgr:
+                res["status"] = "error"
+                res["error"] = "ProfileManager unavailable"
+            else:
+                ok, msg = self.profile_mgr.save_profile(
+                    name,
+                    pipewire_mgr=self.pipewire_mgr,
+                    hardware_mgr=self.hardware_mgr,
+                    ducking_engine=self.ducking_engine,
+                    description=desc,
+                )
+                res["status"] = "ok" if ok else "error"
+                res["message"] = msg
+                res["active_profile"] = self.profile_mgr.get_active_profile()
+        elif cmd == "delete_profile":
+            name = str(req.get("name") or "").strip()
+            if not name:
+                res["status"] = "error"
+                res["error"] = "Missing profile name"
+            elif not self.profile_mgr:
+                res["status"] = "error"
+                res["error"] = "ProfileManager unavailable"
+            else:
+                ok, msg = self.profile_mgr.delete_profile(name)
+                res["status"] = "ok" if ok else "error"
+                res["message"] = msg
+                res["active_profile"] = self.profile_mgr.get_active_profile()
+        elif cmd == "get_ducking_state":
+            if self.ducking_engine:
+                res["ducking"] = self.ducking_engine.get_live_status()
+            else:
+                res["ducking"] = dict(config_manager.get("audio_ducking", {}) or {})
+        elif cmd == "set_ducking_enabled":
+            enabled = bool(req.get("enabled", False))
+            if self.ducking_engine:
+                self.ducking_engine.set_enabled(enabled)
+                res["ducking"] = self.ducking_engine.get_live_status()
+            else:
+                cfg = dict(config_manager.get("audio_ducking", {}) or {})
+                cfg["enabled"] = enabled
+                config_manager.set("audio_ducking", cfg, immediate=True)
+                res["ducking"] = cfg
+        elif cmd == "toggle_ducking":
+            if self.ducking_engine:
+                self.ducking_engine.toggle_enabled()
+                res["ducking"] = self.ducking_engine.get_live_status()
+            else:
+                cfg = dict(config_manager.get("audio_ducking", {}) or {})
+                cfg["enabled"] = not bool(cfg.get("enabled", False))
+                config_manager.set("audio_ducking", cfg, immediate=True)
+                res["ducking"] = cfg
+        elif cmd == "update_ducking_config":
+            updates = req.get("config") if isinstance(req.get("config"), dict) else {
+                k: v for k, v in req.items() if k != "command"
+            }
+            if self.ducking_engine:
+                self.ducking_engine.update_config(updates, save=True)
+                res["ducking"] = self.ducking_engine.get_live_status()
+            else:
+                cfg = dict(config_manager.get("audio_ducking", {}) or {})
+                cfg.update(updates)
+                config_manager.set("audio_ducking", cfg, immediate=True)
+                res["ducking"] = cfg
         elif cmd == "get_view_mode":
             mode = "full"
             if self.app:

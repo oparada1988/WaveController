@@ -28,8 +28,22 @@ from wavecontroller.engine.graph.process_classifier import (
 from wavecontroller.engine.routing.source_manager import MicrophoneSourceManager
 from wavecontroller.engine.routing.sink_manager import SubmixSinkManager
 from wavecontroller.engine.plugins.fx_chain import fx_manager
+from wavecontroller.engine.pw_control_client import pw_control
 from wavecontroller.utils.logger import get_logger
-from wavecontroller.utils.pipewire_utils import safe_pw_dump, invalidate_pw_dump_cache
+from wavecontroller.utils.pipewire_utils import (
+    invalidate_pw_dump_cache,
+    pw_create_adapter_node,
+    pw_delete_metadata,
+    pw_destroy_global,
+    pw_get_metadata,
+    pw_link_ports,
+    pw_list_links_map,
+    pw_list_ports,
+    pw_ping,
+    pw_set_metadata,
+    pw_unlink_ports,
+    safe_pw_dump,
+)
 
 log = get_logger("PipeWireManager")
 
@@ -123,6 +137,7 @@ class PipeWireManager:
         self._in_flight_nodes = set()
         self._pending_node_dispatches = {}
         self._last_dispatched_node_vol = {} # {node_id_str: (gain_rounded, is_muted)}
+        self._ducking_multipliers = {} # {(channel_id, canon_mix): float in (0.0..1.0]}
         self._unmuted_mix_sink_ids = set()
         self._proc_apps_cache = []
         self._proc_apps_cache_ts = 0.0
@@ -320,6 +335,16 @@ class PipeWireManager:
             pass
 
         self.running = True
+        pw_control.add_event_callback(self._on_pw_control_event)
+        if pw_control.start(wait_ready_s=1.5):
+            log.info("[WaveController.PipeWire] Native libpipewire control plane active (zero-fork mode).")
+        self.fx_manager.set_recovery_callback(
+            lambda ch_id: threading.Thread(
+                target=self._sync_channel_audio_routing,
+                kwargs={"channel_id": ch_id},
+                daemon=True,
+            ).start()
+        )
         self.refresh_devices()
         self._ensure_virtual_mix_nodes()
         self._publish_wireplumber_route_guard(force=True)
@@ -354,14 +379,10 @@ class PipeWireManager:
             return False
 
         min_q = min(128, quantum)
-        subprocess.run(["pw-metadata", "-n", "settings", "0", "clock.min-quantum", str(min_q)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        result = subprocess.run(
-            ["pw-metadata", "-n", "settings", "0", "clock.quantum", str(quantum)],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL
-        )
-        subprocess.run(["pw-metadata", "-n", "settings", "0", "clock.force-quantum", str(quantum)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        if result.returncode == 0:
+        pw_set_metadata("settings", 0, "clock.min-quantum", str(min_q))
+        ok = pw_set_metadata("settings", 0, "clock.quantum", str(quantum))
+        pw_set_metadata("settings", 0, "clock.force-quantum", str(quantum))
+        if ok:
             config_manager.set("pipewire_quantum", quantum, immediate=True)
             log.info(f"[WaveController.PipeWire] Set global quantum to {quantum} frames (force-quantum locked)")
             return True
@@ -430,30 +451,33 @@ class PipeWireManager:
                     if sub_clean not in valid_submix_names:
                         obj_id = obj.get("id")
                         if obj_id:
-                            subprocess.run(["pw-cli", "destroy", str(obj_id)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                            pw_destroy_global(obj_id)
+                elif "WaveController_fx_" in n_name:
+                    # Live pre-fader DSP filter nodes are owned by FXChainManager, never prune here
+                    continue
                 elif n_name.startswith("WaveController_") or n_desc.startswith("WaveController "):
                     if n_name not in needed_nodes:
                         obj_id = obj.get("id")
                         if obj_id:
-                            subprocess.run(["pw-cli", "destroy", str(obj_id)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                            pw_destroy_global(obj_id)
                     elif props.get("media.class") != needed_nodes[n_name][1]:
                         obj_id = obj.get("id")
                         if obj_id:
-                            subprocess.run(["pw-cli", "destroy", str(obj_id)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                            pw_destroy_global(obj_id)
                     elif (str(props.get("node.hidden", False)).lower() in ("true", "1")) != needed_nodes[n_name][2]:
                         obj_id = obj.get("id")
                         if obj_id:
-                            subprocess.run(["pw-cli", "destroy", str(obj_id)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                            pw_destroy_global(obj_id)
                     elif n_desc != needed_nodes[n_name][0]:
                         # Description changed! Destroy stale node so it is recreated with updated description
                         obj_id = obj.get("id")
                         if obj_id:
-                            subprocess.run(["pw-cli", "destroy", str(obj_id)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                            pw_destroy_global(obj_id)
                     elif n_name in existing_active_names:
                         # Duplicate node with identical name already tracked! Destroy duplicate to ensure strict 1:1 node cardinality
                         obj_id = obj.get("id")
                         if obj_id:
-                            subprocess.run(["pw-cli", "destroy", str(obj_id)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                            pw_destroy_global(obj_id)
                     else:
                         existing_active_names.add(n_name)
         except Exception:
@@ -466,22 +490,13 @@ class PipeWireManager:
             media_class = node_tuple[1]
             is_hidden = node_tuple[2]
             if node_name not in existing_active_names:
-                hidden_value = "true" if is_hidden else "false"
-                cmd = f'{{ factory.name=support.null-audio-sink node.name="{node_name}" node.description="{desc}" media.class={media_class} node.hidden={hidden_value} object.linger=true }}'
-                try:
-                    result = subprocess.run(
-                        ["pw-cli", "create-node", "adapter", cmd],
-                        stdout=subprocess.PIPE,
-                        stderr=subprocess.PIPE,
-                        text=True,
-                    )
-                except OSError as exc:
-                    log.error(f"[WaveController.PipeWire] Could not create node '{node_name}': {exc}")
-                    continue
-
-                if result.returncode != 0:
-                    detail = (result.stderr or result.stdout or "").strip()
-                    log.error(f"[WaveController.PipeWire] Failed to create node '{node_name}' (exit {result.returncode}): {detail}")
+                if not pw_create_adapter_node(
+                    node_name=node_name,
+                    description=desc,
+                    media_class=media_class,
+                    node_hidden=is_hidden,
+                ):
+                    log.error(f"[WaveController.PipeWire] Failed to create node '{node_name}'")
                     continue
                 nodes_created = True
 
@@ -492,7 +507,7 @@ class PipeWireManager:
             registered = {}
             for _ in range(10):
                 try:
-                    data = safe_pw_dump()
+                    data = safe_pw_dump(force_refresh=True)
                     registered = {}
                     for obj in data:
                         name = obj.get("info", {}).get("props", {}).get("node.name")
@@ -512,7 +527,7 @@ class PipeWireManager:
             # same-named devices for routing/default selection to disagree on.
             for name, node_ids in registered.items():
                 for node_id in sorted(node_id for node_id in node_ids if node_id is not None)[1:]:
-                    subprocess.run(["pw-cli", "destroy", str(node_id)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    pw_destroy_global(node_id)
 
         with self._lock:
             self._mix_node_ids_cache.clear()
@@ -558,10 +573,8 @@ class PipeWireManager:
 
         # 1. Gracefully reconnect all active app streams back to physical default audio sink
         try:
-            out_ports_raw = subprocess.check_output(["pw-link", "-o"], text=True, stderr=subprocess.DEVNULL)
-            in_ports_raw = subprocess.check_output(["pw-link", "-i"], text=True, stderr=subprocess.DEVNULL)
-            out_ports = [l.strip() for l in out_ports_raw.splitlines() if l.strip()]
-            in_ports = [l.strip() for l in in_ports_raw.splitlines() if l.strip()]
+            out_ports = pw_list_ports("out", with_ids=False)
+            in_ports = pw_list_ports("in", with_ids=False)
 
             # Determine default physical playback ports
             default_phys_in = []
@@ -609,6 +622,7 @@ class PipeWireManager:
             self._mix_node_ids_cache.clear()
             self._mix_volume_queue.clear()
             self._last_dispatched_node_vol.clear()
+            self._ducking_multipliers.clear()
             self._unmuted_mix_sink_ids.clear()
 
         # Stop any running DSP FX filter chains
@@ -634,7 +648,7 @@ class PipeWireManager:
                     # Destroy WaveController virtual nodes so PipeWire falls back to physical devices
                     if n_name.startswith("WaveController_Channel_") or n_name.startswith("WaveController_") or n_name.startswith("input.WaveController_") or n_name.startswith("output.WaveController_"):
                         if obj_id:
-                            subprocess.run(["pw-cli", "destroy", str(obj_id)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                            pw_destroy_global(obj_id)
                     elif media_class == "Audio/Sink" and (n_name.startswith("alsa_output.") or props.get("device.api") == "alsa"):
                         if not phys_sink_id or "elgato" in n_name.lower() or "wave" in n_name.lower():
                             phys_sink_id = obj_id
@@ -654,14 +668,20 @@ class PipeWireManager:
                     props = obj.get("info", {}).get("props", {})
                     if props.get("media.class") == "Stream/Output/Audio":
                         nid = str(obj["id"])
-                        subprocess.run(["pw-metadata", "-n", "default", "-d", nid, "target.object"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                        subprocess.run(["pw-metadata", "-n", "default", "-d", nid, "target.node"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                        pw_delete_metadata("default", nid, "target.object")
+                        pw_delete_metadata("default", nid, "target.node")
 
             # 6. Stop all channel FX filter chains
             try:
                 self.fx_manager.stop_all()
             except Exception:
                 pass
+        except Exception:
+            pass
+
+        try:
+            pw_control.remove_event_callback(self._on_pw_control_event)
+            pw_control.stop()
         except Exception:
             pass
 
@@ -772,6 +792,7 @@ class PipeWireManager:
         """Prepares PipeWire manager for system sleep/suspend."""
         log.info("[WaveController.PipeWire] System going to sleep: pausing volume guards & engaging resume mute shield...")
         self._is_sleeping = True
+        self.clear_ducking_multipliers()
         self.engage_resume_mute_shield()
 
     def on_system_resume(self):
@@ -781,12 +802,10 @@ class PipeWireManager:
 
         # 0. Wait for PipeWire daemon to be responsive before re-provisioning
         for attempt in range(20):
-            try:
-                subprocess.check_output(["pw-cli", "info", "0"], text=True, stderr=subprocess.DEVNULL, timeout=1.0)
+            if pw_ping(timeout=1.0):
                 log.info(f"[WaveController.PipeWire] PipeWire daemon ready on attempt {attempt + 1}")
                 break
-            except Exception:
-                time.sleep(0.15)
+            time.sleep(0.15)
 
         # 1. Clear stale caches — PipeWire node IDs are invalid after suspend
         with self._lock:
@@ -835,6 +854,7 @@ class PipeWireManager:
         # 6. Trigger volume event to dispatch to PipeWire nodes immediately
         with self._lock:
             self._last_dispatched_node_vol.clear()
+            self._ducking_multipliers.clear()
             self._unmuted_mix_sink_ids.clear()
             self._volume_event.set()
 
@@ -878,9 +898,40 @@ class PipeWireManager:
                 pass
             time.sleep(0.25) # 4 Hz source-volume poller; graph work is rate-limited above
 
+    def _on_pw_control_event(self, ev_name: str, payload: dict):
+        """Handles structured real-time PipeWire registry events from the native Rust daemon."""
+        if not getattr(self, "running", False):
+            return
+        if ev_name == "metadata_default_added":
+            threading.Thread(
+                target=self._publish_wireplumber_route_guard,
+                kwargs={"force": True},
+                daemon=True,
+            ).start()
+            return
+        if ev_name in ("stream_node_added", "stream_node_running", "stream_port_added"):
+            self._schedule_stream_watch_reconcile()
+            return
+        if ev_name == "reconnected":
+            log.info(
+                "[WaveController.PipeWire] Native libpipewire daemon reconnected; re-syncing graph & route guard."
+            )
+            invalidate_pw_dump_cache()
+            invalidate_port_metadata_cache()
+            self.invalidate_pw_links_cache()
+
+            def _resync_after_reconnect():
+                if not getattr(self, "running", False) or getattr(self, "_is_sleeping", False):
+                    return
+                self._publish_wireplumber_route_guard(force=True)
+                self._ensure_virtual_mix_nodes()
+
+            threading.Thread(target=_resync_after_reconnect, daemon=True).start()
+
     def _realtime_stream_watch_loop(self):
         """
-        Watches the live PipeWire event stream (via `pw-mon`) for newly-created
+        Watches the live PipeWire event stream (via native `wavecontroller-pw-control`
+        when connected, with automatic `pw-mon` fallback if offline) for newly-created
         Stream/Output/Audio nodes (e.g. Spotify or a Chrome tab starting playback)
         and immediately triggers a fast non-blocking reconciliation pass, instead
         of waiting for the periodic poll in _external_sync_loop.
@@ -889,6 +940,9 @@ class PipeWireManager:
         """
         backoff = 1.0
         while self.running:
+            if pw_control.is_connected():
+                time.sleep(0.5)
+                continue
             proc = None
             try:
                 proc = subprocess.Popen(
@@ -971,7 +1025,7 @@ class PipeWireManager:
                         block_lines = []
                     else:
                         block_lines.append(stripped)
-                    if not self.running:
+                    if not self.running or pw_control.is_connected():
                         break
                 _flush(block_kind, block_lines)
             except FileNotFoundError:
@@ -1413,38 +1467,50 @@ class PipeWireManager:
             with guard_lock:
                 if not force and getattr(self, "_last_route_guard_json", None) == payload_json:
                     return
-                res = subprocess.run(
-                    ["pw-metadata", "-n", "default", "0", ROUTE_GUARD_METADATA_KEY, payload_json, "Spa:String:JSON"],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    timeout=2,
-                )
-                if res.returncode == 0:
-                    self._last_route_guard_json = payload_json
+                if pw_control.is_connected():
+                    ok = pw_control.set_metadata(
+                        "default",
+                        0,
+                        ROUTE_GUARD_METADATA_KEY,
+                        payload_json,
+                        value_type="Spa:String:JSON",
+                        timeout=2.0,
+                    )
+                    if ok:
+                        self._last_route_guard_json = payload_json
+                else:
+                    res = subprocess.run(
+                        ["pw-metadata", "-n", "default", "0", ROUTE_GUARD_METADATA_KEY, payload_json, "Spa:String:JSON"],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=2,
+                    )
+                    if res.returncode == 0:
+                        self._last_route_guard_json = payload_json
         except Exception:
             pass
 
     def _clear_wireplumber_route_guard(self):
         """Removes WaveController's proactive route-guard metadata so WirePlumber routes normally."""
-        try:
-            guard_lock = getattr(self, "_route_guard_lock", None)
-            if guard_lock is not None:
-                with guard_lock:
-                    self._last_route_guard_json = None
-                    subprocess.run(
-                        ["pw-metadata", "-n", "default", "-d", "0", ROUTE_GUARD_METADATA_KEY],
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                        timeout=2,
-                    )
+        def _do_clear():
+            self._last_route_guard_json = None
+            if pw_control.is_connected():
+                pw_control.delete_metadata("default", 0, ROUTE_GUARD_METADATA_KEY, timeout=2.0)
             else:
-                self._last_route_guard_json = None
                 subprocess.run(
                     ["pw-metadata", "-n", "default", "-d", "0", ROUTE_GUARD_METADATA_KEY],
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
                     timeout=2,
                 )
+
+        try:
+            guard_lock = getattr(self, "_route_guard_lock", None)
+            if guard_lock is not None:
+                with guard_lock:
+                    _do_clear()
+            else:
+                _do_clear()
         except Exception:
             pass
 
@@ -1469,21 +1535,12 @@ class PipeWireManager:
                             nid = obj["id"]
                             if nid not in self._bound_stream_nodes:
                                 if target_sink:
-                                    subprocess.run(
-                                        ["pw-metadata", "-n", "default", str(nid), "target.object", target_sink],
-                                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
-                                    )
+                                    pw_set_metadata("default", nid, "target.object", target_sink)
                                 else:
                                     # Clear stale target bindings without setting target.node=-1 (which causes
                                     # WirePlumber/pipewire-pulse to unlink and pause/cork non-exposed game streams).
-                                    subprocess.run(
-                                        ["pw-metadata", "-n", "default", "-d", str(nid), "target.object"],
-                                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
-                                    )
-                                    subprocess.run(
-                                        ["pw-metadata", "-n", "default", "-d", str(nid), "target.node"],
-                                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
-                                    )
+                                    pw_delete_metadata("default", nid, "target.object")
+                                    pw_delete_metadata("default", nid, "target.node")
                                 self._bound_stream_nodes.add(nid)
                                 self._bound_unassigned_nodes.discard(nid)
         except Exception:
@@ -1501,14 +1558,8 @@ class PipeWireManager:
                         if self._node_matches_tokens(props, tokens):
                             nid = obj["id"]
                             self._bound_stream_nodes.discard(nid)
-                            subprocess.run(
-                                ["pw-metadata", "-n", "default", "-d", str(nid), "target.object"],
-                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
-                            )
-                            subprocess.run(
-                                ["pw-metadata", "-n", "default", "-d", str(nid), "target.node"],
-                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
-                            )
+                            pw_delete_metadata("default", nid, "target.object")
+                            pw_delete_metadata("default", nid, "target.node")
                             self._bound_unassigned_nodes.discard(nid)
                             # Ensure stream is audible at unity gain
                             subprocess.run(["wpctl", "set-volume", str(nid), "1.00"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -1528,15 +1579,14 @@ class PipeWireManager:
                         nid = str(obj["id"])
                         self._bound_stream_nodes.discard(obj["id"])
                         self._bound_unassigned_nodes.discard(obj["id"])
-                        subprocess.run(["pw-metadata", "-n", "default", "-d", nid, "target.object"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                        subprocess.run(["pw-metadata", "-n", "default", "-d", nid, "target.node"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                        pw_delete_metadata("default", nid, "target.object")
+                        pw_delete_metadata("default", nid, "target.node")
                         subprocess.run(["wpctl", "set-volume", nid, "1.00"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                         subprocess.run(["wpctl", "set-mute", nid, "0"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
             fallback_in = self._get_default_sink_playback_ports()
             if fallback_in:
-                out_ports_raw = subprocess.check_output(["pw-link", "-o"], text=True, stderr=subprocess.DEVNULL)
-                out_ports = [l.strip() for l in out_ports_raw.splitlines() if l.strip()]
+                out_ports = pw_list_ports("out", with_ids=False)
                 app_ports = []
                 for p in out_ports:
                     if p.startswith("WaveController_") or p.startswith("output.WaveController_") or p.startswith("alsa_") or p.startswith("wave_"):
@@ -1551,13 +1601,11 @@ class PipeWireManager:
     def _get_system_default_sink_name(self) -> str:
         """Returns the system default audio sink node name configured in PipeWire/WirePlumber."""
         try:
-            out = subprocess.check_output(["pw-metadata", "-n", "default", "0", "default.audio.sink"], text=True, stderr=subprocess.DEVNULL)
-            for line in out.splitlines():
-                if "key:'default.audio.sink'" in line and "value:'" in line:
-                    val_str = line.split("value:'")[1].split("'")[0]
-                    parsed = json.loads(val_str)
-                    if isinstance(parsed, dict) and parsed.get("name"):
-                        return parsed["name"]
+            val_str = pw_get_metadata("default", 0, "default.audio.sink")
+            if val_str:
+                parsed = json.loads(val_str)
+                if isinstance(parsed, dict) and parsed.get("name"):
+                    return parsed["name"]
         except Exception:
             pass
         return ""
@@ -1566,8 +1614,7 @@ class PipeWireManager:
         """Finds input/playback ports for fallback/unassigned audio routing (System Default Physical Sink)."""
         sys_def = self._get_system_default_sink_name()
         try:
-            in_ports_raw = subprocess.check_output(["pw-link", "-i"], text=True, stderr=subprocess.DEVNULL)
-            in_ports = [l.strip() for l in in_ports_raw.splitlines() if l.strip()]
+            in_ports = pw_list_ports("in", with_ids=False)
             if sys_def:
                 sys_matched = [p for p in in_ports if p.startswith(f"{sys_def}:") and (":playback_" in p or ":input_" in p)]
                 if sys_matched:
@@ -1621,24 +1668,10 @@ class PipeWireManager:
             target_node_name = self._get_selected_virtual_output_node_name()
             all_in_ports = in_ports
             if all_in_ports is None:
-                try:
-                    try:
-                        raw_ports = subprocess.check_output(["pw-link", "-I", "-i"], text=True, stderr=subprocess.DEVNULL)
-                    except Exception:
-                        raw_ports = subprocess.check_output(["pw-link", "-i"], text=True, stderr=subprocess.DEVNULL)
-                    all_in_ports = [line.strip() for line in raw_ports.splitlines() if line.strip()]
-                except Exception:
-                    all_in_ports = []
+                all_in_ports = pw_list_ports("in", with_ids=True)
 
             if out_ports is None:
-                try:
-                    try:
-                        raw_out = subprocess.check_output(["pw-link", "-I", "-o"], text=True, stderr=subprocess.DEVNULL)
-                    except Exception:
-                        raw_out = subprocess.check_output(["pw-link", "-o"], text=True, stderr=subprocess.DEVNULL)
-                    out_ports = [line.strip() for line in raw_out.splitlines() if line.strip()]
-                except Exception:
-                    out_ports = []
+                out_ports = pw_list_ports("out", with_ids=True)
 
             if links_map is None:
                 links_map = self._get_pw_links_map()
@@ -1733,19 +1766,13 @@ class PipeWireManager:
                 if is_assigned:
                     # If the app is now assigned, remove it from unassigned tracking and clear metadata fallback
                     if nid in self._bound_unassigned_nodes:
-                        subprocess.run(
-                            ["pw-metadata", "-d", "-n", "default", str(nid), "target.object"],
-                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
-                        )
+                        pw_delete_metadata("default", nid, "target.object")
                     self._bound_unassigned_nodes.discard(nid)
                     continue
 
                 # 5. This is a genuinely unassigned stream — bind it to the selected fallback
                 if nid not in self._bound_unassigned_nodes:
-                    subprocess.run(
-                        ["pw-metadata", "-n", "default", str(nid), "target.object", target_node_name],
-                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
-                    )
+                    pw_set_metadata("default", nid, "target.object", target_node_name)
                     self._bound_unassigned_nodes.add(nid)
                     log.info(f"[WaveController.PipeWire] Unassigned stream '{app_name or node_name}' (id={nid}) "
                              f"bound to fallback output '{target_node_name}'.")
@@ -1793,12 +1820,12 @@ class PipeWireManager:
                         stale_clean = re.sub(r'^\d+\s+', '', d_str).strip()
                         stale_target = d_str.split()[0] if d_str.split()[0].isdigit() else stale_clean
                         if stale_clean.startswith(("alsa_output.", "WaveController_Channel_", "WaveController_personal_Sink:", "input.WaveController_submix_")) and not stale_clean.startswith(f"{target_node_name}:"):
-                            subprocess.run(["pw-link", "-d", src_target, stale_target], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                            pw_unlink_ports(src_target, stale_target)
                     for dest in target_fl:
                         clean_dest = re.sub(r'^\d+\s+', '', dest).strip()
                         dest_target = dest.split()[0] if dest and dest.split()[0].isdigit() else clean_dest
                         if clean_dest not in existing_dests:
-                            subprocess.run(["pw-link", src_target, dest_target], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                            pw_link_ports(src_target, dest_target)
 
                 for src_target, src_clean in app_fr_ports:
                     if str(src_target).isdigit():
@@ -1813,12 +1840,12 @@ class PipeWireManager:
                         stale_clean = re.sub(r'^\d+\s+', '', d_str).strip()
                         stale_target = d_str.split()[0] if d_str.split()[0].isdigit() else stale_clean
                         if stale_clean.startswith(("alsa_output.", "WaveController_Channel_", "WaveController_personal_Sink:", "input.WaveController_submix_")) and not stale_clean.startswith(f"{target_node_name}:"):
-                            subprocess.run(["pw-link", "-d", src_target, stale_target], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                            pw_unlink_ports(src_target, stale_target)
                     for dest in target_fr:
                         clean_dest = re.sub(r'^\d+\s+', '', dest).strip()
                         dest_target = dest.split()[0] if dest and dest.split()[0].isdigit() else clean_dest
                         if clean_dest not in existing_dests:
-                            subprocess.run(["pw-link", src_target, dest_target], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                            pw_link_ports(src_target, dest_target)
 
         except Exception:
             pass
@@ -1832,13 +1859,7 @@ class PipeWireManager:
             return
 
         try:
-            try:
-                o_raw = subprocess.check_output(["pw-link", "-I", "-o"], text=True, stderr=subprocess.DEVNULL)
-            except Exception:
-                o_raw = ""
-            if not o_raw:
-                o_raw = subprocess.check_output(["pw-link", "-o"], text=True, stderr=subprocess.DEVNULL)
-            out_ports = [l.strip() for l in o_raw.splitlines() if l.strip()]
+            out_ports = pw_list_ports("out", with_ids=True)
 
             # Quick filter for candidate non-WaveController application output ports
             app_ports = []
@@ -1916,10 +1937,7 @@ class PipeWireManager:
                         is_auth = dp_clean.startswith(channel_sink_prefix) or dp_clean.startswith(submix_prefix) or dp_clean.startswith("wave_meter_") or dp_clean.startswith("WaveController_fx_") or dp_clean.startswith("input.WaveController_fx_") or (not has_active_sink_mix and dp_clean.startswith("alsa_output."))
                         if not is_auth:
                             dp_target = dp.split()[0] if dp and dp.split()[0].isdigit() else dp
-                            try:
-                                subprocess.run(["pw-link", "-d", sp_target, dp_target], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                            except Exception:
-                                pass
+                            pw_unlink_ports(sp_target, dp_target)
                             need_sync = True
 
                     # 2. Verify app is cleanly attached to its pre-fader channel ingestion sink or ALL active submixes
@@ -1941,14 +1959,7 @@ class PipeWireManager:
 
                 if need_sync:
                     if in_ports is None:
-                        try:
-                            try:
-                                i_raw = subprocess.check_output(["pw-link", "-I", "-i"], text=True, stderr=subprocess.DEVNULL, timeout=3)
-                            except Exception:
-                                i_raw = subprocess.check_output(["pw-link", "-i"], text=True, stderr=subprocess.DEVNULL, timeout=3)
-                            in_ports = [l.strip() for l in i_raw.splitlines() if l.strip()]
-                        except Exception:
-                            in_ports = []
+                        in_ports = pw_list_ports("in", with_ids=True)
                     self._sync_channel_audio_routing(channel_id=ch_id, out_ports=out_ports, in_ports=in_ports, links_map=links_map, port_meta=port_meta)
                     for app in assigned:
                         self._bind_app_to_wireplumber_target(app, ch_id)
@@ -2530,10 +2541,7 @@ class PipeWireManager:
                                     and not dest_clean.startswith(f"WaveController_Channel_{channel_id}:")
                                 )
                             ):
-                                try:
-                                    subprocess.run(["pw-link", "-d", src_target, dest_target], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                                except Exception:
-                                    pass
+                                pw_unlink_ports(src_target, dest_target)
             except Exception:
                 pass
 
@@ -2570,10 +2578,7 @@ class PipeWireManager:
                             dest_clean.startswith(f"WaveController_Channel_{channel_id}:") or
                             dest_clean.startswith("WaveController_personal_mix_Sink:")
                         ):
-                            try:
-                                subprocess.run(["pw-link", "-d", src_target, dest_target], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                            except Exception:
-                                pass
+                            pw_unlink_ports(src_target, dest_target)
         except Exception:
             pass
 
@@ -2789,7 +2794,8 @@ class PipeWireManager:
                 if is_mic and getattr(self.hardware_mgr, "is_elgato", False):
                     gain_db = getattr(self.hardware_mgr, "hardware_gain_db", None)
                     if gain_db is not None:
-                        return max(0, min(100, int(round((gain_db / 75.0) * 100))))
+                        max_gain = float(self.hardware_mgr.get_max_gain_db()) if hasattr(self.hardware_mgr, "get_max_gain_db") else 75.0
+                        return max(0, min(100, int(round((gain_db / max(1.0, max_gain)) * 100))))
             st = self.channel_master_states.get(channel_id, {})
             return st.get("volume", 80)
 
@@ -3075,6 +3081,105 @@ class PipeWireManager:
 
         threading.Thread(target=_worker, args=(n_id_str,), daemon=True).start()
 
+    def set_ducking_multiplier(self, ch_id: str, mix_id: str, scale: float):
+        """Applies a non-destructive runtime ducking attenuation multiplier without mutating saved fader state."""
+        canon_mix = self._match_mix_id(mix_id)
+        key = (ch_id, canon_mix)
+        clamped = max(0.02, min(1.0, float(scale)))
+        with self._lock:
+            prev = self._ducking_multipliers.get(key, 1.0)
+            if abs(prev - clamped) < 0.008 and not (clamped >= 0.999 and prev < 0.999):
+                return
+            if clamped >= 0.999:
+                self._ducking_multipliers.pop(key, None)
+            else:
+                self._ducking_multipliers[key] = clamped
+            if not self.is_channel_mix_enabled(ch_id, canon_mix):
+                return
+            st = self.channel_states.get(ch_id, {}).get(canon_mix, {})
+            vol_pct = st.get("volume", 80)
+            is_muted = st.get("muted", False)
+            self._submix_volume_queue[key] = (vol_pct, is_muted)
+            self._volume_event.set()
+
+    def clear_ducking_multipliers(self):
+        """Releases all active ducking attenuation multipliers back to unity (1.0) cleanly."""
+        with self._lock:
+            keys = list(self._ducking_multipliers.keys())
+            self._ducking_multipliers.clear()
+            for ch_id, canon_mix in keys:
+                if self.is_channel_mix_enabled(ch_id, canon_mix):
+                    st = self.channel_states.get(ch_id, {}).get(canon_mix, {})
+                    self._submix_volume_queue[(ch_id, canon_mix)] = (st.get("volume", 80), st.get("muted", False))
+            if keys:
+                self._volume_event.set()
+
+    def apply_profile_state(self, mixer_data: dict):
+        """Atomically applies a Named Profile mixer snapshot without blanket process kills."""
+        import copy as _copy
+        if not isinstance(mixer_data, dict):
+            return
+
+        obsolete_keys = []
+        with self._lock:
+            if "channels" in mixer_data:
+                self.channels = _copy.deepcopy(mixer_data["channels"])
+            if "mixes" in mixer_data:
+                self.mixes = _copy.deepcopy(mixer_data["mixes"])
+            if "assigned_apps" in mixer_data:
+                self.assigned_apps = _copy.deepcopy(mixer_data["assigned_apps"])
+            if "channel_states" in mixer_data:
+                self.channel_states = _copy.deepcopy(mixer_data["channel_states"])
+            if "channel_master_states" in mixer_data:
+                self.channel_master_states = _copy.deepcopy(mixer_data["channel_master_states"])
+            if "mix_states" in mixer_data:
+                self.mix_states = _copy.deepcopy(mixer_data["mix_states"])
+
+            self._init_default_states()
+            self._ducking_multipliers.clear()
+            self._mix_node_ids_cache.clear()
+
+            # Compute active (ch_id, mix_id) pairs so only removed submix loopbacks are stopped granularly
+            valid_ch_ids = {c.get("id") for c in self.channels if c.get("id")}
+            valid_mix_ids = {m.get("id") for m in self.mixes if m.get("id")}
+            for pair in list(self._submix_procs.keys()):
+                ch_id, m_id = pair
+                if ch_id not in valid_ch_ids or m_id not in valid_mix_ids or not self.is_channel_mix_enabled(ch_id, m_id):
+                    obsolete_keys.append(pair)
+
+        for ch_id, m_id in obsolete_keys:
+            try:
+                self._stop_submix_loopback(ch_id, m_id)
+            except Exception:
+                pass
+
+        # Re-sync virtual mix nodes, DSP FX chains, routing, and volumes in background if engine is running
+        if self.running:
+            def _sync_after_profile():
+                try:
+                    self._ensure_virtual_mix_nodes()
+                    self.reload_channel_fx()
+                    self._refresh_node_cache()
+                    self._sync_channel_audio_routing()
+                    self._notify_peak_monitor_refresh()
+                    with self._lock:
+                        for ch in self.channels:
+                            ch_id = ch["id"]
+                            for mx_id, st in self.channel_states.get(ch_id, {}).items():
+                                if self.is_channel_mix_enabled(ch_id, mx_id):
+                                    self._submix_volume_queue[(ch_id, mx_id)] = (st.get("volume", 80), st.get("muted", False))
+                        for mx in self.mixes:
+                            mx_id = mx["id"]
+                            st = self.mix_states.get(mx_id, {})
+                            self._mix_volume_queue[mx_id] = (st.get("volume", 100), st.get("muted", False))
+                        self._volume_event.set()
+                except Exception as e:
+                    log.warning(f"[WaveController.PipeWire] Profile sync error: {e}")
+
+            threading.Thread(target=_sync_after_profile, daemon=True, name="WaveController-ProfileSync").start()
+
+        self.dispatch_external_change("profile", None, None)
+
     def _apply_submix_gain(self, ch_id: str, m_id: str, vol_pct: int, is_muted: bool):
         """Applies independent sub-mix attenuation to dedicated PipeWire loopback stream node using broadcast fader curve."""
         canon_mix = self._match_mix_id(m_id)
@@ -3088,6 +3193,9 @@ class PipeWireManager:
                 master_mute = self.get_channel_master_mute(ch_id)
                 gain = gain * self._pct_to_pipewire_gain(master_vol)
                 is_muted = is_muted or master_mute
+        duck_scale = self._ducking_multipliers.get(key, 1.0)
+        if duck_scale < 0.999:
+            gain = gain * duck_scale
         
         node_ids = self._submix_node_ids.get(key, [])
         if not node_ids:
@@ -3497,17 +3605,13 @@ class PipeWireManager:
                             continue
                         if unlink and not already_linked:
                             continue
-                    cmd = ["pw-link"]
                     if unlink:
-                        cmd.append("-d")
                         if "submix_" in port_name and ("_sink:playback_" in dst_port_name or "_source:input_" in dst_port_name):
                             log.warning(f"[WaveController.PipeWire] _link_stereo_ports UNLINKING submix output -> mix input: {src_p} -x-> {dst_p}")
-                    cmd.extend([src_target, dst_target])
-                    try:
-                        subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                        self.invalidate_pw_links_cache()
-                    except Exception:
-                        pass
+                        pw_unlink_ports(src_target, dst_target)
+                    else:
+                        pw_link_ports(src_target, dst_target)
+                    self.invalidate_pw_links_cache()
 
     @staticmethod
     def _get_playback_channel_output_ports(exposed: bool, app_ports: list, sink_monitor_ports: list) -> list:
@@ -3527,28 +3631,10 @@ class PipeWireManager:
         port_meta to skip redundant subprocess round-trips and shave reaction latency.
         """
         if out_ports is None:
-            try:
-                try:
-                    out_ports_raw = subprocess.check_output(["pw-link", "-I", "-o"], text=True, stderr=subprocess.DEVNULL, timeout=3)
-                except Exception:
-                    out_ports_raw = ""
-                if not out_ports_raw:
-                    out_ports_raw = subprocess.check_output(["pw-link", "-o"], text=True, stderr=subprocess.DEVNULL, timeout=3)
-                out_ports = [l.strip() for l in out_ports_raw.splitlines() if l.strip()]
-            except Exception:
-                out_ports = []
+            out_ports = pw_list_ports("out", with_ids=True)
 
         if in_ports is None:
-            try:
-                try:
-                    in_ports_raw = subprocess.check_output(["pw-link", "-I", "-i"], text=True, stderr=subprocess.DEVNULL, timeout=3)
-                except Exception:
-                    in_ports_raw = ""
-                if not in_ports_raw:
-                    in_ports_raw = subprocess.check_output(["pw-link", "-i"], text=True, stderr=subprocess.DEVNULL, timeout=3)
-                in_ports = [l.strip() for l in in_ports_raw.splitlines() if l.strip()]
-            except Exception:
-                in_ports = []
+            in_ports = pw_list_ports("in", with_ids=True)
 
         with self._lock:
             channels_copy = list(self.channels)
@@ -3667,16 +3753,15 @@ class PipeWireManager:
                             dest_clean = re.sub(r'^\d+\s+', '', linked_dest).strip()
                             dest_target = linked_dest.split()[0] if linked_dest and linked_dest.split()[0].isdigit() else linked_dest
                             if dest_clean.startswith("alsa_output.") and ":playback_" in dest_clean:
-                                try:
-                                    subprocess.run(["pw-link", "-d", src_target, dest_target], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                                except Exception:
-                                    pass
+                                pw_unlink_ports(src_target, dest_target)
                             # Also sever direct links to mix sinks (prevent unattenuated bypass leaks)
-                            elif dest_clean.startswith("WaveController_") and not dest_clean.startswith("input.WaveController_submix_") and not dest_clean.startswith(f"WaveController_Channel_{ch_id}:"):
-                                try:
-                                    subprocess.run(["pw-link", "-d", src_target, dest_target], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                                except Exception:
-                                    pass
+                            elif (
+                                dest_clean.startswith("WaveController_")
+                                and not dest_clean.startswith("input.WaveController_submix_")
+                                and not dest_clean.startswith("WaveController_fx_")
+                                and not dest_clean.startswith(f"WaveController_Channel_{ch_id}:")
+                            ):
+                                pw_unlink_ports(src_target, dest_target)
                 else:
                     # When NO sink mixes exist (all devices removed / clean slate), ensure assigned apps route directly to physical system default output
                     fallback_in = self._get_default_sink_playback_ports()
@@ -3695,10 +3780,7 @@ class PipeWireManager:
                             m_pref_source = f"WaveController_{m['id']}_Source:input_"
                             if dest_clean.startswith(m_pref_sink) or dest_clean.startswith(m_pref_source):
                                 if not self.is_channel_mix_enabled(ch_id, m["id"]):
-                                    try:
-                                        subprocess.run(["pw-link", "-d", src_target, dest_target], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                                    except Exception:
-                                        pass
+                                    pw_unlink_ports(src_target, dest_target)
 
             # Pre-Fader FX Processing Pipeline (WaveController Real-Time DSP)
             effective_ch_out_ports = ch_out_ports
@@ -3714,10 +3796,8 @@ class PipeWireManager:
                         for _ in range(15):
                             time.sleep(0.02)
                             try:
-                                o_raw = subprocess.check_output(["pw-link", "-o"], text=True, stderr=subprocess.DEVNULL)
-                                i_raw = subprocess.check_output(["pw-link", "-i"], text=True, stderr=subprocess.DEVNULL)
-                                out_ports = [l.strip() for l in o_raw.splitlines() if l.strip()]
-                                in_ports = [l.strip() for l in i_raw.splitlines() if l.strip()]
+                                out_ports = pw_list_ports("out", with_ids=True)
+                                in_ports = pw_list_ports("in", with_ids=True)
                                 fx_in_ports = [p for p in in_ports if re.sub(r'^\d+\s+', '', p).strip().startswith(fx_in_prefix)]
                                 fx_out_ports = [p for p in out_ports if re.sub(r'^\d+\s+', '', p).strip().startswith(fx_out_prefix)]
                                 if fx_in_ports and fx_out_ports:
@@ -3774,16 +3854,8 @@ class PipeWireManager:
                         for _ in range(20):
                             time.sleep(0.01)
                             try:
-                                try:
-                                    o_raw = subprocess.check_output(["pw-link", "-I", "-o"], text=True, stderr=subprocess.DEVNULL)
-                                except Exception:
-                                    o_raw = subprocess.check_output(["pw-link", "-o"], text=True, stderr=subprocess.DEVNULL)
-                                try:
-                                    i_raw = subprocess.check_output(["pw-link", "-I", "-i"], text=True, stderr=subprocess.DEVNULL)
-                                except Exception:
-                                    i_raw = subprocess.check_output(["pw-link", "-i"], text=True, stderr=subprocess.DEVNULL)
-                                out_ports = [l.strip() for l in o_raw.splitlines() if l.strip()]
-                                in_ports = [l.strip() for l in i_raw.splitlines() if l.strip()]
+                                out_ports = pw_list_ports("out", with_ids=True)
+                                in_ports = pw_list_ports("in", with_ids=True)
                                 lb_in_ports = [p for p in in_ports if re.sub(r'^\d+\s+', '', p).strip().startswith(loopback_in_prefix)]
                                 lb_out_ports = [p for p in out_ports if re.sub(r'^\d+\s+', '', p).strip().startswith(loopback_out_prefix)]
                                 if lb_in_ports and lb_out_ports:
@@ -3805,10 +3877,7 @@ class PipeWireManager:
                             dest_match = (dest_p in dests or dest_target in dests or dest_clean in dests)
                             src_in_ch = (src_p in clean_ch_ports or src_target in clean_ch_ports or src_clean in clean_ch_ports)
                             if dest_match and not src_in_ch:
-                                try:
-                                    subprocess.run(["pw-link", "-d", src_target, dest_target], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                                except Exception:
-                                    pass
+                                pw_unlink_ports(src_target, dest_target)
 
                     # Link Stage 1: Effective Channel Output (processed FX or raw) -> Loopback Input
                     if effective_ch_out_ports:
@@ -3851,10 +3920,7 @@ class PipeWireManager:
                                         or lbi_p in ch_dests
                                     )
                                     if not already_linked_s1:
-                                        subprocess.run(
-                                            ["pw-link", ch_id_str, lbi_id_str],
-                                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3
-                                        )
+                                        pw_link_ports(ch_id_str, lbi_id_str, timeout=3.0)
                         except Exception:
                             pass
 
@@ -3898,10 +3964,7 @@ class PipeWireManager:
                                 )
                                 if not already_linked_s2:
                                     # Link is missing — re-issue by numeric ID
-                                    subprocess.run(
-                                        ["pw-link", lb_id_str, tgt_id_str],
-                                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3
-                                    )
+                                    pw_link_ports(lb_id_str, tgt_id_str, timeout=3.0)
                                     log.info(f"[WaveController.PipeWire] Submix link re-issued: port {lb_id} -> {tgt_id} ({lb_clean} -> {tgt_clean})")
                     except Exception:
                         pass
@@ -3951,10 +4014,7 @@ class PipeWireManager:
                                 dest_clean = re.sub(r'^\d+\s+', '', dest_p).strip()
                                 dest_target = dest_p.split()[0] if dest_p and dest_p.split()[0].isdigit() else dest_p
                                 if any(dest_clean.startswith(pref) for pref in target_prefixes):
-                                    try:
-                                        subprocess.run(["pw-link", "-d", src_target, dest_target], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                                    except Exception:
-                                        pass
+                                    pw_unlink_ports(src_target, dest_target)
 
             self._sync_unassigned_app_streams(out_ports=out_ports, in_ports=in_ports, links_map=fresh_links, port_meta=port_meta)
             self._notify_peak_monitor_refresh()
@@ -3980,59 +4040,7 @@ class PipeWireManager:
                         return {k: set(v) for k, v in self._pw_links_cache.items()}
 
         try:
-            try:
-                out = subprocess.check_output(["pw-link", "-I", "-l"], text=True, stderr=subprocess.DEVNULL)
-            except Exception:
-                out = ""
-            if not out:
-                out = subprocess.check_output(["pw-link", "-l"], text=True, stderr=subprocess.DEVNULL)
-            links = {}
-            curr_id = None
-            curr_name = None
-            for line in out.splitlines():
-                if not line:
-                    continue
-                if not line.startswith(" ") or (not "|->" in line and not "|<-" in line and not "->" in line and not "<-" in line):
-                    line_clean = line.strip()
-                    m_hdr = re.match(r"^(\d+)\s+(.+)$", line_clean)
-                    if m_hdr:
-                        curr_id = m_hdr.group(1).strip()
-                        curr_name = m_hdr.group(2).strip()
-                        links.setdefault(curr_id, set())
-                        links.setdefault(curr_name, set())
-                        links.setdefault(f"{curr_id} {curr_name}", set())
-                    else:
-                        curr_id = None
-                        curr_name = line_clean
-                        links.setdefault(curr_name, set())
-                elif "|->" in line or "->" in line:
-                    m_tgt_id = re.search(r"\|\->\s*(\d+)\s+(.+)$", line)
-                    if m_tgt_id:
-                        d_id = m_tgt_id.group(1).strip()
-                        d_name = m_tgt_id.group(2).strip()
-                        keys = [k for k in (curr_id, curr_name, f"{curr_id} {curr_name}" if curr_id else None) if k]
-                        for k in keys:
-                            links.setdefault(k, set()).add(d_id)
-                            links.setdefault(k, set()).add(d_name)
-                            links.setdefault(k, set()).add(f"{d_id} {d_name}")
-                    else:
-                        target = line.replace("|->", "").replace("->", "").strip()
-                        if curr_name:
-                            links.setdefault(curr_name, set()).add(target)
-                elif "|<-" in line or "<-" in line:
-                    m_src_id = re.search(r"\|<-\s*(\d+)\s+(.+)$", line)
-                    if m_src_id:
-                        s_id = m_src_id.group(1).strip()
-                        s_name = m_src_id.group(2).strip()
-                        keys = [k for k in (curr_id, curr_name, f"{curr_id} {curr_name}" if curr_id else None) if k]
-                        for k in keys:
-                            links.setdefault(s_id, set()).add(k)
-                            links.setdefault(s_name, set()).add(k)
-                            links.setdefault(f"{s_id} {s_name}", set()).add(k)
-                    else:
-                        src = line.replace("|<-", "").replace("<-", "").strip()
-                        if curr_name:
-                            links.setdefault(src, set()).add(curr_name)
+            links = pw_list_links_map()
             lock = getattr(self, "_pw_links_lock", None)
             if lock:
                 with lock:
@@ -4255,21 +4263,28 @@ class PipeWireManager:
                 pass
 
             try:
-                out = subprocess.check_output(["pw-link", "-l"], text=True, stderr=subprocess.DEVNULL)
-                curr_src = None
+                links_map = pw_list_links_map()
                 ch_prefixes = (
                     f"WaveController_Channel_{channel_id}:",
                     f"input.WaveController_submix_{channel_id}_",
                     f"output.WaveController_submix_{channel_id}_"
                 )
-                for line in out.splitlines():
-                    l_str = line.strip()
-                    if not line.startswith(" ") and ":" in l_str:
-                        curr_src = l_str
-                    elif "|->" in l_str and curr_src:
-                        dest_p = l_str.replace("|->", "").strip()
-                        if any(curr_src.startswith(pref) or dest_p.startswith(pref) for pref in ch_prefixes):
-                            subprocess.run(["pw-link", "-d", curr_src, dest_p], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                seen_pairs = set()
+                for src_k, dests in links_map.items():
+                    if src_k.strip().isdigit():
+                        continue
+                    src_clean = re.sub(r'^\d+\s+', '', src_k).strip()
+                    src_target = src_k.split()[0] if src_k.split()[0].isdigit() else src_clean
+                    for dest_k in dests:
+                        if str(dest_k).strip().isdigit():
+                            continue
+                        dest_clean = re.sub(r'^\d+\s+', '', str(dest_k)).strip()
+                        dest_target = str(dest_k).split()[0] if str(dest_k).split()[0].isdigit() else dest_clean
+                        if (src_clean, dest_clean) in seen_pairs:
+                            continue
+                        if any(src_clean.startswith(pref) or dest_clean.startswith(pref) for pref in ch_prefixes):
+                            seen_pairs.add((src_clean, dest_clean))
+                            pw_unlink_ports(src_target, dest_target)
             except Exception:
                 pass
 
@@ -4317,7 +4332,7 @@ class PipeWireManager:
                                     dest_clean = re.sub(r'^\d+\s+', '', str(dest_p)).strip()
                                     dest_target = str(dest_p).split()[0] if str(dest_p).split()[0].isdigit() else dest_clean
                                     if any(dest_clean.startswith(pref) for pref in removed_prefixes):
-                                        subprocess.run(["pw-link", "-d", src_target, dest_target], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                                        pw_unlink_ports(src_target, dest_target)
                 except Exception:
                     pass
 
@@ -4603,16 +4618,8 @@ class PipeWireManager:
                         )
                         if node_id:
                             node_json = json.dumps({"name": target_node_name})
-                            subprocess.run(
-                                ["pw-metadata", "-n", "default", "0", "default.audio.sink", node_json],
-                                stdout=subprocess.DEVNULL,
-                                stderr=subprocess.DEVNULL,
-                            )
-                            subprocess.run(
-                                ["pw-metadata", "-n", "default", "0", "default.configured.audio.sink", node_json],
-                                stdout=subprocess.DEVNULL,
-                                stderr=subprocess.DEVNULL,
-                            )
+                            pw_set_metadata("default", 0, "default.audio.sink", node_json)
+                            pw_set_metadata("default", 0, "default.configured.audio.sink", node_json)
                             subprocess.run(["wpctl", "set-default", node_id], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                             self._sync_unassigned_app_streams()
                             return
@@ -4677,26 +4684,18 @@ class PipeWireManager:
                             # which would double up (e.g. "default.configured.default.audio.source").
                             configured_key = "default.configured.audio.source" if m_type == "source" else "default.configured.audio.sink"
                             node_json = json.dumps({"name": target_node_name})
-                            metadata_result = subprocess.run(
-                                ["pw-metadata", "-n", "default", "0", default_key, node_json],
-                                stdout=subprocess.DEVNULL,
-                                stderr=subprocess.DEVNULL
-                            )
+                            metadata_ok = pw_set_metadata("default", 0, default_key, node_json)
                             # Our virtual "_Source" mixes are Audio/Source/Virtual nodes, which `wpctl set-default`
                             # refuses ("not a device node"), so write the persisted GNOME/PulseAudio-visible
                             # key directly instead of relying on wpctl for it.
-                            configured_result = subprocess.run(
-                                ["pw-metadata", "-n", "default", "0", configured_key, node_json],
-                                stdout=subprocess.DEVNULL,
-                                stderr=subprocess.DEVNULL
-                            )
+                            configured_ok = pw_set_metadata("default", 0, configured_key, node_json)
                             if m_type != "source":
                                 subprocess.run(
                                     ["wpctl", "set-default", node_id],
                                     stdout=subprocess.DEVNULL,
                                     stderr=subprocess.DEVNULL
                                 )
-                            if metadata_result.returncode == 0 and configured_result.returncode == 0:
+                            if metadata_ok and configured_ok:
                                 log.info(f"[WaveController.PipeWire] Set system default {m_type} to '{target_node_name}' (node_id={node_id})")
                                 return
                     except Exception as e:
@@ -4791,18 +4790,25 @@ class PipeWireManager:
                 pass
 
             try:
-                out = subprocess.check_output(["pw-link", "-l"], text=True, stderr=subprocess.DEVNULL)
-                curr_src = None
+                links_map = pw_list_links_map()
                 mix_prefixes = [f"WaveController_{mix_id}_Sink", f"WaveController_{mix_id}_Source",
                                 f"WaveController_{canon_mix}_Sink", f"WaveController_{canon_mix}_Source"]
-                for line in out.splitlines():
-                    l_str = line.strip()
-                    if not line.startswith(" ") and ":" in l_str:
-                        curr_src = l_str
-                    elif "|->" in l_str and curr_src:
-                        dest_p = l_str.replace("|->", "").strip()
-                        if any(mp in curr_src or mp in dest_p for mp in mix_prefixes):
-                            subprocess.run(["pw-link", "-d", curr_src, dest_p], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                seen_pairs = set()
+                for src_k, dests in links_map.items():
+                    if src_k.strip().isdigit():
+                        continue
+                    src_clean = re.sub(r'^\d+\s+', '', src_k).strip()
+                    src_target = src_k.split()[0] if src_k.split()[0].isdigit() else src_clean
+                    for dest_k in dests:
+                        if str(dest_k).strip().isdigit():
+                            continue
+                        dest_clean = re.sub(r'^\d+\s+', '', str(dest_k)).strip()
+                        dest_target = str(dest_k).split()[0] if str(dest_k).split()[0].isdigit() else dest_clean
+                        if (src_clean, dest_clean) in seen_pairs:
+                            continue
+                        if any(mp in src_clean or mp in dest_clean for mp in mix_prefixes):
+                            seen_pairs.add((src_clean, dest_clean))
+                            pw_unlink_ports(src_target, dest_target)
             except Exception:
                 pass
 
@@ -4815,7 +4821,7 @@ class PipeWireManager:
                                 f"WaveController_{canon_mix}_Sink", f"WaveController_{canon_mix}_Source"):
                         obj_id = obj.get("id")
                         if obj_id:
-                            subprocess.run(["pw-cli", "destroy", str(obj_id)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                            pw_destroy_global(obj_id)
             except Exception:
                 pass
 

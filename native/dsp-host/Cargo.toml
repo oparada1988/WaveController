@@ -1,0 +1,29 @@
+[package]
+name = "wavecontroller-dsp-host"
+version = "0.1.0"
+edition = "2021"
+description = "WaveController native PipeWire DSP insert host (Built-in vocal DSP, DeepFilterNet 3, LV2, VST3, CLAP, LADSPA)"
+
+[[bin]]
+name = "wavecontroller-dsp-host"
+path = "src/main.rs"
+
+[dependencies]
+pipewire = { version = "0.10", features = ["v0_3_50"] }
+pipewire-sys = "0.10"
+libspa = "0.10"
+libspa-sys = "0.10"
+libloading = "0.9"
+clap-sys = "0.6"
+vst3 = "0.3"
+deep-filter-rt = "0.2"
+ndarray = "0.17"
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

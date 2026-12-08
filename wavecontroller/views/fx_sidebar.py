@@ -3,7 +3,7 @@ gi.require_version("Gtk", "4.0")
 from gi.repository import Gtk, GLib, Pango
 
 from ..engine.config_manager import config_manager
-from ..engine.plugins import plugin_scanner, PluginFormat
+from ..engine.plugins import plugin_scanner, fx_manager, PluginFormat
 from ..utils.logger import get_logger
 
 log = get_logger("FXSidebar")
@@ -122,7 +122,7 @@ class FXSidebar(Gtk.Box):
         try:
             chain = self.pipewire_mgr.fx_manager.get_chain(channel_id)
             updated = (
-                chain.update_external_lv2_intensity_live(key, value)
+                chain.update_external_plugin_intensity_live(key, value)
                 if external else chain.update_builtin_intensity_live(key, value)
             )
             if not updated:
@@ -138,13 +138,10 @@ class FXSidebar(Gtk.Box):
         return sorted(
             [
                 plugin for plugin in plugin_scanner.get_all_plugins()
-                if plugin.format == PluginFormat.LV2
-                and plugin.plugin_uri
-                and len(plugin.audio_input_ports) >= 2
-                and len(plugin.audio_output_ports) >= 2
+                if fx_manager.is_plugin_hostable(plugin)
                 and globally_enabled.get(plugin.id, True)
             ],
-            key=lambda plugin: plugin.name.lower(),
+            key=lambda plugin: (plugin.format.value, plugin.name.lower()),
         )
 
     def _rebuild(self):
@@ -152,12 +149,67 @@ class FXSidebar(Gtk.Box):
             self.content.remove(child)
 
         channel_config = self._channel_config()
+        channel_id = self.channel_info["id"]
         channel_name = self.channel_info.get("name", "Microphone")
         subtitle = Gtk.Label(label=channel_name)
         subtitle.add_css_class("fx-sidebar-channel")
         subtitle.set_halign(Gtk.Align.START)
         subtitle.set_ellipsize(Pango.EllipsizeMode.END)
         self.content.append(subtitle)
+
+        # Live DSP Host Telemetry & Latency Readout
+        telemetry = {}
+        if self.pipewire_mgr and hasattr(self.pipewire_mgr, "fx_manager"):
+            try:
+                telemetry = self.pipewire_mgr.fx_manager.get_channel_telemetry(channel_id)
+            except Exception:
+                telemetry = {}
+
+        if telemetry:
+            lat_ms = float(telemetry.get("total_latency_ms", 0.0))
+            lat_samples = int(telemetry.get("total_latency_samples", 0))
+            backend = "Native DSP" if telemetry.get("backend") == "native" else "PipeWire Filter"
+            is_running = bool(telemetry.get("running", False))
+            status_text = (
+                f"{backend} • Latency: {lat_ms:.1f} ms ({lat_samples} smp)"
+                if is_running
+                else f"{backend} • Idle (0.0 ms)"
+            )
+            status_lbl = Gtk.Label(label=status_text)
+            status_lbl.add_css_class("dim-label")
+            status_lbl.add_css_class("caption")
+            status_lbl.set_halign(Gtk.Align.START)
+            status_lbl.set_ellipsize(Pango.EllipsizeMode.END)
+            self.content.append(status_lbl)
+
+            quarantined = telemetry.get("quarantined") or {}
+            if quarantined:
+                warn_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+                warn_lbl = Gtk.Label(
+                    label=f"Auto-bypassed {len(quarantined)} faulting plugin(s)"
+                )
+                warn_lbl.add_css_class("warning")
+                warn_lbl.add_css_class("caption")
+                warn_lbl.set_halign(Gtk.Align.START)
+                warn_lbl.set_hexpand(True)
+                warn_lbl.set_tooltip_text(
+                    "\n".join(f"{k}: {v}" for k, v in quarantined.items())
+                )
+                retry_btn = Gtk.Button(label="Retry")
+                retry_btn.add_css_class("flat")
+
+                def _on_retry(_btn):
+                    try:
+                        self.pipewire_mgr.fx_manager.get_chain(channel_id).clear_quarantine()
+                        self.pipewire_mgr.reload_channel_fx(channel_id)
+                    except Exception:
+                        pass
+                    self._rebuild()
+
+                retry_btn.connect("clicked", _on_retry)
+                warn_box.append(warn_lbl)
+                warn_box.append(retry_btn)
+                self.content.append(warn_box)
 
         master_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
         master_text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
@@ -199,18 +251,32 @@ class FXSidebar(Gtk.Box):
         external_plugins = self._hostable_external_plugins()
         if external_plugins:
             effects_box.append(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL))
-            external_title = Gtk.Label(label="External LV2 Plugins")
+            external_title = Gtk.Label(
+                label="External Plugins (LV2 / VST3 / CLAP)"
+                if fx_manager.is_native_host_available()
+                else "External LV2 Plugins"
+            )
             external_title.add_css_class("wave-sidebar-section-title")
             external_title.set_halign(Gtk.Align.START)
             effects_box.append(external_title)
             enabled = channel_config.get("external_plugins", {})
             intensities = channel_config.get("external_plugin_intensity", {})
+            quarantined = telemetry.get("quarantined") or {}
+            stage_map = {
+                s.get("id"): s for s in (telemetry.get("stages") or []) if isinstance(s, dict)
+            }
             for plugin in external_plugins:
+                detail = f"{plugin.category.value} • {plugin.format.value}"
+                st_info = stage_map.get(plugin.id)
+                if plugin.id in quarantined:
+                    detail = f"Auto-bypassed: {quarantined[plugin.id]}"
+                elif st_info and st_info.get("latency_ms", 0.0) > 0.0:
+                    detail += f" • {st_info['latency_ms']:.1f} ms"
                 self._append_effect_row(
                     effects_box,
                     plugin.id,
                     plugin.name,
-                    f"{plugin.category.value} - LV2",
+                    detail,
                     bool(enabled.get(plugin.id, False)),
                     intensities.get(plugin.id, 50),
                     external=True,

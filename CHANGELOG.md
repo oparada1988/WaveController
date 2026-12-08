@@ -4,7 +4,27 @@ All notable changes to WaveController are documented in this file.
 
 ## [Unreleased]
 
+## [0.1.0.0] - 2026-12-07 (Beta 1)
+
+### Added
+- **Native Rust `libpipewire` Control-Plane Daemon (`native/pw-control` → `wavecontroller-pw-control`)**:
+  - Replaced repeated shell `pw-dump`, `pw-link`, `pw-cli`, `pw-metadata`, and `pw-mon` calls with a persistent, 100%-safe Rust `libpipewire` control-plane daemon speaking line-delimited JSON over stdio (`wavecontroller/engine/pw_control_client.py`).
+  - Delivers live in-memory PipeWire registry snapshots, idempotent port linking/unlinking, virtual node creation/destruction, metadata publishing/deletion, and push-based stream events with zero `pw-mon` processes and sharply reduced CPU and memory overhead.
+- **Native Rust Real-Time DSP Insert Host (`native/dsp-host` → `wavecontroller-dsp-host`)**:
+  - Built a native PipeWire real-time `pw_filter` DSP host supporting Built-in broadcast vocal DSP (High-Pass, Noise Gate, 3-band EQ, Compressor, De-Esser, Peak Limiter), embedded **DeepFilterNet 3** neural denoising (`deep-filter-rt`) plus ultra-low-latency **RNNoise** option, and native **LV2, VST3, CLAP, and LADSPA** insert hosting.
+  - Added crash-isolated auto-bypass & plugin quarantine (catches panics, NaNs, and native host crashes, automatically quarantining faulting plugins while preserving live audio), live `SPA_PARAM_ProcessLatency` reporting to PipeWire, and UI latency & fault recovery banners in `EffectsView` and `FXSidebar`.
+- **Expanded Verified Elgato USB Hardware Backends**:
+  - Added capability-driven USB profiles in `elgato_wave.py`, `usb_hardware.py`, `device_settings.py`, `wavecontroller_hw_init.py`, and synced udev rules covering **Wave XLR** (`0fd9:007d`, 75 dB), **Wave XLR MK2** (`0fd9:00b6`, 80 dB), **Wave XLR Pro** (`0fd9:00b4`, 80 dB, dual XLR), **Wave:3** (`0fd9:0070`, 40 dB), **Wave:1** (`0fd9:0088`, 40 dB), **Stream Deck + XLR Dock** (`0fd9:008f`, 75 dB), and **XLR Dock MK2** (`0fd9:00c7`, 80 dB).
+  - Dynamically adapted preamp gain ranges (40 / 75 / 80 dB), 48V phantom power, Low-Z IEM mode, and capability readouts in `UnifiedDeviceSettingsView`, Mixer Matrix, PipeWire Manager, and IPC.
+- **Named Studio Profiles (`profile_manager.py`)**:
+  - Added atomic JSON studio profile snapshots (`~/.config/WaveController/profiles/`) capturing channels, mixes, app assignments, faders/mutes, DSP FX racks, Audio Ducking rules, and Elgato hardware settings & LED ring colors.
+  - Added Header Bar quick profile switcher, full Settings → Named Studio Profiles manager (Save, Switch, Update, Rename, Delete, Import/Export), granular dropout-free profile switching, and IPC commands (`list_profiles`, `get_active_profile`, `switch_profile`, `save_profile`, `delete_profile`).
+- **Sidechain Audio Ducking (`ducking_engine.py`)**:
+  - Added real-time 25 Hz pre-fader sidechain envelope follower (Threshold, Duck Depth, Attack/Hold/Release) applying smooth runtime gain multipliers to selected target channels and mixes without mutating saved fader positions or violating zero-bleed.
+  - Added **Effects Manager → Audio Ducking** controls, Header Bar live status pill, and IPC commands (`get_ducking_state`, `set_ducking_enabled`, `toggle_ducking`, `update_ducking_config`).
+
 ### Fixed
+- **Monitor Meter Strict 1:1 Pairing**: Fixed `wave_sink_monitor` FL/FR pairing so both stereo channels stay locked 1:1 to `WaveController_personal_Sink:monitor_FL/FR`.
 - **Cold-Boot Microphone Capture Recovery**:
   - Verify both PCM delivery and nonzero microphone samples before considering startup capture healthy; reopen the existing duplex profile once when capture is missing or remains digitally zero, unless the capture source is muted in PipeWire (where digital silence is expected).
   - Preserve the active Wave XLR IEC958 duplex profile during recovery, report PipeWire capture-process errors, and distinguish missing PCM frames from frames containing only zero-valued samples.

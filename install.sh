@@ -275,6 +275,48 @@ install_core_files() {
         if [ -d "${REPO_DIR}/wavecontroller/assets/plugins" ]; then
             cp -n "${REPO_DIR}/wavecontroller/assets/plugins"/*.so "${HOME}/.ladspa/" 2>/dev/null || true
         fi
+
+        # Build & install native Rust libpipewire control plane sidecar (optional, falls back to pw-* CLI)
+        if [ -f "${REPO_DIR}/native/pw-control/build.sh" ]; then
+            local pw_bin_src="${REPO_DIR}/native/pw-control/target/release/wavecontroller-pw-control"
+            if command -v cargo &>/dev/null && command -v pkg-config &>/dev/null && pkg-config --exists libpipewire-0.3 2>/dev/null; then
+                echo -e "${BLUE}Building native libpipewire control plane daemon (wavecontroller-pw-control)...${NC}"
+                if "${REPO_DIR}/native/pw-control/build.sh" release >/dev/null 2>&1 && [ -x "${pw_bin_src}" ]; then
+                    mkdir -p "${INSTALL_DIR}/bin"
+                    install -m 0755 "${pw_bin_src}" "${INSTALL_DIR}/bin/wavecontroller-pw-control"
+                    echo -e "${GREEN}[OK] Native libpipewire daemon installed to ${INSTALL_DIR}/bin/wavecontroller-pw-control.${NC}"
+                else
+                    echo -e "${YELLOW}[WARN] Native libpipewire daemon build failed; falling back to pw-cli/pw-link/pw-mon.${NC}"
+                fi
+            elif [ -x "${pw_bin_src}" ]; then
+                mkdir -p "${INSTALL_DIR}/bin"
+                install -m 0755 "${pw_bin_src}" "${INSTALL_DIR}/bin/wavecontroller-pw-control"
+                echo -e "${GREEN}[OK] Prebuilt native libpipewire daemon installed to ${INSTALL_DIR}/bin/wavecontroller-pw-control.${NC}"
+            else
+                echo -e "${YELLOW}[INFO] Rust/libpipewire-0.3-dev not found; using standard pw-cli/pw-link/pw-mon control plane.${NC}"
+            fi
+        fi
+
+        # Build & install native Rust DSP insert host (LV2/VST3/CLAP + DeepFilterNet 3)
+        if [ -f "${REPO_DIR}/native/dsp-host/build.sh" ]; then
+            local dsp_bin_src="${REPO_DIR}/native/dsp-host/target/release/wavecontroller-dsp-host"
+            if command -v cargo &>/dev/null && command -v pkg-config &>/dev/null && pkg-config --exists libpipewire-0.3 2>/dev/null; then
+                echo -e "${BLUE}Building native DSP insert host (wavecontroller-dsp-host: DeepFilterNet 3 + LV2/VST3/CLAP)...${NC}"
+                if "${REPO_DIR}/native/dsp-host/build.sh" release >/dev/null 2>&1 && [ -x "${dsp_bin_src}" ]; then
+                    mkdir -p "${INSTALL_DIR}/bin"
+                    install -m 0755 "${dsp_bin_src}" "${INSTALL_DIR}/bin/wavecontroller-dsp-host"
+                    echo -e "${GREEN}[OK] Native DSP insert host installed to ${INSTALL_DIR}/bin/wavecontroller-dsp-host.${NC}"
+                else
+                    echo -e "${YELLOW}[WARN] Native DSP insert host build failed; falling back to PipeWire filter-chain.${NC}"
+                fi
+            elif [ -x "${dsp_bin_src}" ]; then
+                mkdir -p "${INSTALL_DIR}/bin"
+                install -m 0755 "${dsp_bin_src}" "${INSTALL_DIR}/bin/wavecontroller-dsp-host"
+                echo -e "${GREEN}[OK] Prebuilt native DSP insert host installed to ${INSTALL_DIR}/bin/wavecontroller-dsp-host.${NC}"
+            else
+                echo -e "${YELLOW}[INFO] Rust/libpipewire-0.3-dev not found; using PipeWire filter-chain DSP fallback.${NC}"
+            fi
+        fi
     else
         echo -e "${RED}[ERROR] Repository source directory not found.${NC}"
         exit 1
@@ -554,6 +596,8 @@ uninstall_app() {
 
     # 1. Terminate running processes
     pkill -f "python3.*wavecontroller/main.py" || true
+    pkill -f "wavecontroller-pw-control" || true
+    pkill -f "wavecontroller-dsp-host" || true
     pkill -f "pw-loopback.*WaveController" || true
     disable_autostart >/dev/null 2>&1 || true
 

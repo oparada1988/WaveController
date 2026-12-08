@@ -10,6 +10,8 @@ from .engine.peak_monitor import MultiChannelPeakMonitor
 from .engine.usb_hardware import USBHardwareManager
 from .engine.ipc_server import IPCServer
 from .engine.tray_manager import TrayManager
+from .engine.profile_manager import profile_manager
+from .engine.ducking_engine import AudioDuckingEngine
 from .utils.logger import get_logger
 
 log = get_logger("App")
@@ -28,6 +30,8 @@ class WaveControllerApp(Adw.Application):
         self.hardware_mgr = None
         self.pipewire_mgr = None
         self.peak_monitor = None
+        self.ducking_engine = None
+        self.profile_manager = profile_manager
         self.ipc_server = None
         self.tray_mgr = None
         self._system_bus = None
@@ -54,7 +58,16 @@ class WaveControllerApp(Adw.Application):
         self.hardware_mgr.set_pipewire_manager(self.pipewire_mgr)
         self.peak_monitor = MultiChannelPeakMonitor(pipewire_mgr=self.pipewire_mgr, hardware_mgr=self.hardware_mgr)
         self.pipewire_mgr.set_peak_monitor(self.peak_monitor)
-        self.ipc_server = IPCServer(self.pipewire_mgr, self.peak_monitor, self.hardware_mgr, app=self)
+        self.ducking_engine = AudioDuckingEngine(pipewire_mgr=self.pipewire_mgr, peak_monitor=self.peak_monitor)
+        self.pipewire_mgr.ducking_engine = self.ducking_engine
+        self.ipc_server = IPCServer(
+            self.pipewire_mgr,
+            self.peak_monitor,
+            self.hardware_mgr,
+            app=self,
+            profile_mgr=self.profile_manager,
+            ducking_engine=self.ducking_engine,
+        )
         self.tray_mgr = TrayManager(
             on_activate=self._on_tray_activate,
             on_open_settings=self._on_tray_settings,
@@ -67,6 +80,7 @@ class WaveControllerApp(Adw.Application):
 
         self.pipewire_mgr.start()
         self.peak_monitor.start()
+        self.ducking_engine.start()
         self.ipc_server.start()
         self.tray_mgr.start()
         self._setup_power_monitor()
@@ -83,7 +97,9 @@ class WaveControllerApp(Adw.Application):
                     self,
                     self.pipewire_mgr,
                     self.peak_monitor,
-                    self.hardware_mgr
+                    self.hardware_mgr,
+                    profile_mgr=self.profile_manager,
+                    ducking_engine=self.ducking_engine,
                 )
             except Exception:
                 log.exception("Failed to construct WaveMainWindow")
@@ -195,6 +211,8 @@ class WaveControllerApp(Adw.Application):
             log.info("[WaveController.Power] System preparing for sleep/suspend...")
             if hasattr(self, "hardware_mgr") and self.hardware_mgr:
                 self.hardware_mgr.on_system_suspend()
+            if hasattr(self, "ducking_engine") and self.ducking_engine:
+                self.ducking_engine.on_system_suspend()
             if hasattr(self, "pipewire_mgr") and self.pipewire_mgr:
                 self.pipewire_mgr.on_system_suspend()
             if hasattr(self, "peak_monitor") and self.peak_monitor:
@@ -217,6 +235,8 @@ class WaveControllerApp(Adw.Application):
                     self.pipewire_mgr.release_resume_mute_shield()
             if hasattr(self, "peak_monitor") and self.peak_monitor:
                 self.peak_monitor.on_system_resume()
+            if hasattr(self, "ducking_engine") and self.ducking_engine:
+                self.ducking_engine.on_system_resume()
 
             # Refresh UI faders and rebuild sidebar device views if window is active
             win = self.props.active_window
@@ -242,6 +262,8 @@ class WaveControllerApp(Adw.Application):
                 self.pipewire_mgr._sync_channel_audio_routing()
             if hasattr(self, "peak_monitor") and self.peak_monitor:
                 self.peak_monitor.on_system_resume()
+            if hasattr(self, "ducking_engine") and self.ducking_engine:
+                self.ducking_engine.on_system_resume()
         except Exception as e:
             log.error(f"[WaveController.Power] Error during secondary resume: {e}")
         return False  # Run once in GLib main loop
@@ -257,6 +279,8 @@ class WaveControllerApp(Adw.Application):
                 win.save_window_state()
         self.tray_mgr.stop()
         self.ipc_server.stop()
+        if self.ducking_engine:
+            self.ducking_engine.stop()
         self.peak_monitor.stop()
         self.pipewire_mgr.stop()
         Adw.Application.do_shutdown(self)

@@ -29,7 +29,16 @@ class UnifiedDeviceSettingsView(Gtk.Box):
         self.device_key = device_info.get("device_key", "")
         self.device_type = device_info.get("type", "duplex")
         dev_name_low = str(device_info.get("name", "")).lower()
-        self.is_elgato = device_info.get("is_elgato", False) or any(w in dev_name_low for w in ("elgato", "wave xlr", "wave xlr mk2", "wave:3", "wave:1", "wave neo")) or "0fd9" in self.device_key.lower() or "00b6" in self.device_key.lower()
+        self.is_elgato = (
+            device_info.get("is_elgato", False)
+            or any(w in dev_name_low for w in ("elgato", "wave xlr", "wave xlr mk2", "wave xlr pro", "xlr dock", "wave:3", "wave:1", "wave neo"))
+            or any(tok in self.device_key.lower() for tok in ("0fd9", "00b6", "00b4", "008f", "00c7"))
+        )
+        self.elgato_caps = (
+            self.hardware_mgr.get_elgato_capabilities(self.device_key)
+            if (self.is_elgato and hasattr(self.hardware_mgr, "get_elgato_capabilities"))
+            else {}
+        )
         self._syncing_from_hw = False
 
         self.set_margin_top(16)
@@ -143,12 +152,29 @@ class UnifiedDeviceSettingsView(Gtk.Box):
             meter_row.add_suffix(meter_box)
             grp_mic.add(meter_row)
 
-            is_wave_3 = self.is_elgato and ("wave:3" in self.title_lbl.get_text().lower() or "wave 3" in self.title_lbl.get_text().lower() or "wave_3" in self.device_key.lower() or "wave3" in self.device_key.lower())
-            is_wave_xlr = self.is_elgato and ("xlr" in self.device_key.lower() or "xlr" in self.title_lbl.get_text().lower() or "wave xlr" in self.device_info.get("name", "").lower())
+            has_phantom = bool(self.elgato_caps.get("has_phantom", False))
+            has_clipguard = bool(self.elgato_caps.get("has_clipguard", True))
+            has_low_cut = bool(self.elgato_caps.get("has_low_cut", True))
+            has_low_z = bool(self.elgato_caps.get("has_low_z", False))
+            gain_max_db = int(round(float(self.elgato_caps.get("gain_max_db", 75.0))))
 
             if self.is_elgato:
-                # 48V Phantom Power Switch (Strictly for Wave XLR Hardware)
-                if is_wave_xlr:
+                # Hardware Preamp Gain Slider (dynamically adapts: 0-40 dB Wave:3/1, 0-75 dB Wave XLR/Dock, 0-80 dB MK2/Pro)
+                curr_gain_db = max(0, min(gain_max_db, int(round(float(getattr(self.hardware_mgr, "hardware_gain_db", 45))))))
+                self.gain_row = Adw.ActionRow(
+                    title=f"Hardware Preamp Gain (0–{gain_max_db} dB)",
+                    subtitle=f"{curr_gain_db} dB"
+                )
+                self.gain_adj = Gtk.Adjustment(value=curr_gain_db, lower=0, upper=gain_max_db, step_increment=1, page_increment=5)
+                self.gain_slider = Gtk.Scale(orientation=Gtk.Orientation.HORIZONTAL, adjustment=self.gain_adj)
+                self.gain_slider.set_size_request(180, -1)
+                self.gain_slider.set_valign(Gtk.Align.CENTER)
+                self._gain_handler_id = self.gain_slider.connect("value-changed", self._on_gain_changed)
+                self.gain_row.add_suffix(self.gain_slider)
+                grp_mic.add(self.gain_row)
+
+                # 48V Phantom Power Switch (capability-gated: Wave XLR, MK2, Pro, XLR Dock)
+                if has_phantom:
                     self.phantom_row = Adw.SwitchRow(title="48V Phantom Power", subtitle="Provides 48V DC power to XLR condenser microphones")
                     self.phantom_row.set_active(self.hardware_mgr.phantom_power_48v)
                     self._phantom_handler_id = self.phantom_row.connect("notify::active", self._on_phantom_toggled)
@@ -164,17 +190,19 @@ class UnifiedDeviceSettingsView(Gtk.Box):
                 grp_mic.add(listen_row)
 
                 # Hardware DSP & Filters
-                self.clipguard_row = Adw.SwitchRow(title="Clipguard Protection", subtitle="Dual-stage analog limiter prevents vocal clipping")
-                self.clipguard_row.set_active(self.hardware_mgr.clipguard_enabled)
-                self._clipguard_handler_id = self.clipguard_row.connect("notify::active", lambda r, *a: self.hardware_mgr.toggle_clipguard())
-                grp_mic.add(self.clipguard_row)
+                if has_clipguard:
+                    self.clipguard_row = Adw.SwitchRow(title="Clipguard Protection", subtitle="Dual-stage analog limiter prevents vocal clipping")
+                    self.clipguard_row.set_active(self.hardware_mgr.clipguard_enabled)
+                    self._clipguard_handler_id = self.clipguard_row.connect("notify::active", lambda r, *a: self.hardware_mgr.toggle_clipguard())
+                    grp_mic.add(self.clipguard_row)
 
-                self.low_cut_row = Adw.ComboRow(title="Enhanced Low-Cut Filter", subtitle="Hardware DSP high-pass filter removing desk rumble")
-                self.low_cut_model = Gtk.StringList.new(["Off", "80 Hz", "120 Hz"])
-                self.low_cut_row.set_model(self.low_cut_model)
-                self.low_cut_row.set_selected(1 if self.hardware_mgr.low_cut_filter == "80Hz" else (2 if self.hardware_mgr.low_cut_filter == "120Hz" else 0))
-                self._low_cut_handler_id = self.low_cut_row.connect("notify::selected", self._on_low_cut_changed)
-                grp_mic.add(self.low_cut_row)
+                if has_low_cut:
+                    self.low_cut_row = Adw.ComboRow(title="Enhanced Low-Cut Filter", subtitle="Hardware DSP high-pass filter removing desk rumble")
+                    self.low_cut_model = Gtk.StringList.new(["Off", "80 Hz", "120 Hz"])
+                    self.low_cut_row.set_model(self.low_cut_model)
+                    self.low_cut_row.set_selected(1 if self.hardware_mgr.low_cut_filter == "80Hz" else (2 if self.hardware_mgr.low_cut_filter == "120Hz" else 0))
+                    self._low_cut_handler_id = self.low_cut_row.connect("notify::selected", self._on_low_cut_changed)
+                    grp_mic.add(self.low_cut_row)
             else:
                 # Generic Device Input Capture Level (0 to 100%)
                 curr_inp_vol = self.hardware_mgr.get_output_volume(self.device_key) # Reuses wpctl query
@@ -228,8 +256,8 @@ class UnifiedDeviceSettingsView(Gtk.Box):
                 bal_row.add_suffix(self.bal_slider)
                 grp_out.add(bal_row)
 
-                # Low-Impedance Mode Switch (Strictly for Wave XLR)
-                if is_wave_xlr:
+                # Low-Impedance Mode Switch (capability-gated: Wave XLR, MK2, Pro, XLR Dock)
+                if bool(self.elgato_caps.get("has_low_z", False)):
                     self.low_z_row = Adw.SwitchRow(title="Low-Impedance Headphone Mode", subtitle="Optimized for sensitive In-Ear Monitors (IEMs)")
                     self.low_z_row.set_active(self.hardware_mgr.low_impedance_mode)
                     self._low_z_handler_id = self.low_z_row.connect("notify::active", lambda r, *a: self.hardware_mgr.toggle_low_impedance())
@@ -324,6 +352,27 @@ class UnifiedDeviceSettingsView(Gtk.Box):
 
             usb_row = Adw.ActionRow(title="USB Interface &amp; Protocol", subtitle=f"{vendor} • {diag.get('bus_path', 'USB')}")
             grp_diag.add(usb_row)
+
+            caps = diag.get("capabilities") or self.elgato_caps or {}
+            if caps:
+                cap_parts = [f"Preamp 0–{int(round(float(caps.get('gain_max_db', 75))))} dB"]
+                if int(caps.get("input_channels", 1)) > 1:
+                    cap_parts.append(f"{caps['input_channels']}× XLR Inputs")
+                if caps.get("has_phantom"):
+                    cap_parts.append("48V Phantom")
+                if caps.get("has_clipguard"):
+                    cap_parts.append("Clipguard")
+                if caps.get("has_low_z"):
+                    cap_parts.append("Low-Z IEM")
+                if caps.get("has_rgb_led"):
+                    cap_parts.append("RGB LED Ring")
+                if caps.get("supports_hw_dsp"):
+                    cap_parts.append("Onboard DSP")
+                cap_row = Adw.ActionRow(
+                    title=f"Hardware Profile ({caps.get('display_name', 'Elgato Wave')})",
+                    subtitle=" • ".join(cap_parts),
+                )
+                grp_diag.add(cap_row)
 
         elif cat == "generic_usb":
             arch_row = Adw.ActionRow(title="Hardware Architecture", subtitle=diag.get("architecture", "USB Audio Class (UAC)"))
@@ -441,7 +490,8 @@ class UnifiedDeviceSettingsView(Gtk.Box):
                     with blocked_handler(self.gain_slider, getattr(self, "_gain_handler_id", None)):
                         self.gain_adj.set_value(val)
                     if hasattr(self, "gain_row"):
-                        self.gain_row.set_subtitle(f"{val}%")
+                        unit = " dB" if self.is_elgato else "%"
+                        self.gain_row.set_subtitle(f"{val}{unit}")
 
             if "monitor_mix_pct" in changed and hasattr(self, "bal_adj") and hasattr(self, "bal_slider"):
                 val = int(round(changed["monitor_mix_pct"]))
@@ -573,7 +623,8 @@ class UnifiedDeviceSettingsView(Gtk.Box):
             val = int(self.gain_adj.get_value())
             self.hardware_mgr.set_gain(val, self.device_key, transient=True)
             if hasattr(self, "gain_row"):
-                self.gain_row.set_subtitle(f"{val}%")
+                unit = " dB" if self.is_elgato else "%"
+                self.gain_row.set_subtitle(f"{val}{unit}")
 
     def _on_balance_changed(self, scale):
         if getattr(self, "_syncing_from_hw", False):

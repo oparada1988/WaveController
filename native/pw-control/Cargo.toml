@@ -1,0 +1,21 @@
+[package]
+name = "wavecontroller-pw-control"
+version = "0.1.0"
+edition = "2024"
+description = "Native libpipewire control-plane daemon for WaveController (zero-subprocess graph observer, linking, node lifecycle, and metadata API)"
+license = "GPL-3.0-or-later"
+
+[[bin]]
+name = "wavecontroller-pw-control"
+path = "src/main.rs"
+
+[dependencies]
+pipewire = { version = "0.10", features = ["v0_3_50"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

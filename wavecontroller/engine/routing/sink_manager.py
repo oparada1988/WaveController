@@ -7,10 +7,15 @@ Completely isolated from application discovery heuristics and microphone capture
 """
 
 import re
-import subprocess
 from wavecontroller.engine.graph.stream_resolver import resolve_physical_device_ports
 from wavecontroller.engine.config_manager import config_manager
 from wavecontroller.utils.logger import get_logger
+from wavecontroller.utils.pipewire_utils import (
+    pw_link_ports,
+    pw_list_links_map,
+    pw_list_ports,
+    pw_unlink_ports,
+)
 
 log = get_logger("SubmixSinkManager")
 
@@ -30,47 +35,16 @@ class SubmixSinkManager:
         """
         Routes WaveController Sink mixes (Personal Mix, etc.) to physical output DAC / headphones.
         """
-        if in_ports is None or out_ports is None or links_map is None:
-            try:
-                try:
-                    o_raw = subprocess.check_output(["pw-link", "-I", "-o"], text=True, stderr=subprocess.DEVNULL)
-                except Exception:
-                    o_raw = ""
-                if not o_raw:
-                    o_raw = subprocess.check_output(["pw-link", "-o"], text=True, stderr=subprocess.DEVNULL)
-                out_ports = [l.strip() for l in o_raw.splitlines() if l.strip()]
-            except Exception:
-                out_ports = []
-
-            try:
-                try:
-                    i_raw = subprocess.check_output(["pw-link", "-I", "-i"], text=True, stderr=subprocess.DEVNULL)
-                except Exception:
-                    i_raw = ""
-                if not i_raw:
-                    i_raw = subprocess.check_output(["pw-link", "-i"], text=True, stderr=subprocess.DEVNULL)
-                in_ports = [l.strip() for l in i_raw.splitlines() if l.strip()]
-            except Exception:
-                in_ports = []
+        if out_ports is None:
+            out_ports = pw_list_ports("out", with_ids=True)
+        if in_ports is None:
+            in_ports = pw_list_ports("in", with_ids=True)
 
         clean_out_ports = {re.sub(r"^\d+\s+", "", p).strip() for p in out_ports}
         clean_in_ports = [re.sub(r"^\d+\s+", "", p).strip() for p in in_ports]
 
         if links_map is None:
-            links_map = {}
-            try:
-                out = subprocess.check_output(["pw-link", "-l"], text=True, stderr=subprocess.DEVNULL)
-                cur_src = None
-                for line in out.splitlines():
-                    ls = line.strip()
-                    if not line.startswith(" ") and ":" in ls:
-                        cur_src = ls
-                        links_map[cur_src] = set()
-                    elif "|->" in ls and cur_src:
-                        dest = ls.replace("|->", "").strip()
-                        links_map[cur_src].add(dest)
-            except Exception:
-                pass
+            links_map = pw_list_links_map()
 
         mixes_to_sync = [m for m in mixes if mix_id is None or m["id"] == mix_id]
 
@@ -119,31 +93,19 @@ class SubmixSinkManager:
             clean_fl_links = {re.sub(r"^\d+\s+", "", d).strip() for d in raw_fl_links if not d.isdigit()}
             for linked_dest in list(clean_fl_links):
                 if linked_dest.startswith("alsa_output.") and linked_dest not in desired_fl:
-                    try:
-                        subprocess.run(["pw-link", "-d", mon_fl, linked_dest], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                    except Exception:
-                        pass
+                    pw_unlink_ports(mon_fl, linked_dest)
             if mon_fl in clean_out_ports:
                 for dest in desired_fl:
                     if dest not in clean_fl_links:
-                        try:
-                            subprocess.run(["pw-link", mon_fl, dest], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                        except Exception:
-                            pass
+                        pw_link_ports(mon_fl, dest)
 
             # Reconcile FR links
             raw_fr_links = links_map.get(mon_fr, set())
             clean_fr_links = {re.sub(r"^\d+\s+", "", d).strip() for d in raw_fr_links if not d.isdigit()}
             for linked_dest in list(clean_fr_links):
                 if linked_dest.startswith("alsa_output.") and linked_dest not in desired_fr:
-                    try:
-                        subprocess.run(["pw-link", "-d", mon_fr, linked_dest], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                    except Exception:
-                        pass
+                    pw_unlink_ports(mon_fr, linked_dest)
             if mon_fr in clean_out_ports:
                 for dest in desired_fr:
                     if dest not in clean_fr_links:
-                        try:
-                            subprocess.run(["pw-link", mon_fr, dest], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                        except Exception:
-                            pass
+                        pw_link_ports(mon_fr, dest)

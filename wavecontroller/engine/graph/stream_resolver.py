@@ -7,8 +7,8 @@ Maintains 100% architectural isolation from core volume, mute, and state loops.
 """
 
 import re
-import subprocess
 from wavecontroller.engine.graph.process_classifier import get_match_tokens, port_matches_tokens
+from wavecontroller.utils.pipewire_utils import pw_list_ports
 
 def resolve_physical_device_ports(target_device: str, in_ports: list = None) -> tuple:
     """
@@ -17,16 +17,7 @@ def resolve_physical_device_ports(target_device: str, in_ports: list = None) -> 
     Returns (desired_fl_set, desired_fr_set).
     """
     if in_ports is None:
-        try:
-            try:
-                in_ports_raw = subprocess.check_output(["pw-link", "-I", "-i"], text=True, stderr=subprocess.DEVNULL)
-            except Exception:
-                in_ports_raw = ""
-            if not in_ports_raw:
-                in_ports_raw = subprocess.check_output(["pw-link", "-i"], text=True, stderr=subprocess.DEVNULL)
-            in_ports = [l.strip() for l in in_ports_raw.splitlines() if l.strip()]
-        except Exception:
-            in_ports = []
+        in_ports = pw_list_ports("in", with_ids=True)
 
     clean_in_ports = [re.sub(r"^\d+\s+", "", p).strip() for p in in_ports]
     desired_fl = set()

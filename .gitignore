@@ -12,3 +12,5 @@ __pycache__/
 tests.bak/
 build/
 dist/
+native/*/target/
+native/target/

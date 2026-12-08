@@ -1,13 +1,18 @@
-# Elgato Wave XLR, Wave XLR MK2, Wave:3, Wave:1 USB Permissions and Boot Hardware Pre-Init
+# Elgato Wave XLR, Wave XLR MK2, Wave XLR Pro, Wave:3, Wave:1, XLR Dock USB Permissions and Boot Hardware Pre-Init
 ACTION=="add", SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTRS{idVendor}=="0fd9", ATTRS{idProduct}=="007d", MODE="0666", TAG+="uaccess", TEST=="/usr/bin/wavecontroller-hw-init", RUN+="/usr/bin/wavecontroller-hw-init"
 ACTION=="add", SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTRS{idVendor}=="0fd9", ATTRS{idProduct}=="00b6", MODE="0666", TAG+="uaccess", TEST=="/usr/bin/wavecontroller-hw-init", RUN+="/usr/bin/wavecontroller-hw-init"
+ACTION=="add", SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTRS{idVendor}=="0fd9", ATTRS{idProduct}=="00b4", MODE="0666", TAG+="uaccess", TEST=="/usr/bin/wavecontroller-hw-init", RUN+="/usr/bin/wavecontroller-hw-init"
 ACTION=="add", SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTRS{idVendor}=="0fd9", ATTRS{idProduct}=="0070", MODE="0666", TAG+="uaccess", TEST=="/usr/bin/wavecontroller-hw-init", RUN+="/usr/bin/wavecontroller-hw-init"
 ACTION=="add", SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTRS{idVendor}=="0fd9", ATTRS{idProduct}=="0088", MODE="0666", TAG+="uaccess", TEST=="/usr/bin/wavecontroller-hw-init", RUN+="/usr/bin/wavecontroller-hw-init"
+ACTION=="add", SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTRS{idVendor}=="0fd9", ATTRS{idProduct}=="008f", MODE="0666", TAG+="uaccess", TEST=="/usr/bin/wavecontroller-hw-init", RUN+="/usr/bin/wavecontroller-hw-init"
+ACTION=="add", SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTRS{idVendor}=="0fd9", ATTRS{idProduct}=="00c7", MODE="0666", TAG+="uaccess", TEST=="/usr/bin/wavecontroller-hw-init", RUN+="/usr/bin/wavecontroller-hw-init"
 # Re-apply immediately after 90-alsa-restore.rules initializes the ALSA control node on boot/hotplug
 ACTION=="add", SUBSYSTEM=="sound", KERNEL=="controlC*", SUBSYSTEMS=="usb", ATTRS{idVendor}=="0fd9", ATTRS{idProduct}=="007d", TEST=="/usr/bin/wavecontroller-hw-init", RUN+="/usr/bin/wavecontroller-hw-init"
 ACTION=="add", SUBSYSTEM=="sound", KERNEL=="controlC*", SUBSYSTEMS=="usb", ATTRS{idVendor}=="0fd9", ATTRS{idProduct}=="00b6", TEST=="/usr/bin/wavecontroller-hw-init", RUN+="/usr/bin/wavecontroller-hw-init"
+ACTION=="add", SUBSYSTEM=="sound", KERNEL=="controlC*", SUBSYSTEMS=="usb", ATTRS{idVendor}=="0fd9", ATTRS{idProduct}=="00b4", TEST=="/usr/bin/wavecontroller-hw-init", RUN+="/usr/bin/wavecontroller-hw-init"
 ACTION=="add", SUBSYSTEM=="sound", KERNEL=="controlC*", SUBSYSTEMS=="usb", ATTRS{idVendor}=="0fd9", ATTRS{idProduct}=="0070", TEST=="/usr/bin/wavecontroller-hw-init", RUN+="/usr/bin/wavecontroller-hw-init"
 ACTION=="add", SUBSYSTEM=="sound", KERNEL=="controlC*", SUBSYSTEMS=="usb", ATTRS{idVendor}=="0fd9", ATTRS{idProduct}=="0088", TEST=="/usr/bin/wavecontroller-hw-init", RUN+="/usr/bin/wavecontroller-hw-init"
+ACTION=="add", SUBSYSTEM=="sound", KERNEL=="controlC*", SUBSYSTEMS=="usb", ATTRS{idVendor}=="0fd9", ATTRS{idProduct}=="008f", TEST=="/usr/bin/wavecontroller-hw-init", RUN+="/usr/bin/wavecontroller-hw-init"
+ACTION=="add", SUBSYSTEM=="sound", KERNEL=="controlC*", SUBSYSTEMS=="usb", ATTRS{idVendor}=="0fd9", ATTRS{idProduct}=="00c7", TEST=="/usr/bin/wavecontroller-hw-init", RUN+="/usr/bin/wavecontroller-hw-init"
 SUBSYSTEM=="usb", ATTRS{idVendor}=="0fd9", ATTRS{idProduct}=="0084", MODE="0666", TAG+="uaccess"
-SUBSYSTEM=="usb", ATTRS{idVendor}=="0fd9", ATTRS{idProduct}=="008f", MODE="0666", TAG+="uaccess"
 SUBSYSTEM=="usb", ATTRS{idVendor}=="0fd9", MODE="0666", TAG+="uaccess"

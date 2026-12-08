@@ -5,6 +5,7 @@ gi.require_version("Adw", "1")
 from gi.repository import Gtk, Adw, Gio, GLib
 
 from ..engine.config_manager import config_manager
+from ..engine.profile_manager import profile_manager as default_profile_manager
 from ..utils.logger import get_log_file_path, get_log_dir_path, get_log_size_str, export_logs_to, clear_logs
 from ..utils.autostart import is_autostart_enabled, set_autostart_enabled
 from ..utils.gtk_helpers import blocked_handler
@@ -14,13 +15,17 @@ class SettingsView(Gtk.Box):
     """
     Application & Audio Engine Preferences.
     """
-    def __init__(self, hardware_mgr, pipewire_mgr=None, on_theme_changed=None, on_hw_defaults_changed=None, on_game_settings_changed=None):
+    def __init__(self, hardware_mgr, pipewire_mgr=None, profile_mgr=None, ducking_engine=None, on_theme_changed=None, on_hw_defaults_changed=None, on_game_settings_changed=None, on_profile_changed=None):
         super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=16)
         self.hardware_mgr = hardware_mgr
         self.pipewire_mgr = pipewire_mgr
+        self.profile_mgr = profile_mgr if profile_mgr is not None else default_profile_manager
+        self.ducking_engine = ducking_engine if ducking_engine is not None else getattr(pipewire_mgr, "ducking_engine", None)
         self.on_theme_changed = on_theme_changed
         self.on_hw_defaults_changed = on_hw_defaults_changed
         self.on_game_settings_changed = on_game_settings_changed
+        self.on_profile_changed = on_profile_changed
+        self._profile_rows = []
 
         self.set_margin_top(20)
         self.set_margin_bottom(20)
@@ -155,6 +160,35 @@ class SettingsView(Gtk.Box):
 
         self.system_defaults_switch.connect("notify::active", _on_system_defaults_changed)
         pref_page.add(grp_hw)
+
+        # Group 0b: Named Studio Profiles
+        self.grp_profiles = Adw.PreferencesGroup(
+            title="Named Studio Profiles",
+            description="Save and switch complete presets covering mixer layout, faders, DSP FX racks, Audio Ducking, and Elgato hardware settings."
+        )
+        prof_actions_row = Adw.ActionRow(
+            title="Create or Import Profile",
+            subtitle="Profiles can also be switched from the header bar or via Stream Deck / Ballista IPC"
+        )
+        prof_btn_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        prof_btn_box.set_valign(Gtk.Align.CENTER)
+
+        import_prof_btn = Gtk.Button(label="Import...")
+        import_prof_btn.set_icon_name("document-open-symbolic")
+        import_prof_btn.add_css_class("flat")
+        import_prof_btn.connect("clicked", self._on_import_profile_clicked)
+        prof_btn_box.append(import_prof_btn)
+
+        save_prof_btn = Gtk.Button(label="Save Current As...")
+        save_prof_btn.set_icon_name("list-add-symbolic")
+        save_prof_btn.add_css_class("suggested-action")
+        save_prof_btn.connect("clicked", self._on_save_new_profile_clicked)
+        prof_btn_box.append(save_prof_btn)
+
+        prof_actions_row.add_suffix(prof_btn_box)
+        self.grp_profiles.add(prof_actions_row)
+        pref_page.add(self.grp_profiles)
+        self.refresh_profiles_list()
 
         # Group 1: Appearance & Theme
         grp_theme = Adw.PreferencesGroup(title="Appearance &amp; Theme")
@@ -563,3 +597,221 @@ class SettingsView(Gtk.Box):
         config_manager.set("use_system_theme", is_sys, immediate=True)
         if self.on_theme_changed:
             self.on_theme_changed()
+
+    # --- Named Profiles Management ---
+    def refresh_profiles_list(self):
+        if not hasattr(self, "grp_profiles"):
+            return
+        for row in self._profile_rows:
+            try:
+                self.grp_profiles.remove(row)
+            except Exception:
+                pass
+        self._profile_rows.clear()
+
+        profiles = self.profile_mgr.list_profiles() if self.profile_mgr else []
+        if not profiles:
+            empty_row = Adw.ActionRow(
+                title="No Saved Profiles",
+                subtitle="Click 'Save Current As...' above to snapshot your current studio configuration"
+            )
+            self.grp_profiles.add(empty_row)
+            self._profile_rows.append(empty_row)
+            return
+
+        for prof in profiles:
+            pname = prof["name"]
+            is_active = bool(prof.get("is_active", False))
+            sub = f"{prof.get('channel_count', 0)} channels • {prof.get('mix_count', 0)} mixes"
+            if is_active:
+                sub = f"Active Profile • {sub}"
+
+            row = Adw.ActionRow(title=pname, subtitle=sub)
+            actions = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            actions.set_valign(Gtk.Align.CENTER)
+
+            if is_active:
+                upd_btn = Gtk.Button(label="Update")
+                upd_btn.set_tooltip_text(f"Overwrite '{pname}' with current mixer & hardware settings")
+                upd_btn.add_css_class("flat")
+                upd_btn.connect("clicked", lambda b, n=pname: self._on_update_profile_clicked(n))
+                actions.append(upd_btn)
+            else:
+                load_btn = Gtk.Button(label="Load")
+                load_btn.add_css_class("suggested-action")
+                load_btn.connect("clicked", lambda b, n=pname: self._on_load_profile_clicked(n))
+                actions.append(load_btn)
+
+            ren_btn = Gtk.Button(icon_name="document-edit-symbolic")
+            ren_btn.add_css_class("flat")
+            ren_btn.set_tooltip_text(f"Rename '{pname}'")
+            ren_btn.connect("clicked", lambda b, n=pname: self._on_rename_profile_clicked(n))
+            actions.append(ren_btn)
+
+            exp_btn = Gtk.Button(icon_name="document-save-as-symbolic")
+            exp_btn.add_css_class("flat")
+            exp_btn.set_tooltip_text(f"Export '{pname}' to JSON")
+            exp_btn.connect("clicked", lambda b, n=pname: self._on_export_profile_clicked(n))
+            actions.append(exp_btn)
+
+            del_btn = Gtk.Button(icon_name="user-trash-symbolic")
+            del_btn.add_css_class("flat")
+            del_btn.add_css_class("destructive-action")
+            del_btn.set_tooltip_text(f"Delete '{pname}'")
+            del_btn.connect("clicked", lambda b, n=pname: self._on_delete_profile_clicked(n))
+            actions.append(del_btn)
+
+            row.add_suffix(actions)
+            self.grp_profiles.add(row)
+            self._profile_rows.append(row)
+
+    def _on_save_new_profile_clicked(self, _btn):
+        root = self.get_root() if isinstance(self.get_root(), Gtk.Window) else None
+        dialog = Adw.MessageDialog(
+            transient_for=root,
+            heading="Save New Studio Profile",
+            body="Enter a name for this mixer, DSP FX, Audio Ducking, and hardware preset."
+        )
+        entry = Gtk.Entry()
+        entry.set_placeholder_text("e.g. Streaming, Podcast, Gaming, Work")
+        entry.set_activates_default(True)
+        dialog.set_extra_child(entry)
+        dialog.add_response("cancel", "Cancel")
+        dialog.add_response("save", "Save Profile")
+        dialog.set_response_appearance("save", Adw.ResponseAppearance.SUGGESTED)
+        dialog.set_default_response("save")
+
+        def _on_resp(d, resp):
+            if resp == "save":
+                pname = entry.get_text().strip()
+                if pname and self.profile_mgr:
+                    self.profile_mgr.save_profile(
+                        pname,
+                        pipewire_mgr=self.pipewire_mgr,
+                        hardware_mgr=self.hardware_mgr,
+                        ducking_engine=self.ducking_engine,
+                    )
+                    self.refresh_profiles_list()
+                    if callable(self.on_profile_changed):
+                        self.on_profile_changed()
+
+        dialog.connect("response", _on_resp)
+        dialog.present()
+
+    def _on_load_profile_clicked(self, name: str):
+        if not self.profile_mgr:
+            return
+        ok, _msg = self.profile_mgr.load_profile(
+            name,
+            pipewire_mgr=self.pipewire_mgr,
+            hardware_mgr=self.hardware_mgr,
+            ducking_engine=self.ducking_engine,
+        )
+        self.refresh_profiles_list()
+        if ok and callable(self.on_profile_changed):
+            self.on_profile_changed()
+
+    def _on_update_profile_clicked(self, name: str):
+        if not self.profile_mgr:
+            return
+        self.profile_mgr.save_profile(
+            name,
+            pipewire_mgr=self.pipewire_mgr,
+            hardware_mgr=self.hardware_mgr,
+            ducking_engine=self.ducking_engine,
+        )
+        self.refresh_profiles_list()
+
+    def _on_rename_profile_clicked(self, old_name: str):
+        root = self.get_root() if isinstance(self.get_root(), Gtk.Window) else None
+        dialog = Adw.MessageDialog(
+            transient_for=root,
+            heading=f"Rename Profile '{old_name}'",
+            body="Enter a new name for this profile."
+        )
+        entry = Gtk.Entry()
+        entry.set_text(old_name)
+        entry.set_activates_default(True)
+        dialog.set_extra_child(entry)
+        dialog.add_response("cancel", "Cancel")
+        dialog.add_response("rename", "Rename")
+        dialog.set_response_appearance("rename", Adw.ResponseAppearance.SUGGESTED)
+        dialog.set_default_response("rename")
+
+        def _on_resp(d, resp):
+            if resp == "rename":
+                new_name = entry.get_text().strip()
+                if new_name and self.profile_mgr:
+                    self.profile_mgr.rename_profile(old_name, new_name)
+                    self.refresh_profiles_list()
+
+        dialog.connect("response", _on_resp)
+        dialog.present()
+
+    def _on_delete_profile_clicked(self, name: str):
+        root = self.get_root() if isinstance(self.get_root(), Gtk.Window) else None
+        dialog = Adw.MessageDialog(
+            transient_for=root,
+            heading=f"Delete Profile '{name}'?",
+            body="This permanently deletes the saved profile snapshot. Your current live mixer setup is not changed."
+        )
+        dialog.add_response("cancel", "Cancel")
+        dialog.add_response("delete", "Delete")
+        dialog.set_response_appearance("delete", Adw.ResponseAppearance.DESTRUCTIVE)
+        dialog.set_default_response("cancel")
+
+        def _on_resp(d, resp):
+            if resp == "delete" and self.profile_mgr:
+                self.profile_mgr.delete_profile(name)
+                self.refresh_profiles_list()
+
+        dialog.connect("response", _on_resp)
+        dialog.present()
+
+    def _on_export_profile_clicked(self, name: str):
+        dialog = Gtk.FileChooserNative.new(
+            f"Export Profile '{name}'",
+            self.get_root() if isinstance(self.get_root(), Gtk.Window) else None,
+            Gtk.FileChooserAction.SAVE,
+            "Export",
+            "Cancel"
+        )
+        dialog.set_current_name(f"WaveController_Profile_{name.replace(' ', '_')}.json")
+        json_filter = Gtk.FileFilter()
+        json_filter.set_name("WaveController Profile (*.json)")
+        json_filter.add_pattern("*.json")
+        dialog.add_filter(json_filter)
+
+        def _on_resp(dlg, response_id):
+            if response_id == Gtk.ResponseType.ACCEPT and self.profile_mgr:
+                target_file = dlg.get_file()
+                if target_file:
+                    self.profile_mgr.export_profile(name, target_file.get_path())
+            dlg.destroy()
+
+        dialog.connect("response", _on_resp)
+        dialog.show()
+
+    def _on_import_profile_clicked(self, _btn):
+        dialog = Gtk.FileChooserNative.new(
+            "Import Studio Profile",
+            self.get_root() if isinstance(self.get_root(), Gtk.Window) else None,
+            Gtk.FileChooserAction.OPEN,
+            "Import",
+            "Cancel"
+        )
+        json_filter = Gtk.FileFilter()
+        json_filter.set_name("WaveController Profile (*.json)")
+        json_filter.add_pattern("*.json")
+        dialog.add_filter(json_filter)
+
+        def _on_resp(dlg, response_id):
+            if response_id == Gtk.ResponseType.ACCEPT and self.profile_mgr:
+                src_file = dlg.get_file()
+                if src_file:
+                    self.profile_mgr.import_profile(src_file.get_path())
+                    self.refresh_profiles_list()
+            dlg.destroy()
+
+        dialog.connect("response", _on_resp)
+        dialog.show()

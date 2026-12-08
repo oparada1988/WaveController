@@ -7,7 +7,9 @@ gi.require_version("Adw", "1")
 from gi.repository import Gtk, Adw, GLib, Gdk
 
 from ..engine.config_manager import config_manager
-from ..engine.plugins import plugin_scanner, PluginFormat, AudioPlugin
+from ..engine.plugins import plugin_scanner, fx_manager, PluginFormat, AudioPlugin
+from ..engine.ducking_engine import DEFAULT_DUCKING_CONFIG, normalize_ducking_config
+from ..utils.gtk_helpers import blocked_handler
 from ..utils.logger import get_logger
 
 log = get_logger("EffectsView")
@@ -23,13 +25,8 @@ _BUNDLED_INTERNAL_LADSPA_FILES = {
 }
 
 
-def _is_hostable_lv2_plugin(plugin: AudioPlugin) -> bool:
-    return (
-        plugin.format == PluginFormat.LV2 and
-        bool(plugin.plugin_uri) and
-        len(plugin.audio_input_ports) >= 2 and
-        len(plugin.audio_output_ports) >= 2
-    )
+def _is_hostable_external_plugin(plugin: AudioPlugin) -> bool:
+    return fx_manager.is_plugin_hostable(plugin)
 
 
 def _plugin_display_key(plugin: AudioPlugin) -> str:
@@ -42,9 +39,10 @@ class EffectsView(Gtk.Box):
     Provides controls for native PipeWire vocal DSP chain and indexes
     external VST3, LV2, and CLAP plugins.
     """
-    def __init__(self, pipewire_mgr=None, on_global_fx_changed_callback=None):
+    def __init__(self, pipewire_mgr=None, ducking_engine=None, on_global_fx_changed_callback=None):
         super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=16)
         self.pipewire_mgr = pipewire_mgr
+        self.ducking_engine = ducking_engine if ducking_engine is not None else getattr(pipewire_mgr, "ducking_engine", None)
         self.on_global_fx_changed_callback = on_global_fx_changed_callback
 
         self.set_margin_top(20)
@@ -53,6 +51,13 @@ class EffectsView(Gtk.Box):
         self.set_margin_end(24)
 
         self._plugin_rows = []
+        self._dsp_switch_rows = {}
+        self._engine_row = None
+        self._syncing_ui = False
+        self._duck_target_ch_rows = []
+        self._duck_target_mx_rows = []
+        self._duck_trigger_ids = []
+        self._duck_meter_timer_id = None
 
         # Title & Header
         title_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
@@ -68,13 +73,21 @@ class EffectsView(Gtk.Box):
 
         pref_page = Adw.PreferencesPage()
 
-        # Group 1: Native Microphone Vocal DSP Chain (PipeWire Filter-Chain)
+        # Group 1: Native Microphone Vocal DSP Chain
+        native_avail = fx_manager.is_native_host_available()
         grp_fx = Adw.PreferencesGroup(
-            title="Microphone DSP Chain (PipeWire Filter-Chain)",
-            description="Hardware-accelerated vocal processing applied directly to your microphone pre-fader."
+            title="Microphone DSP Chain (Native RT Host)" if native_avail else "Microphone DSP Chain (PipeWire Filter-Chain)",
+            description=(
+                "Real-time vocal processing with DeepFilterNet 3, LV2, VST3, and CLAP insert hosting, "
+                "crash-isolated auto-bypass, and live latency reporting."
+                if native_avail
+                else "Hardware-accelerated vocal processing applied directly to your microphone pre-fader."
+            ),
         )
 
         def _on_toggle(key, r):
+            if self._syncing_ui:
+                return
             config_manager.set(key, r.get_active(), immediate=True)
             if self.pipewire_mgr:
                 self.pipewire_mgr.reload_channel_fx()
@@ -90,16 +103,46 @@ class EffectsView(Gtk.Box):
         )
         highpass_row.set_active(config_manager.get("dsp_highpass", True))
         highpass_row.connect("notify::active", lambda r, *a: _on_toggle("dsp_highpass", r))
+        self._dsp_switch_rows["dsp_highpass"] = (highpass_row, True)
         grp_fx.add(highpass_row)
 
-        # RNNoise Noise Suppression
+        # AI Noise Suppression
         noise_row = Adw.SwitchRow(
-            title="AI Noise Suppression (RNNoise)",
+            title="AI Noise Suppression",
             subtitle="Eliminates background keyboard clicks, fans, and room noise"
         )
         noise_row.set_active(config_manager.get("dsp_noise_suppression", True))
         noise_row.connect("notify::active", lambda r, *a: _on_toggle("dsp_noise_suppression", r))
+        self._dsp_switch_rows["dsp_noise_suppression"] = (noise_row, True)
         grp_fx.add(noise_row)
+
+        # AI Denoiser Engine Selector (DeepFilterNet 3 vs RNNoise)
+        if native_avail:
+            engine_options = Gtk.StringList.new([
+                "DeepFilterNet 3 (Studio Neural — Recommended)",
+                "RNNoise (Ultra-Low Latency — ~10 ms)",
+            ])
+            engine_row = Adw.ComboRow(
+                title="AI Noise Suppression Engine",
+                subtitle="DeepFilterNet 3 preserves natural vocal fidelity; RNNoise minimizes latency",
+                model=engine_options,
+            )
+            cur_engine = str(config_manager.get("dsp_noise_engine", "deepfilter")).strip().lower()
+            engine_row.set_selected(1 if cur_engine == "rnnoise" else 0)
+
+            def _on_engine_changed(row, _param):
+                if self._syncing_ui:
+                    return
+                val = "rnnoise" if row.get_selected() == 1 else "deepfilter"
+                config_manager.set("dsp_noise_engine", val, immediate=True)
+                if self.pipewire_mgr:
+                    self.pipewire_mgr.reload_channel_fx()
+                if self.on_global_fx_changed_callback:
+                    GLib.idle_add(self.on_global_fx_changed_callback)
+
+            engine_row.connect("notify::selected", _on_engine_changed)
+            self._engine_row = engine_row
+            grp_fx.add(engine_row)
 
         # Broadcast Noise Gate
         gate_row = Adw.SwitchRow(
@@ -108,6 +151,7 @@ class EffectsView(Gtk.Box):
         )
         gate_row.set_active(config_manager.get("dsp_noise_gate", False))
         gate_row.connect("notify::active", lambda r, *a: _on_toggle("dsp_noise_gate", r))
+        self._dsp_switch_rows["dsp_noise_gate"] = (gate_row, False)
         grp_fx.add(gate_row)
 
         # Parametric EQ
@@ -117,6 +161,7 @@ class EffectsView(Gtk.Box):
         )
         eq_row.set_active(config_manager.get("dsp_equalizer", True))
         eq_row.connect("notify::active", lambda r, *a: _on_toggle("dsp_equalizer", r))
+        self._dsp_switch_rows["dsp_equalizer"] = (eq_row, True)
         grp_fx.add(eq_row)
 
         # Studio Compressor
@@ -126,6 +171,7 @@ class EffectsView(Gtk.Box):
         )
         comp_row.set_active(config_manager.get("dsp_compressor", True))
         comp_row.connect("notify::active", lambda r, *a: _on_toggle("dsp_compressor", r))
+        self._dsp_switch_rows["dsp_compressor"] = (comp_row, True)
         grp_fx.add(comp_row)
 
         # De-Esser
@@ -135,6 +181,7 @@ class EffectsView(Gtk.Box):
         )
         deess_row.set_active(config_manager.get("dsp_deesser", False))
         deess_row.connect("notify::active", lambda r, *a: _on_toggle("dsp_deesser", r))
+        self._dsp_switch_rows["dsp_deesser"] = (deess_row, False)
         grp_fx.add(deess_row)
 
         # Brickwall Limiter
@@ -144,14 +191,18 @@ class EffectsView(Gtk.Box):
         )
         limit_row.set_active(config_manager.get("dsp_limiter", True))
         limit_row.connect("notify::active", lambda r, *a: _on_toggle("dsp_limiter", r))
+        self._dsp_switch_rows["dsp_limiter"] = (limit_row, True)
         grp_fx.add(limit_row)
 
         pref_page.add(grp_fx)
 
-        # Group 2: External VST3 & LV2 Plugin Management
+        # Group 1b: Sidechain Audio Ducking
+        self._build_ducking_group(pref_page)
+
+        # Group 2: External VST3, LV2 & CLAP Plugin Management
         self.grp_vst = Adw.PreferencesGroup(
-            title="External VST3 &amp; LV2 Plugin Directory",
-            description="Scans standard user directories (~/.vst3, ~/.lv2) and system directories (/usr/lib/vst3, /usr/lib/lv2)"
+            title="External VST3, LV2 &amp; CLAP Plugin Directory",
+            description="Scans standard user directories (~/.vst3, ~/.lv2, ~/.clap) and system directories (/usr/lib/vst3, /usr/lib/lv2, /usr/lib/clap)"
         )
 
         # Action row with Install, Scan, and Open Folder buttons
@@ -220,7 +271,12 @@ class EffectsView(Gtk.Box):
         # Group 3: Discovered Plugins List
         self.grp_plugins_list = Adw.PreferencesGroup(
             title="Indexed Plugins Library",
-            description="Installed stereo LV2 plugins can be enabled per channel from the FX popover. VST3/CLAP plugins are indexed for library management only."
+            description=(
+                "Installed LV2, VST3, and CLAP plugins run inside WaveController's crash-isolated native DSP host "
+                "with automatic fault bypass and live latency reporting."
+                if native_avail
+                else "Installed stereo LV2 plugins can be enabled per channel from the FX popover. Build native DSP host to enable VST3/CLAP hosting."
+            ),
         )
         pref_page.add(self.grp_plugins_list)
 
@@ -368,10 +424,11 @@ class EffectsView(Gtk.Box):
 
         vst_count = len([p for p in plugins if p.format == PluginFormat.VST3])
         lv2_count = len([p for p in plugins if p.format == PluginFormat.LV2])
+        clap_count = len([p for p in plugins if p.format == PluginFormat.CLAP])
         builtin_count = len([p for p in plugins if p.format == PluginFormat.BUILTIN])
         total = len(plugins)
 
-        status_msg = f"Indexed {total} plugins ({vst_count} VST3, {lv2_count} LV2, {builtin_count} Built-in)"
+        status_msg = f"Indexed {total} plugins ({vst_count} VST3, {lv2_count} LV2, {clap_count} CLAP, {builtin_count} Built-in)"
         self.vst_scan_row.set_subtitle(status_msg)
         self._refresh_plugins_display()
         if self.on_global_fx_changed_callback:
@@ -390,16 +447,16 @@ class EffectsView(Gtk.Box):
         if not plugin_scanner.is_scanning:
             vst_count = len([p for p in plugins if p.format == PluginFormat.VST3])
             lv2_count = len([p for p in plugins if p.format == PluginFormat.LV2])
+            clap_count = len([p for p in plugins if p.format == PluginFormat.CLAP])
             builtin_count = len([p for p in plugins if p.format == PluginFormat.BUILTIN])
             self.vst_scan_row.set_subtitle(
-                f"Indexed {len(plugins)} plugins ({vst_count} VST3, {lv2_count} LV2, {builtin_count} Built-in)"
+                f"Indexed {len(plugins)} plugins ({vst_count} VST3, {lv2_count} LV2, {clap_count} CLAP, {builtin_count} Built-in)"
             )
 
-        # Sort: VST3 first, then LV2, alphabetical (Built-ins are shown as toggles above,
-        # not duplicated in this user-facing plugin list)
+        # Sort: VST3 first, then CLAP, then LV2, alphabetical (Built-ins are shown as toggles above)
         def _sort_key(p: AudioPlugin):
-            fmt_order = {PluginFormat.VST3: 0, PluginFormat.LV2: 1}
-            return (fmt_order.get(p.format, 2), p.name.lower())
+            fmt_order = {PluginFormat.VST3: 0, PluginFormat.CLAP: 1, PluginFormat.LV2: 2}
+            return (fmt_order.get(p.format, 3), p.name.lower())
 
         def _is_internal(p: AudioPlugin) -> bool:
             if p.is_builtin:
@@ -411,10 +468,10 @@ class EffectsView(Gtk.Box):
             return False
 
         visible_candidates = [p for p in plugins if not _is_internal(p)]
-        hostable_keys = {_plugin_display_key(p) for p in visible_candidates if _is_hostable_lv2_plugin(p)}
+        hostable_keys = {_plugin_display_key(p) for p in visible_candidates if _is_hostable_external_plugin(p)}
 
         def _should_show(p: AudioPlugin) -> bool:
-            if _is_hostable_lv2_plugin(p):
+            if _is_hostable_external_plugin(p):
                 return True
             if not p.is_user_installed:
                 return False
@@ -434,7 +491,7 @@ class EffectsView(Gtk.Box):
 
             row = Adw.ActionRow(title=p.name, subtitle=sub)
 
-            if _is_hostable_lv2_plugin(p):
+            if _is_hostable_external_plugin(p):
                 states = config_manager.get("external_plugin_enabled", {})
                 if not isinstance(states, dict):
                     states = {}
@@ -478,3 +535,344 @@ class EffectsView(Gtk.Box):
 
     def _on_search_changed(self, _entry):
         self._refresh_plugins_display()
+
+    # --- Audio Ducking (Sidechain) UI ---
+    def _get_ducking_cfg(self) -> dict:
+        if self.ducking_engine and hasattr(self.ducking_engine, "get_config"):
+            return self.ducking_engine.get_config()
+        return normalize_ducking_config(config_manager.get("audio_ducking", DEFAULT_DUCKING_CONFIG))
+
+    def _update_ducking_cfg(self, partial: dict):
+        if self.ducking_engine and hasattr(self.ducking_engine, "update_config"):
+            self.ducking_engine.update_config(partial, save=True)
+        else:
+            cur = self._get_ducking_cfg()
+            cur.update(partial)
+            config_manager.set("audio_ducking", normalize_ducking_config(cur), immediate=True)
+
+    def _build_ducking_group(self, pref_page: Adw.PreferencesPage):
+        cfg = self._get_ducking_cfg()
+        self.grp_ducking = Adw.PreferencesGroup(
+            title="Audio Ducking (Auto-Sidechain)",
+            description="Automatically lowers music or background channels smoothly when your microphone (or trigger channel) is active — without moving your saved fader positions."
+        )
+
+        # Enable switch + live gain-reduction readout badge
+        self.duck_enable_row = Adw.SwitchRow(
+            title="Enable Audio Ducking",
+            subtitle="Idle — enable to automatically attenuate selected target channels on speech"
+        )
+        self.duck_enable_row.set_active(bool(cfg.get("enabled", False)))
+        self.duck_status_pill = Gtk.Label(label="Off")
+        self.duck_status_pill.add_css_class("caption")
+        self.duck_status_pill.add_css_class("dim-label")
+        self.duck_status_pill.set_valign(Gtk.Align.CENTER)
+        self.duck_enable_row.add_suffix(self.duck_status_pill)
+        self.duck_enable_row.connect("notify::active", self._on_duck_enabled_toggled)
+        self.grp_ducking.add(self.duck_enable_row)
+
+        # Trigger Channel selector
+        self.duck_trigger_row = Adw.ComboRow(
+            title="Trigger Channel (Sidechain Source)",
+            subtitle="Channel monitored pre-fader to trigger ducking (typically Microphone)"
+        )
+        self._duck_trigger_handler_id = self.duck_trigger_row.connect("notify::selected", self._on_duck_trigger_changed)
+        self.grp_ducking.add(self.duck_trigger_row)
+
+        # Target Channels multi-toggle expander
+        self.duck_targets_expander = Adw.ExpanderRow(
+            title="Target Channels to Duck",
+            subtitle="Select which channels smoothly lower when the trigger channel speaks"
+        )
+        self.grp_ducking.add(self.duck_targets_expander)
+
+        # Target Mixes multi-toggle expander
+        self.duck_mixes_expander = Adw.ExpanderRow(
+            title="Target Output Mixes",
+            subtitle="Choose specific mixes to duck (leave all unchecked to duck every enabled mix)"
+        )
+        self.grp_ducking.add(self.duck_mixes_expander)
+
+        # Trigger Threshold slider (-54 to -6 dB)
+        self.duck_thresh_row = Adw.ActionRow(
+            title="Trigger Threshold",
+            subtitle=f"{cfg.get('threshold_db', -32.0):.0f} dB (lower = triggers on softer speech)"
+        )
+        self.duck_thresh_adj = Gtk.Adjustment(value=float(cfg.get("threshold_db", -32.0)), lower=-54.0, upper=-6.0, step_increment=1.0, page_increment=5.0)
+        self.duck_thresh_scale = Gtk.Scale(orientation=Gtk.Orientation.HORIZONTAL, adjustment=self.duck_thresh_adj)
+        self.duck_thresh_scale.set_size_request(180, -1)
+        self.duck_thresh_scale.set_valign(Gtk.Align.CENTER)
+        self.duck_thresh_scale.set_draw_value(False)
+        self.duck_thresh_scale.connect("value-changed", self._on_duck_thresh_changed)
+        self.duck_thresh_row.add_suffix(self.duck_thresh_scale)
+        self.grp_ducking.add(self.duck_thresh_row)
+
+        # Duck Depth slider (-30 to -3 dB)
+        self.duck_depth_row = Adw.ActionRow(
+            title="Duck Depth (Attenuation)",
+            subtitle=f"{cfg.get('duck_amount_db', -12.0):.0f} dB reduction when active"
+        )
+        self.duck_depth_adj = Gtk.Adjustment(value=float(cfg.get("duck_amount_db", -12.0)), lower=-30.0, upper=-3.0, step_increment=1.0, page_increment=3.0)
+        self.duck_depth_scale = Gtk.Scale(orientation=Gtk.Orientation.HORIZONTAL, adjustment=self.duck_depth_adj)
+        self.duck_depth_scale.set_size_request(180, -1)
+        self.duck_depth_scale.set_valign(Gtk.Align.CENTER)
+        self.duck_depth_scale.set_draw_value(False)
+        self.duck_depth_scale.connect("value-changed", self._on_duck_depth_changed)
+        self.duck_depth_row.add_suffix(self.duck_depth_scale)
+        self.grp_ducking.add(self.duck_depth_row)
+
+        # Envelope Timing (Attack / Hold / Release)
+        timing_exp = Adw.ExpanderRow(
+            title="Envelope Timing (Attack / Hold / Release)",
+            subtitle=f"Attack {cfg.get('attack_ms', 40)} ms • Hold {cfg.get('hold_ms', 350)} ms • Release {cfg.get('release_ms', 450)} ms"
+        )
+        self.duck_timing_expander = timing_exp
+
+        # Attack
+        self.duck_attack_row = Adw.ActionRow(title="Attack Time", subtitle=f"{cfg.get('attack_ms', 40)} ms")
+        self.duck_attack_adj = Gtk.Adjustment(value=float(cfg.get("attack_ms", 40)), lower=10.0, upper=500.0, step_increment=10.0, page_increment=50.0)
+        attack_scale = Gtk.Scale(orientation=Gtk.Orientation.HORIZONTAL, adjustment=self.duck_attack_adj)
+        attack_scale.set_size_request(160, -1)
+        attack_scale.set_valign(Gtk.Align.CENTER)
+        attack_scale.set_draw_value(False)
+        attack_scale.connect("value-changed", self._on_duck_timing_changed)
+        self.duck_attack_row.add_suffix(attack_scale)
+        timing_exp.add_row(self.duck_attack_row)
+
+        # Hold
+        self.duck_hold_row = Adw.ActionRow(title="Hold Time", subtitle=f"{cfg.get('hold_ms', 350)} ms")
+        self.duck_hold_adj = Gtk.Adjustment(value=float(cfg.get("hold_ms", 350)), lower=0.0, upper=2000.0, step_increment=25.0, page_increment=100.0)
+        hold_scale = Gtk.Scale(orientation=Gtk.Orientation.HORIZONTAL, adjustment=self.duck_hold_adj)
+        hold_scale.set_size_request(160, -1)
+        hold_scale.set_valign(Gtk.Align.CENTER)
+        hold_scale.set_draw_value(False)
+        hold_scale.connect("value-changed", self._on_duck_timing_changed)
+        self.duck_hold_row.add_suffix(hold_scale)
+        timing_exp.add_row(self.duck_hold_row)
+
+        # Release
+        self.duck_release_row = Adw.ActionRow(title="Release Time", subtitle=f"{cfg.get('release_ms', 450)} ms")
+        self.duck_release_adj = Gtk.Adjustment(value=float(cfg.get("release_ms", 450)), lower=50.0, upper=2000.0, step_increment=25.0, page_increment=100.0)
+        release_scale = Gtk.Scale(orientation=Gtk.Orientation.HORIZONTAL, adjustment=self.duck_release_adj)
+        release_scale.set_size_request(160, -1)
+        release_scale.set_valign(Gtk.Align.CENTER)
+        release_scale.set_draw_value(False)
+        release_scale.connect("value-changed", self._on_duck_timing_changed)
+        self.duck_release_row.add_suffix(release_scale)
+        timing_exp.add_row(self.duck_release_row)
+
+        self.grp_ducking.add(timing_exp)
+        pref_page.add(self.grp_ducking)
+
+        self.refresh_ducking_channels()
+        self._duck_meter_timer_id = GLib.timeout_add(120, self._on_duck_status_tick)
+
+    def refresh_ducking_channels(self):
+        """Rebuilds trigger combo, target channel switches, and target mix switches from PipeWireManager."""
+        if not hasattr(self, "duck_trigger_row"):
+            return
+        cfg = self._get_ducking_cfg()
+        channels = list(getattr(self.pipewire_mgr, "channels", [])) if self.pipewire_mgr else []
+        mixes = list(getattr(self.pipewire_mgr, "mixes", [])) if self.pipewire_mgr else []
+
+        self._syncing_ui = True
+        try:
+            # 1. Trigger channel ComboRow
+            trig_opts = [(c["id"], c.get("name", c["id"])) for c in channels if c.get("id")]
+            if not trig_opts:
+                trig_opts = [("mic", "Microphone")]
+            self._duck_trigger_ids = [o[0] for o in trig_opts]
+            with blocked_handler(self.duck_trigger_row, self._duck_trigger_handler_id):
+                self.duck_trigger_row.set_model(Gtk.StringList.new([o[1] for o in trig_opts]))
+                cur_trig = str(cfg.get("trigger_channel_id", "mic"))
+                sel_idx = 0
+                for idx, cid in enumerate(self._duck_trigger_ids):
+                    if cid == cur_trig:
+                        sel_idx = idx
+                        break
+                self.duck_trigger_row.set_selected(sel_idx)
+
+            # 2. Target channels list
+            for row in self._duck_target_ch_rows:
+                try:
+                    self.duck_targets_expander.remove(row)
+                except Exception:
+                    pass
+            self._duck_target_ch_rows.clear()
+
+            selected_targets = set(cfg.get("target_channel_ids") or [])
+            selected_names = []
+            cur_trig_low = str(cfg.get("trigger_channel_id", "mic")).lower()
+            for ch in channels:
+                cid = ch.get("id", "")
+                if not cid or cid.lower() == cur_trig_low:
+                    continue
+                cname = ch.get("name", cid)
+                sw = Adw.SwitchRow(title=cname)
+                active = cid in selected_targets
+                sw.set_active(active)
+                if active:
+                    selected_names.append(cname)
+                sw.connect("notify::active", self._on_duck_target_channel_toggled, cid)
+                self.duck_targets_expander.add_row(sw)
+                self._duck_target_ch_rows.append(sw)
+
+            self.duck_targets_expander.set_subtitle(
+                ", ".join(selected_names) if selected_names else "No target channels selected"
+            )
+
+            # 3. Target mixes list
+            for row in self._duck_target_mx_rows:
+                try:
+                    self.duck_mixes_expander.remove(row)
+                except Exception:
+                    pass
+            self._duck_target_mx_rows.clear()
+
+            selected_mixes = set(cfg.get("target_mix_ids") or [])
+            selected_mix_names = []
+            for mx in mixes:
+                mid = mx.get("id", "")
+                if not mid:
+                    continue
+                mname = mx.get("name", mid)
+                sw = Adw.SwitchRow(title=mname)
+                active = mid in selected_mixes
+                sw.set_active(active)
+                if active:
+                    selected_mix_names.append(mname)
+                sw.connect("notify::active", self._on_duck_target_mix_toggled, mid)
+                self.duck_mixes_expander.add_row(sw)
+                self._duck_target_mx_rows.append(sw)
+
+            self.duck_mixes_expander.set_subtitle(
+                ", ".join(selected_mix_names) if selected_mix_names else "All enabled mixes"
+            )
+        finally:
+            self._syncing_ui = False
+
+    def refresh_from_config(self):
+        """Syncs all DSP toggles, AI engine selector, and Audio Ducking controls from config (e.g. after Profile switch)."""
+        self._syncing_ui = True
+        try:
+            for key, (row, default_val) in self._dsp_switch_rows.items():
+                row.set_active(bool(config_manager.get(key, default_val)))
+            if self._engine_row is not None:
+                cur_engine = str(config_manager.get("dsp_noise_engine", "deepfilter")).strip().lower()
+                self._engine_row.set_selected(1 if cur_engine == "rnnoise" else 0)
+
+            cfg = self._get_ducking_cfg()
+            if hasattr(self, "duck_enable_row"):
+                self.duck_enable_row.set_active(bool(cfg.get("enabled", False)))
+                self.duck_thresh_adj.set_value(float(cfg.get("threshold_db", -32.0)))
+                self.duck_thresh_row.set_subtitle(f"{cfg.get('threshold_db', -32.0):.0f} dB (lower = triggers on softer speech)")
+                self.duck_depth_adj.set_value(float(cfg.get("duck_amount_db", -12.0)))
+                self.duck_depth_row.set_subtitle(f"{cfg.get('duck_amount_db', -12.0):.0f} dB reduction when active")
+                self.duck_attack_adj.set_value(float(cfg.get("attack_ms", 40)))
+                self.duck_hold_adj.set_value(float(cfg.get("hold_ms", 350)))
+                self.duck_release_adj.set_value(float(cfg.get("release_ms", 450)))
+                self._update_duck_timing_labels(cfg)
+        finally:
+            self._syncing_ui = False
+        self.refresh_ducking_channels()
+        self._refresh_plugins_display()
+
+    def _update_duck_timing_labels(self, cfg: dict):
+        atk = int(cfg.get("attack_ms", 40))
+        hld = int(cfg.get("hold_ms", 350))
+        rel = int(cfg.get("release_ms", 450))
+        self.duck_attack_row.set_subtitle(f"{atk} ms")
+        self.duck_hold_row.set_subtitle(f"{hld} ms")
+        self.duck_release_row.set_subtitle(f"{rel} ms")
+        self.duck_timing_expander.set_subtitle(f"Attack {atk} ms • Hold {hld} ms • Release {rel} ms")
+
+    def _on_duck_enabled_toggled(self, row, _param):
+        if self._syncing_ui:
+            return
+        self._update_ducking_cfg({"enabled": bool(row.get_active())})
+
+    def _on_duck_trigger_changed(self, row, _param):
+        if self._syncing_ui:
+            return
+        idx = row.get_selected()
+        if 0 <= idx < len(self._duck_trigger_ids):
+            self._update_ducking_cfg({"trigger_channel_id": self._duck_trigger_ids[idx]})
+            self.refresh_ducking_channels()
+
+    def _on_duck_target_channel_toggled(self, row, _param, ch_id: str):
+        if self._syncing_ui:
+            return
+        cfg = self._get_ducking_cfg()
+        targets = list(cfg.get("target_channel_ids") or [])
+        if row.get_active():
+            if ch_id not in targets:
+                targets.append(ch_id)
+        else:
+            targets = [t for t in targets if t != ch_id]
+        self._update_ducking_cfg({"target_channel_ids": targets})
+        # Update expander subtitle without tearing down open rows
+        channels = {c.get("id"): c.get("name", c.get("id")) for c in (getattr(self.pipewire_mgr, "channels", []) if self.pipewire_mgr else [])}
+        names = [channels.get(t, t) for t in targets]
+        self.duck_targets_expander.set_subtitle(", ".join(names) if names else "No target channels selected")
+
+    def _on_duck_target_mix_toggled(self, row, _param, mix_id: str):
+        if self._syncing_ui:
+            return
+        cfg = self._get_ducking_cfg()
+        mixes = list(cfg.get("target_mix_ids") or [])
+        if row.get_active():
+            if mix_id not in mixes:
+                mixes.append(mix_id)
+        else:
+            mixes = [m for m in mixes if m != mix_id]
+        self._update_ducking_cfg({"target_mix_ids": mixes})
+        mix_map = {m.get("id"): m.get("name", m.get("id")) for m in (getattr(self.pipewire_mgr, "mixes", []) if self.pipewire_mgr else [])}
+        names = [mix_map.get(m, m) for m in mixes]
+        self.duck_mixes_expander.set_subtitle(", ".join(names) if names else "All enabled mixes")
+
+    def _on_duck_thresh_changed(self, _scale):
+        if self._syncing_ui:
+            return
+        val = round(float(self.duck_thresh_adj.get_value()), 1)
+        self.duck_thresh_row.set_subtitle(f"{val:.0f} dB (lower = triggers on softer speech)")
+        self._update_ducking_cfg({"threshold_db": val})
+
+    def _on_duck_depth_changed(self, _scale):
+        if self._syncing_ui:
+            return
+        val = round(float(self.duck_depth_adj.get_value()), 1)
+        self.duck_depth_row.set_subtitle(f"{val:.0f} dB reduction when active")
+        self._update_ducking_cfg({"duck_amount_db": val})
+
+    def _on_duck_timing_changed(self, _scale):
+        if self._syncing_ui:
+            return
+        atk = int(round(self.duck_attack_adj.get_value()))
+        hld = int(round(self.duck_hold_adj.get_value()))
+        rel = int(round(self.duck_release_adj.get_value()))
+        updates = {"attack_ms": atk, "hold_ms": hld, "release_ms": rel}
+        self._update_duck_timing_labels(updates)
+        self._update_ducking_cfg(updates)
+
+    def _on_duck_status_tick(self) -> bool:
+        if not self.get_mapped() or not hasattr(self, "duck_status_pill"):
+            return True
+        if self.ducking_engine and hasattr(self.ducking_engine, "get_live_status"):
+            st = self.ducking_engine.get_live_status()
+            if not st.get("enabled", False):
+                self.duck_status_pill.set_text("Off")
+                self.duck_status_pill.remove_css_class("accent")
+                self.duck_status_pill.add_css_class("dim-label")
+                self.duck_enable_row.set_subtitle("Off — enable to automatically attenuate selected target channels on speech")
+            elif st.get("is_ducking", False):
+                red = float(st.get("current_reduction_db", 0.0))
+                self.duck_status_pill.set_text(f"Ducking {red:.1f} dB")
+                self.duck_status_pill.remove_css_class("dim-label")
+                self.duck_status_pill.add_css_class("accent")
+                self.duck_enable_row.set_subtitle(f"Active — trigger {st.get('trigger_db', -96.0):.1f} dB ≥ threshold {st.get('threshold_db', -32.0):.0f} dB")
+            else:
+                self.duck_status_pill.set_text("Armed")
+                self.duck_status_pill.remove_css_class("accent")
+                self.duck_status_pill.add_css_class("dim-label")
+                self.duck_enable_row.set_subtitle(f"Armed — listening on '{st.get('trigger_channel_id', 'mic')}' ({st.get('trigger_db', -96.0):.1f} dB)")
+        return True

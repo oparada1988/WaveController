@@ -153,10 +153,12 @@ class PluginScanner:
             config_manager.set("custom_plugin_paths", paths, immediate=True)
 
     def _validate_bundle(self, path: str) -> Optional[PluginFormat]:
-        """Checks whether a folder is a valid VST3 or LV2 bundle. Returns the detected format, or None."""
+        """Checks whether a path is a valid VST3, LV2, or CLAP plugin. Returns the detected format, or None."""
+        name = os.path.basename(path.rstrip("/"))
+        if name.endswith(".clap") and (os.path.isfile(path) or os.path.isdir(path)):
+            return PluginFormat.CLAP
         if not os.path.isdir(path):
             return None
-        name = os.path.basename(path.rstrip("/"))
         if name.endswith(".vst3"):
             for _, _, files in os.walk(path):
                 if any(f.endswith(".so") for f in files):
@@ -200,12 +202,12 @@ class PluginScanner:
         Returns (success: bool, message: str).
         """
         source_path = os.path.abspath(os.path.expanduser(source_path))
-        if not os.path.isdir(source_path):
-            return False, "Please select the plugin's bundle folder (a .vst3 or .lv2 directory)."
+        if not os.path.exists(source_path):
+            return False, "Please select a .vst3, .lv2, or .clap plugin bundle."
 
         bundles = self._find_installable_bundles(source_path)
         if not bundles:
-            return False, "Please select a .vst3/.lv2 plugin bundle or a folder containing plugin bundles."
+            return False, "Please select a .vst3/.lv2/.clap plugin bundle or a folder containing plugin bundles."
 
         installed = []
         converted = []
@@ -213,7 +215,12 @@ class PluginScanner:
         errors = []
 
         for bundle_path, fmt in bundles:
-            dest_dir = os.path.expanduser("~/.vst3" if fmt == PluginFormat.VST3 else "~/.lv2")
+            if fmt == PluginFormat.VST3:
+                dest_dir = os.path.expanduser("~/.vst3")
+            elif fmt == PluginFormat.CLAP:
+                dest_dir = os.path.expanduser("~/.clap")
+            else:
+                dest_dir = os.path.expanduser("~/.lv2")
             os.makedirs(dest_dir, exist_ok=True)
             bundle_name = os.path.basename(bundle_path.rstrip("/"))
             dest_path = os.path.join(dest_dir, bundle_name)
@@ -256,7 +263,10 @@ class PluginScanner:
                 continue
 
             try:
-                shutil.copytree(bundle_path, dest_path, symlinks=True)
+                if os.path.isdir(bundle_path):
+                    shutil.copytree(bundle_path, dest_path, symlinks=True)
+                else:
+                    shutil.copy2(bundle_path, dest_path)
             except Exception as e:
                 errors.append(f"{bundle_name}: {e}")
                 continue

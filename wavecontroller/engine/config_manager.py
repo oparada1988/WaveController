@@ -32,6 +32,18 @@ class ConfigManager:
         "mix_states": {},
         "device_aliases": {},
         "tracked_devices": [],
+        "active_profile": "",
+        "audio_ducking": {
+            "enabled": False,
+            "trigger_channel_id": "mic",
+            "target_channel_ids": [],
+            "target_mix_ids": ["personal"],
+            "threshold_db": -32.0,
+            "duck_amount_db": -12.0,
+            "attack_ms": 40,
+            "hold_ms": 350,
+            "release_ms": 450
+        },
         "hardware_settings": {
             "selected_input_id": None,
             "selected_output_id": None,

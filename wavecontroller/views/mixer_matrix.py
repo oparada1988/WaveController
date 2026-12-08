@@ -1736,7 +1736,8 @@ class MixerMatrixView(Gtk.Box):
         # 3. Update Preamp Gain whenever hardware reports a gain change
         if "gain_db" in changed:
             val = float(changed["gain_db"])
-            vol_pct = max(0, min(100, int(round((val / 75.0) * 100))))
+            max_gain = float(self.hardware_mgr.get_max_gain_db()) if (self.hardware_mgr and hasattr(self.hardware_mgr, "get_max_gain_db")) else 75.0
+            vol_pct = max(0, min(100, int(round((val / max(1.0, max_gain)) * 100))))
             for ch_id, card in list(self.channel_cards.items()):
                 if getattr(card, "is_wave_channel", False) or getattr(card, "is_mic_channel", False) or ch_id in ("mic", "elgato_wave_xlr"):
                     is_muted = self.pipewire_mgr.get_channel_master_mute(ch_id)

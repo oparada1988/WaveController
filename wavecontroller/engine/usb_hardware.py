@@ -7,7 +7,16 @@ import socket
 import select
 
 from .config_manager import config_manager
-from .elgato_wave import elgato_manager
+from .elgato_wave import (
+    elgato_manager,
+    PROFILE_WAVE_XLR,
+    PROFILE_WAVE_XLR_MK2,
+    PROFILE_WAVE_XLR_PRO,
+    PROFILE_WAVE_3,
+    PROFILE_WAVE_1,
+    PROFILE_XLR_DOCK,
+    PROFILE_XLR_DOCK_MK2,
+)
 from wavecontroller.utils.logger import get_logger
 from wavecontroller.utils.pipewire_utils import safe_pw_dump
 
@@ -613,6 +622,9 @@ class USBHardwareManager:
         
         try:
             hw_settings = config_manager.get("hardware_settings", {})
+            if isinstance(hw_settings.get("led_colors"), dict) and hw_settings["led_colors"]:
+                self.led_colors = dict(hw_settings["led_colors"])
+                self.led_colors["mute"] = "#FF0000"
             if hasattr(dev, "apply_full_config"):
                 dev.apply_full_config(hw_settings, self.led_colors, self.hardware_mute)
                 # Keep internal state cache in sync
@@ -862,16 +874,16 @@ class USBHardwareManager:
         form_factor = form_factor.lower()
         icon_name = icon_name.lower()
 
-        # 0a. Elgato Wave XLR MK2
-        if any(token in name_low for token in ("wave xlr mk2", "wave_xlr_mk2", "mk2")) or "00b6" in name_low:
+        # 0a. Elgato Wave XLR Pro / MK2 / XLR Dock MK2
+        if any(token in name_low for token in ("wave xlr pro", "wave_xlr_pro", "00b4", "wave xlr mk2", "wave_xlr_mk2", "xlr dock mk2", "00c7", "mk2")) or "00b6" in name_low:
             return "elgato-wave-xlr-mk2-symbolic"
 
-        # 0b. Elgato Wave XLR
-        if any(token in name_low for token in ("wave xlr", "wave_xlr")) or "007d" in name_low:
+        # 0b. Elgato Wave XLR / XLR Dock
+        if any(token in name_low for token in ("wave xlr", "wave_xlr", "xlr dock", "xlr_dock", "008f")) or "007d" in name_low:
             return "elgato-wave-xlr-symbolic"
 
         # 0c. Elgato Wave USB Microphones (Wave:3, Wave:1, Wave Neo)
-        if any(token in name_low for token in ("wave:3", "wave 3", "wave_3", "wave:1", "wave 1", "wave_1", "wave neo", "wave_neo", "elgato wave")) or any(pid in name_low for pid in ("0070", "006f", "009c")):
+        if any(token in name_low for token in ("wave:3", "wave 3", "wave_3", "wave:1", "wave 1", "wave_1", "wave neo", "wave_neo", "elgato wave")) or any(pid in name_low for pid in ("0070", "006f", "0088", "009c")):
             return "elgato-wave-3-symbolic"
 
         # 1. Desktop Standalone Microphones (Fifine, Blue Yeti, Rode, Shure, QuadCast, etc.)
@@ -922,11 +934,11 @@ class USBHardwareManager:
             if dev.get("name") == k_str or k_str.lower() in dev.get("name", "").lower():
                 return dev.get("icon", "audio-input-microphone-symbolic")
         k_lower = k_str.lower()
-        if any(w in k_lower for w in ("wave xlr mk2", "wave_xlr_mk2", "00b6", "mk2")):
+        if any(w in k_lower for w in ("wave xlr pro", "wave_xlr_pro", "00b4", "wave xlr mk2", "wave_xlr_mk2", "xlr dock mk2", "00c7", "00b6", "mk2")):
             return "elgato-wave-xlr-mk2-symbolic"
-        if any(w in k_lower for w in ("wave:3", "wave 3", "wave_3", "wave:1", "wave 1", "wave_1", "wave neo", "wave_neo")) or any(pid in k_lower for pid in ("0070", "006f", "009c")):
+        if any(w in k_lower for w in ("wave:3", "wave 3", "wave_3", "wave:1", "wave 1", "wave_1", "wave neo", "wave_neo")) or any(pid in k_lower for pid in ("0070", "006f", "0088", "009c")):
             return "elgato-wave-3-symbolic"
-        if any(w in k_lower for w in ("wave xlr", "wave_xlr")) or "007d" in k_lower or (k_str == self.device_name and self.device_type == "elgato"):
+        if any(w in k_lower for w in ("wave xlr", "wave_xlr", "xlr dock", "xlr_dock", "008f")) or "007d" in k_lower or (k_str == self.device_name and self.device_type == "elgato"):
             dev_name_low = str(getattr(self, "device_name", "")).lower()
             if any(x in dev_name_low for x in ("wave:3", "wave 3", "wave_3", "wave:1", "wave 1", "0070", "006f", "009c")):
                 return "elgato-wave-3-symbolic"
@@ -1453,7 +1465,51 @@ class USBHardwareManager:
         if k in self.discovered_devices:
             return self.discovered_devices[k].get("is_elgato", False)
         k_low = k.lower()
-        return any(w in k_low for w in ("elgato", "wave_xlr", "wave:3", "wave:1", "wave neo", "wave_neo", "0fd9")) or k_low.startswith("elgato_wave") or k == self.device_name
+        return any(
+            w in k_low
+            for w in ("elgato", "wave_xlr", "wave xlr", "xlr dock", "xlr_dock", "wave:3", "wave:1", "wave neo", "wave_neo", "0fd9", "00b4", "00b6", "008f", "00c7")
+        ) or k_low.startswith("elgato_wave") or k == self.device_name
+
+    def get_elgato_capabilities(self, key_or_name: str = None) -> dict:
+        """Returns hardware capability metadata for the connected or identified Elgato Wave model."""
+        def _match_hint(text: str):
+            hint = str(text or "").lower().strip()
+            if not hint:
+                return None
+            if any(tok in hint for tok in ("wave xlr pro", "wave_xlr_pro", "00b4")):
+                return dict(PROFILE_WAVE_XLR_PRO.capabilities)
+            if any(tok in hint for tok in ("xlr dock mk2", "xlr_dock_mk2", "00c7")):
+                return dict(PROFILE_XLR_DOCK_MK2.capabilities)
+            if any(tok in hint for tok in ("xlr dock", "xlr_dock", "008f")):
+                return dict(PROFILE_XLR_DOCK.capabilities)
+            if any(tok in hint for tok in ("wave xlr mk2", "wave_xlr_mk2", "00b6", "mk2")):
+                return dict(PROFILE_WAVE_XLR_MK2.capabilities)
+            if any(tok in hint for tok in ("wave:1", "wave 1", "wave_1", "0088")):
+                return dict(PROFILE_WAVE_1.capabilities)
+            if any(tok in hint for tok in ("wave:3", "wave 3", "wave_3", "wave3", "0070")):
+                return dict(PROFILE_WAVE_3.capabilities)
+            if any(tok in hint for tok in ("wave xlr", "wave_xlr", "007d")):
+                return dict(PROFILE_WAVE_XLR.capabilities)
+            return None
+
+        if key_or_name:
+            matched = _match_hint(key_or_name)
+            if matched is not None:
+                return matched
+
+        elgato_dev = elgato_manager.get_device()
+        if elgato_dev and elgato_dev.is_connected():
+            return dict(elgato_dev.profile.capabilities)
+
+        matched = _match_hint(self.device_name)
+        if matched is not None:
+            return matched
+        return dict(PROFILE_WAVE_XLR.capabilities)
+
+    def get_max_gain_db(self, key_or_name: str = None) -> int:
+        """Returns maximum preamp gain in dB for the active Elgato model (40, 75, or 80 dB)."""
+        caps = self.get_elgato_capabilities(key_or_name)
+        return int(round(float(caps.get("gain_max_db", 75.0))))
 
     # Input Gain & Hardware DSP Controls
     def set_gain(self, gain_db: int, source_id_or_key: str = None, transient: bool = False):
@@ -1461,7 +1517,8 @@ class USBHardwareManager:
         is_elgato = self._is_target_elgato(source_id_or_key)
 
         if is_elgato:
-            self.hardware_gain_db = max(0, min(75, gain_db))
+            max_gain = self.get_max_gain_db(source_id_or_key)
+            self.hardware_gain_db = max(0, min(max_gain, int(round(float(gain_db)))))
             self._last_gain_set_time = time.time()
             hw = dict(config_manager.get("hardware_settings", {}))
             hw["gain_db"] = self.hardware_gain_db
@@ -1559,18 +1616,21 @@ class USBHardwareManager:
         if is_el:
             elgato_dev = elgato_manager.get_device()
             hw_info = elgato_dev.get_all_state() if elgato_dev else {}
-            fw_ver = hw_info.get("fw_version") or "3.7.3"
-            serial = hw_info.get("serial") or "DS16M2A01160"
+            caps = hw_info.get("capabilities") or self.get_elgato_capabilities(k)
+            fw_ver = hw_info.get("fw_version") or "Unknown"
+            serial = hw_info.get("serial") or "Unavailable"
             dial_mode = str(hw_info.get("dial_mode", "gain")).capitalize()
-            vid = "0x0FD9 (Elgato Systems GmbH)"
+            vid_pid = f"{caps.get('vid', '0x0FD9')}:{caps.get('pid', '0x007D')} (Elgato Systems GmbH)"
             bus_path = dev.get("bus_path") or "USB 3.0 / 2.0 Host Port"
 
             return {
                 "category": "elgato",
+                "model_name": caps.get("display_name", dev_name),
+                "capabilities": caps,
                 "architecture": "Elgato Vendor Hardware Protocol (USB DFU 1.10)",
                 "firmware_version": f"v{fw_ver} (USB DFU 1.10)",
                 "serial": serial,
-                "vendor_info": vid,
+                "vendor_info": vid_pid,
                 "dial_mode": dial_mode,
                 "bus_path": bus_path,
                 "can_check_updates": True

@@ -13,6 +13,7 @@ from .views.setup_wizard import SetupWizardDialog
 from .views.compact_mixer import CompactMixerWindow
 from .views.shortcuts_dialog import ShortcutsManager
 from .engine.config_manager import config_manager
+from .engine.profile_manager import profile_manager as default_profile_manager
 from .utils.logger import get_logger
 
 log = get_logger("Window")
@@ -22,11 +23,13 @@ class WaveMainWindow(Adw.ApplicationWindow):
     Main WaveController Desktop Window with unified Adw.HeaderBar, compact sidebar,
     user-curated Audio Devices Hub (Duplex/Input/Output), and multi-mix matrix sub-mixing layout.
     """
-    def __init__(self, app, pipewire_mgr, peak_monitor, hardware_mgr, **kwargs):
+    def __init__(self, app, pipewire_mgr, peak_monitor, hardware_mgr, profile_mgr=None, ducking_engine=None, **kwargs):
         super().__init__(application=app, title="WaveController", **kwargs)
         self.pipewire_mgr = pipewire_mgr
         self.peak_monitor = peak_monitor
         self.hardware_mgr = hardware_mgr
+        self.profile_mgr = profile_mgr if profile_mgr is not None else default_profile_manager
+        self.ducking_engine = ducking_engine if ducking_engine is not None else getattr(pipewire_mgr, "ducking_engine", None)
         if self.hardware_mgr and self.pipewire_mgr:
             self.hardware_mgr.pipewire_mgr = self.pipewire_mgr
             self.pipewire_mgr.hardware_mgr = self.hardware_mgr
@@ -107,6 +110,42 @@ class WaveMainWindow(Adw.ApplicationWindow):
         header_bar.pack_end(compact_btn)
         self.compact_btn = compact_btn
 
+        # Named Profiles Quick Switcher (Header Bar)
+        self.profile_btn = Gtk.MenuButton()
+        self.profile_btn.add_css_class("flat")
+        self.profile_btn.set_tooltip_text("Switch or Save Studio Profile")
+        prof_btn_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        prof_icon = Gtk.Image.new_from_icon_name("folder-bookmarks-symbolic")
+        prof_icon.set_pixel_size(16)
+        self.profile_btn_lbl = Gtk.Label(label=self._get_profile_button_label())
+        self.profile_btn_lbl.set_ellipsize(Pango.EllipsizeMode.END)
+        self.profile_btn_lbl.set_max_width_chars(18)
+        prof_btn_box.append(prof_icon)
+        prof_btn_box.append(self.profile_btn_lbl)
+        self.profile_btn.set_child(prof_btn_box)
+        self._profile_popover = Gtk.Popover()
+        self._profile_popover.add_css_class("wave-popover")
+        self._profile_popover.set_autohide(True)
+        self._profile_popover.connect("show", lambda *a: self._rebuild_profile_popover())
+        self.profile_btn.set_popover(self._profile_popover)
+        header_bar.pack_end(self.profile_btn)
+
+        # Live Audio Ducking Status Pill (shown when ducking is enabled/active)
+        self.ducking_pill_btn = Gtk.Button()
+        self.ducking_pill_btn.add_css_class("flat")
+        self.ducking_pill_btn.set_tooltip_text("Audio Ducking status — click to open Audio Ducking controls")
+        duck_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+        duck_icon = Gtk.Image.new_from_icon_name("audio-volume-low-symbolic")
+        duck_icon.set_pixel_size(14)
+        self.ducking_pill_lbl = Gtk.Label(label="Ducking")
+        self.ducking_pill_lbl.add_css_class("caption")
+        duck_box.append(duck_icon)
+        duck_box.append(self.ducking_pill_lbl)
+        self.ducking_pill_btn.set_child(duck_box)
+        self.ducking_pill_btn.connect("clicked", lambda b: self._switch_view("effects", self.fx_btn))
+        self.ducking_pill_btn.set_visible(False)
+        header_bar.pack_end(self.ducking_pill_btn)
+
         # 2. Main Content Stack
         self.stack = Gtk.Stack()
         self.stack.set_transition_type(Gtk.StackTransitionType.CROSSFADE)
@@ -123,6 +162,7 @@ class WaveMainWindow(Adw.ApplicationWindow):
 
         self.effects_view = EffectsView(
             pipewire_mgr=self.pipewire_mgr,
+            ducking_engine=self.ducking_engine,
             on_global_fx_changed_callback=self._on_global_fx_changed
         )
         self.stack.add_named(self.effects_view, "effects")
@@ -144,9 +184,12 @@ class WaveMainWindow(Adw.ApplicationWindow):
         self.settings_view = SettingsView(
             self.hardware_mgr,
             pipewire_mgr=self.pipewire_mgr,
+            profile_mgr=self.profile_mgr,
+            ducking_engine=self.ducking_engine,
             on_theme_changed=self._apply_theme,
             on_hw_defaults_changed=self._on_system_defaults_changed,
             on_game_settings_changed=lambda: GLib.idle_add(self.mixer_view.refresh_device_names) if hasattr(self, "mixer_view") else None,
+            on_profile_changed=lambda: GLib.idle_add(self.refresh_after_profile_change),
         )
         self.stack.add_named(self.settings_view, "settings")
 
@@ -171,6 +214,15 @@ class WaveMainWindow(Adw.ApplicationWindow):
 
         # Register desktop keyboard accelerators
         self._setup_keyboard_shortcuts()
+
+        # Subscribe to profile and ducking live status notifications
+        if self.profile_mgr:
+            self._profile_listener_cb = lambda *a: GLib.idle_add(self._refresh_profile_header_label)
+            self.profile_mgr.add_listener(self._profile_listener_cb)
+        if self.ducking_engine:
+            self._ducking_listener_cb = lambda st: GLib.idle_add(self._update_ducking_pill, st)
+            self.ducking_engine.add_listener(self._ducking_listener_cb)
+            self._update_ducking_pill(self.ducking_engine.get_live_status())
 
     def _setup_keyboard_shortcuts(self):
         """Registers desktop keyboard accelerators for seamless navigation and mode switching."""
@@ -812,6 +864,189 @@ class WaveMainWindow(Adw.ApplicationWindow):
         elif name == "settings":
             if hasattr(self, "settings_view") and hasattr(self.settings_view, "refresh_device_list"):
                 self.settings_view.refresh_device_list()
+            if hasattr(self, "settings_view") and hasattr(self.settings_view, "refresh_profiles_list"):
+                self.settings_view.refresh_profiles_list()
+        elif name == "effects":
+            if hasattr(self, "effects_view") and hasattr(self.effects_view, "refresh_ducking_channels"):
+                self.effects_view.refresh_ducking_channels()
+
+    # --- Named Profiles & Audio Ducking Header Integration ---
+    def _get_profile_button_label(self) -> str:
+        active = self.profile_mgr.get_active_profile() if self.profile_mgr else ""
+        return active if active else "Profiles"
+
+    def _refresh_profile_header_label(self):
+        if hasattr(self, "profile_btn_lbl"):
+            self.profile_btn_lbl.set_text(self._get_profile_button_label())
+        if hasattr(self, "settings_view") and hasattr(self.settings_view, "refresh_profiles_list"):
+            self.settings_view.refresh_profiles_list()
+        return False
+
+    def _update_ducking_pill(self, status: dict):
+        if not hasattr(self, "ducking_pill_btn"):
+            return False
+        enabled = bool((status or {}).get("enabled", False))
+        is_ducking = bool((status or {}).get("is_ducking", False))
+        red_db = float((status or {}).get("current_reduction_db", 0.0))
+        self.ducking_pill_btn.set_visible(enabled)
+        if is_ducking:
+            self.ducking_pill_lbl.set_text(f"Ducking {red_db:.0f} dB")
+            self.ducking_pill_btn.add_css_class("suggested-action")
+        else:
+            self.ducking_pill_lbl.set_text("Ducking Armed")
+            self.ducking_pill_btn.remove_css_class("suggested-action")
+        return False
+
+    def _rebuild_profile_popover(self):
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        box.set_margin_top(8)
+        box.set_margin_bottom(8)
+        box.set_margin_start(8)
+        box.set_margin_end(8)
+        box.set_size_request(240, -1)
+
+        hdr = Gtk.Label(label="Studio Profiles")
+        hdr.add_css_class("heading")
+        hdr.set_halign(Gtk.Align.START)
+        hdr.set_margin_start(6)
+        hdr.set_margin_bottom(4)
+        box.append(hdr)
+
+        profiles = self.profile_mgr.list_profiles() if self.profile_mgr else []
+        active_name = self.profile_mgr.get_active_profile() if self.profile_mgr else ""
+
+        if not profiles:
+            empty_lbl = Gtk.Label(label="No saved profiles yet")
+            empty_lbl.add_css_class("dim-label")
+            empty_lbl.add_css_class("caption")
+            empty_lbl.set_halign(Gtk.Align.START)
+            empty_lbl.set_margin_start(6)
+            empty_lbl.set_margin_bottom(4)
+            box.append(empty_lbl)
+        else:
+            for prof in profiles:
+                p_name = prof["name"]
+                is_act = prof.get("is_active", False)
+                row_btn = Gtk.Button()
+                row_btn.add_css_class("flat")
+                rbox = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+                icon_name = "object-select-symbolic" if is_act else "folder-bookmarks-symbolic"
+                ic = Gtk.Image.new_from_icon_name(icon_name)
+                ic.set_pixel_size(16)
+                lbl = Gtk.Label(label=p_name)
+                lbl.set_halign(Gtk.Align.START)
+                lbl.set_hexpand(True)
+                lbl.set_ellipsize(Pango.EllipsizeMode.END)
+                meta = Gtk.Label(label=f"{prof.get('channel_count', 0)}ch")
+                meta.add_css_class("caption")
+                meta.add_css_class("dim-label")
+                rbox.append(ic)
+                rbox.append(lbl)
+                rbox.append(meta)
+                row_btn.set_child(rbox)
+                row_btn.connect("clicked", lambda b, n=p_name: self._on_switch_profile_clicked(n))
+                box.append(row_btn)
+
+        box.append(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL))
+
+        if active_name:
+            upd_btn = Gtk.Button(label=f"Update '{active_name}'")
+            upd_btn.set_icon_name("document-save-symbolic")
+            upd_btn.add_css_class("flat")
+            upd_btn.connect("clicked", lambda b, n=active_name: self._on_update_active_profile(n))
+            box.append(upd_btn)
+
+        save_new_btn = Gtk.Button(label="Save Current as New Profile...")
+        save_new_btn.set_icon_name("list-add-symbolic")
+        save_new_btn.add_css_class("flat")
+        save_new_btn.connect("clicked", lambda b: self._prompt_save_new_profile())
+        box.append(save_new_btn)
+
+        manage_btn = Gtk.Button(label="Manage Profiles in Settings")
+        manage_btn.set_icon_name("emblem-system-symbolic")
+        manage_btn.add_css_class("flat")
+        manage_btn.connect("clicked", lambda b: (self._profile_popover.popdown(), self._switch_view("settings", self.settings_btn)))
+        box.append(manage_btn)
+
+        self._profile_popover.set_child(box)
+
+    def _on_switch_profile_clicked(self, name: str):
+        self._profile_popover.popdown()
+        if not self.profile_mgr:
+            return
+        ok, _msg = self.profile_mgr.load_profile(
+            name,
+            pipewire_mgr=self.pipewire_mgr,
+            hardware_mgr=self.hardware_mgr,
+            ducking_engine=self.ducking_engine,
+        )
+        if ok:
+            self.refresh_after_profile_change()
+
+    def _on_update_active_profile(self, name: str):
+        self._profile_popover.popdown()
+        if not self.profile_mgr:
+            return
+        self.profile_mgr.save_profile(
+            name,
+            pipewire_mgr=self.pipewire_mgr,
+            hardware_mgr=self.hardware_mgr,
+            ducking_engine=self.ducking_engine,
+        )
+        self._refresh_profile_header_label()
+
+    def _prompt_save_new_profile(self):
+        self._profile_popover.popdown()
+        dialog = Adw.MessageDialog(
+            transient_for=self,
+            heading="Save New Studio Profile",
+            body="Saves all current channels, mixes, faders, DSP effects, Audio Ducking rules, and Elgato hardware settings."
+        )
+        entry = Gtk.Entry()
+        entry.set_placeholder_text("e.g. Streaming, Podcast, Gaming, Work Calls")
+        entry.set_activates_default(True)
+        dialog.set_extra_child(entry)
+        dialog.add_response("cancel", "Cancel")
+        dialog.add_response("save", "Save Profile")
+        dialog.set_response_appearance("save", Adw.ResponseAppearance.SUGGESTED)
+        dialog.set_default_response("save")
+
+        def _on_resp(d, resp):
+            if resp == "save":
+                pname = entry.get_text().strip()
+                if pname and self.profile_mgr:
+                    self.profile_mgr.save_profile(
+                        pname,
+                        pipewire_mgr=self.pipewire_mgr,
+                        hardware_mgr=self.hardware_mgr,
+                        ducking_engine=self.ducking_engine,
+                    )
+                    self._refresh_profile_header_label()
+
+        dialog.connect("response", _on_resp)
+        dialog.present()
+
+    def refresh_after_profile_change(self):
+        """Rebuilds active views seamlessly after switching a Named Profile."""
+        self._refresh_profile_header_label()
+        if hasattr(self, "mixer_view") and self.mixer_view:
+            self.mixer_view.rebuild_matrix()
+            self.mixer_view.refresh_all_faders()
+        if hasattr(self, "effects_view") and hasattr(self.effects_view, "refresh_from_config"):
+            self.effects_view.refresh_from_config()
+        if hasattr(self, "audio_flow_view") and hasattr(self.audio_flow_view, "refresh"):
+            self.audio_flow_view.refresh()
+        if hasattr(self, "settings_view"):
+            if hasattr(self.settings_view, "refresh_mix_defaults"):
+                self.settings_view.refresh_mix_defaults()
+            if hasattr(self.settings_view, "refresh_profiles_list"):
+                self.settings_view.refresh_profiles_list()
+        if self.compact_window and self.compact_window.get_visible():
+            self.compact_window.refresh()
+            self.compact_window.sync_all_faders()
+        if self.ducking_engine:
+            self._update_ducking_pill(self.ducking_engine.get_live_status())
+        return False
 
     def _refresh_sidebar_device_names(self):
         for view in self.device_views.values():
@@ -852,6 +1087,8 @@ class WaveMainWindow(Adw.ApplicationWindow):
     def _on_mix_list_changed(self):
         if hasattr(self, "settings_view") and hasattr(self.settings_view, "refresh_mix_defaults"):
             self.settings_view.refresh_mix_defaults()
+        if hasattr(self, "effects_view") and hasattr(self.effects_view, "refresh_ducking_channels"):
+            self.effects_view.refresh_ducking_channels()
         if hasattr(self, "audio_flow_view") and hasattr(self.audio_flow_view, "refresh"):
             self.audio_flow_view.refresh()
         if self.compact_window and self.compact_window.get_visible():

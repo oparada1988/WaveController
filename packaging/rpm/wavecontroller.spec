@@ -1,5 +1,5 @@
 Name:           wavecontroller
-Version:        0.0.5.0
+Version:        0.1.0.0
 Release:        1%{?dist}
 Summary:        Elgato Wave Link & Advanced Multi-Track Virtual Mixer for Linux
 License:        GPL-3.0-or-later
@@ -135,6 +135,9 @@ fi
 %{_prefix}/lib/ladspa/*.so
 
 %changelog
+* Mon Dec 07 2026 Oscar Parada <oparada1988@gmail.com> - 0.1.0.0-1
+- Release v0.1.0.0 (Beta 1): Native Rust libpipewire control-plane daemon, native Rust RT DSP insert host (DeepFilterNet 3 + LV2/VST3/CLAP/LADSPA with crash-isolated auto-bypass & latency reporting), expanded Elgato Wave USB backends, Named Studio Profiles, and Sidechain Audio Ducking
+
 * Sat Nov 14 2026 Oscar Parada <oparada1988@gmail.com> - 0.0.5.0-1
 - Release v0.0.5.0 (Alpha 5): Two-zone card alignment, 1:1 custom artwork engine, gaming channel category, PipeWire resilience, and Elgato Wave:3 / Wave XLR MK2 support
 

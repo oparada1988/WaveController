@@ -1,10 +1,12 @@
 """
-Elgato Wave Hardware Protocol Driver (Wave XLR, Wave:3, Wave:1).
+Elgato Wave Hardware Protocol Driver (Wave XLR, Wave XLR MK2, Wave XLR Pro,
+Wave:3, Wave:1, Stream Deck + XLR Dock / MK2).
 
 Communicates via raw libusb USB Class Control Transfers on Endpoint 0.
-Uses wIndex=0x3303 to bypass Linux kernel snd-usb-audio interface claiming,
-enabling seamless hardware DSP control, gain (0-75dB), 48V phantom power,
-Clipguard limiter, low-cut filter, and rotary dial synchronization without
+Uses wIndex=0x3303 (with automatic per-model wIndex probing) to bypass Linux
+kernel snd-usb-audio interface claiming, enabling seamless hardware DSP control,
+gain (0-40 / 0-75 / 0-80 dB), 48V phantom power, Clipguard limiter, low-cut
+filter, RGB LED customization, and rotary dial synchronization without
 interrupting audio capture or playback.
 """
 
@@ -147,6 +149,28 @@ class ElgatoProfile:
     off_rgb_ring: Optional[int] = None
     claim_interface: Optional[int] = None
     icon_name: str = "ElgatoWaveXLR.png"
+    windex_candidates: Tuple[int, ...] = (0x3303,)
+    input_channels: int = 1
+    supports_hw_dsp: bool = False
+
+    @property
+    def capabilities(self) -> Dict[str, Any]:
+        return {
+            "profile_key": self.key,
+            "display_name": self.display_name,
+            "vid": f"0x{self.vid:04X}",
+            "pid": f"0x{self.pid:04X}",
+            "gain_max_db": float(self.gain_max_db),
+            "has_phantom": self.off_phantom is not None,
+            "has_clipguard": self.off_clipguard is not None,
+            "has_low_cut": self.off_low_cut is not None,
+            "has_low_z": self.off_low_z is not None,
+            "has_monitor_mix": self.off_monitor_mix is not None,
+            "has_rgb_led": self.off_rgb_ring is not None,
+            "has_dial_modes": self.off_vol_select is not None,
+            "input_channels": int(self.input_channels),
+            "supports_hw_dsp": bool(self.supports_hw_dsp),
+        }
 
 
 PROFILE_WAVE_XLR = ElgatoProfile(
@@ -184,6 +208,9 @@ PROFILE_WAVE_XLR = ElgatoProfile(
     off_rgb_ring=18,
     claim_interface=3,
     icon_name="ElgatoWaveXLR.png",
+    windex_candidates=(0x3303, 0x0000),
+    input_channels=1,
+    supports_hw_dsp=False,
 )
 
 PROFILE_WAVE_XLR_MK2 = ElgatoProfile(
@@ -202,8 +229,8 @@ PROFILE_WAVE_XLR_MK2 = ElgatoProfile(
     devinfo_fw=(6, 7, 8),
     devinfo_serial=(27, 47),
     off_gain=0,
-    gain_max_db=75.0,
-    gain_raw_max=0x4B00,
+    gain_max_db=80.0,
+    gain_raw_max=0x5000,
     gain_scale=256.0,
     off_mute=4,
     off_phantom=6,
@@ -221,6 +248,49 @@ PROFILE_WAVE_XLR_MK2 = ElgatoProfile(
     off_rgb_ring=18,
     claim_interface=3,
     icon_name="ElgatoWaveXLRMK2.png",
+    windex_candidates=(0x3303, 0x0003, 0x0002, 0x0000),
+    input_channels=1,
+    supports_hw_dsp=True,
+)
+
+PROFILE_WAVE_XLR_PRO = ElgatoProfile(
+    key="wave_xlr_pro",
+    display_name="Wave XLR Pro",
+    vid=0x0FD9,
+    pid=0x00B4,
+    wvalue_config=0x0000,
+    wvalue_meter=0x0001,
+    wvalue_devinfo=0x000A,
+    windex=0x3303,
+    config_len=34,
+    meter_len=10,
+    devinfo_len=51,
+    devinfo_api=(0, 1),
+    devinfo_fw=(6, 7, 8),
+    devinfo_serial=(27, 47),
+    off_gain=0,
+    gain_max_db=80.0,
+    gain_raw_max=0x5000,
+    gain_scale=256.0,
+    off_mute=4,
+    off_phantom=6,
+    off_clipguard=7,
+    off_low_cut=8,
+    off_hp_vol=9,
+    hp_fmt="<h",
+    hp_scale=256.0,
+    off_vol_select=14,
+    vol_select_map={0x01: "gain", 0x02: "hp", 0x03: "mix"},
+    off_low_z=33,
+    off_monitor_mix=12,
+    mix_max=0x6400,
+    off_rgb_mute=15,
+    off_rgb_ring=18,
+    claim_interface=3,
+    icon_name="ElgatoWaveXLRMK2.png",
+    windex_candidates=(0x3303, 0x0003, 0x0002, 0x0000),
+    input_channels=2,
+    supports_hw_dsp=True,
 )
 
 PROFILE_WAVE_3 = ElgatoProfile(
@@ -258,9 +328,143 @@ PROFILE_WAVE_3 = ElgatoProfile(
     off_rgb_ring=None,
     claim_interface=None,
     icon_name="ElgatoWave3.png",
+    windex_candidates=(0x3303, 0x0003, 0x0002, 0x0000, 0x0200),
+    input_channels=1,
+    supports_hw_dsp=False,
 )
 
-ELGATO_PROFILES = [PROFILE_WAVE_XLR, PROFILE_WAVE_XLR_MK2, PROFILE_WAVE_3]
+PROFILE_WAVE_1 = ElgatoProfile(
+    key="wave1",
+    display_name="Wave:1",
+    vid=0x0FD9,
+    pid=0x0088,
+    wvalue_config=0x0000,
+    wvalue_meter=0x0001,
+    wvalue_devinfo=0x000A,
+    windex=0x3303,
+    config_len=16,
+    meter_len=8,
+    devinfo_len=64,
+    devinfo_api=(0, 1),
+    devinfo_fw=(21, 22, 23),
+    devinfo_serial=(36, 48),
+    off_gain=0,
+    gain_max_db=40.0,
+    gain_raw_max=0x2800,
+    gain_scale=256.0,
+    off_mute=4,
+    off_phantom=None,
+    off_clipguard=5,
+    off_low_cut=6,
+    off_hp_vol=7,
+    hp_fmt="<h",
+    hp_scale=256.0,
+    off_vol_select=None,
+    vol_select_map={0x02: "hp"},
+    off_low_z=None,
+    off_monitor_mix=10,
+    mix_max=0x6400,
+    off_rgb_mute=None,
+    off_rgb_ring=None,
+    claim_interface=None,
+    icon_name="ElgatoWave3.png",
+    windex_candidates=(0x3303, 0x0003, 0x0002, 0x0000, 0x0200),
+    input_channels=1,
+    supports_hw_dsp=False,
+)
+
+PROFILE_XLR_DOCK = ElgatoProfile(
+    key="xlr_dock",
+    display_name="XLR Dock",
+    vid=0x0FD9,
+    pid=0x008F,
+    wvalue_config=0x0000,
+    wvalue_meter=0x0001,
+    wvalue_devinfo=0x000A,
+    windex=0x3303,
+    config_len=34,
+    meter_len=10,
+    devinfo_len=51,
+    devinfo_api=(0, 1),
+    devinfo_fw=(6, 7, 8),
+    devinfo_serial=(27, 47),
+    off_gain=0,
+    gain_max_db=75.0,
+    gain_raw_max=0x4B00,
+    gain_scale=256.0,
+    off_mute=4,
+    off_phantom=6,
+    off_clipguard=7,
+    off_low_cut=8,
+    off_hp_vol=9,
+    hp_fmt="<h",
+    hp_scale=256.0,
+    off_vol_select=14,
+    vol_select_map={0x01: "gain", 0x02: "hp", 0x03: "mix"},
+    off_low_z=33,
+    off_monitor_mix=12,
+    mix_max=0x6400,
+    off_rgb_mute=None,
+    off_rgb_ring=None,
+    claim_interface=3,
+    icon_name="ElgatoWaveXLR.png",
+    windex_candidates=(0x3303, 0x0003, 0x0002, 0x0000),
+    input_channels=1,
+    supports_hw_dsp=False,
+)
+
+PROFILE_XLR_DOCK_MK2 = ElgatoProfile(
+    key="xlr_dock_mk2",
+    display_name="XLR Dock MK2",
+    vid=0x0FD9,
+    pid=0x00C7,
+    wvalue_config=0x0000,
+    wvalue_meter=0x0001,
+    wvalue_devinfo=0x000A,
+    windex=0x3303,
+    config_len=34,
+    meter_len=10,
+    devinfo_len=51,
+    devinfo_api=(0, 1),
+    devinfo_fw=(6, 7, 8),
+    devinfo_serial=(27, 47),
+    off_gain=0,
+    gain_max_db=80.0,
+    gain_raw_max=0x5000,
+    gain_scale=256.0,
+    off_mute=4,
+    off_phantom=6,
+    off_clipguard=7,
+    off_low_cut=8,
+    off_hp_vol=9,
+    hp_fmt="<h",
+    hp_scale=256.0,
+    off_vol_select=14,
+    vol_select_map={0x01: "gain", 0x02: "hp", 0x03: "mix"},
+    off_low_z=33,
+    off_monitor_mix=12,
+    mix_max=0x6400,
+    off_rgb_mute=None,
+    off_rgb_ring=None,
+    claim_interface=3,
+    icon_name="ElgatoWaveXLRMK2.png",
+    windex_candidates=(0x3303, 0x0003, 0x0002, 0x0000),
+    input_channels=1,
+    supports_hw_dsp=True,
+)
+
+ELGATO_PROFILES = [
+    PROFILE_WAVE_XLR,
+    PROFILE_WAVE_XLR_MK2,
+    PROFILE_WAVE_XLR_PRO,
+    PROFILE_WAVE_3,
+    PROFILE_WAVE_1,
+    PROFILE_XLR_DOCK,
+    PROFILE_XLR_DOCK_MK2,
+]
+
+ELGATO_PROFILES_BY_PID = {p.pid: p for p in ELGATO_PROFILES}
+ELGATO_PROFILES_BY_KEY = {p.key: p for p in ELGATO_PROFILES}
 
 
 class ElgatoWaveDevice:
@@ -428,11 +632,9 @@ class ElgatoWaveDevice:
 
     def _read_initial_info(self):
         # Probe working wIndex candidates for this device model
-        windex_candidates = [self.profile.windex]
-        if self.profile.key == "wave3":
-            windex_candidates = [0x3303, 0x0003, 0x0002, 0x0000, 0x0200]
-        elif self.profile.key == "wave_xlr":
-            windex_candidates = [0x3303, 0x0000]
+        windex_candidates = list(getattr(self.profile, "windex_candidates", (self.profile.windex,)))
+        if self.profile.windex not in windex_candidates:
+            windex_candidates.insert(0, self.profile.windex)
 
         data = None
         for candidate_windex in windex_candidates:
@@ -443,17 +645,25 @@ class ElgatoWaveDevice:
             self._backoff_until = 0.0
             try:
                 data = self._ctrl_read(self.profile.wvalue_devinfo, self.profile.devinfo_len, is_probing=True)
-                if data and len(data) >= self.profile.devinfo_len:
+                if data and len(data) >= min(16, self.profile.devinfo_len):
                     break
             except Exception:
                 data = None
 
-        if data and len(data) >= self.profile.devinfo_len:
+        if data and len(data) >= min(16, self.profile.devinfo_len):
             p = self.profile
             try:
-                api_ver = f"{data[p.devinfo_api[0]]}.{data[p.devinfo_api[1]]}"
-                fw_ver = f"{data[p.devinfo_fw[0]]}.{data[p.devinfo_fw[1]]}.{data[p.devinfo_fw[2]]}"
-                serial = bytes(data[p.devinfo_serial[0]:p.devinfo_serial[1]]).decode("ascii", errors="replace").rstrip("\x00")
+                api_ver = f"{data[p.devinfo_api[0]]}.{data[p.devinfo_api[1]]}" if max(p.devinfo_api) < len(data) else "1.0"
+                fw_ver = (
+                    f"{data[p.devinfo_fw[0]]}.{data[p.devinfo_fw[1]]}.{data[p.devinfo_fw[2]]}"
+                    if max(p.devinfo_fw) < len(data) else "Unknown"
+                )
+                if p.devinfo_serial[1] <= len(data):
+                    serial = bytes(data[p.devinfo_serial[0]:p.devinfo_serial[1]]).decode("ascii", errors="replace").rstrip("\x00")
+                elif p.devinfo_serial[0] < len(data):
+                    serial = bytes(data[p.devinfo_serial[0]:]).decode("ascii", errors="replace").rstrip("\x00")
+                else:
+                    serial = "Unknown"
             except Exception:
                 api_ver = "1.0"
                 fw_ver = "Unknown"
@@ -461,9 +671,11 @@ class ElgatoWaveDevice:
 
             self.dev_info = {
                 "name": p.display_name,
+                "profile_key": p.key,
                 "api_version": api_ver,
                 "fw_version": fw_ver,
-                "serial": serial
+                "serial": serial,
+                "windex": f"0x{self._active_windex:04X}",
             }
             log.info(f"Elgato {p.display_name} Info -> FW: {fw_ver}, Serial: {serial} (wIndex=0x{self._active_windex:04X})")
             self._consecutive_errors = 0
@@ -472,7 +684,7 @@ class ElgatoWaveDevice:
         else:
             self._active_windex = self.profile.windex
             log.warning(f"Could not read device info for {self.profile.display_name}")
-            self.dev_info = {"name": self.profile.display_name, "fw_version": "Unknown", "serial": "Unknown"}
+            self.dev_info = {"name": self.profile.display_name, "profile_key": self.profile.key, "fw_version": "Unknown", "serial": "Unknown"}
             self._consecutive_errors = 0
             self._backoff_until = 0.0
             return False
@@ -1048,10 +1260,10 @@ class ElgatoWaveDevice:
             read_gain_db = round(raw_gain / scale, 1)
 
             dial_mode = "gain"
-            if self.profile.off_vol_select is not None:
+            if self.profile.off_vol_select is not None and len(cfg) > self.profile.off_vol_select:
                 dial_mode = self.profile.vol_select_map.get(cfg[self.profile.off_vol_select], "gain")
 
-            raw_hw_mute = bool(cfg[self.profile.off_mute])
+            raw_hw_mute = bool(cfg[self.profile.off_mute]) if len(cfg) > self.profile.off_mute else False
             if self._last_raw_hw_mute is None:
                 self._last_raw_hw_mute = raw_hw_mute
             elif raw_hw_mute != self._last_raw_hw_mute:
@@ -1072,7 +1284,7 @@ class ElgatoWaveDevice:
             read_hp_pct = max(0, min(100, int(round((hp_db + 60.0) / 60.0 * 100.0))))
 
             monitor_mix = 50
-            if self.profile.off_monitor_mix is not None:
+            if self.profile.off_monitor_mix is not None and len(cfg) >= self.profile.off_monitor_mix + 2:
                 raw_mix = struct.unpack_from("<H", cfg, self.profile.off_monitor_mix)[0]
                 hw_pct = raw_mix >> 8
                 read_mix_pct = max(0, min(100, 100 - hw_pct))
@@ -1084,7 +1296,7 @@ class ElgatoWaveDevice:
             monitor_mix = read_mix_pct
 
             low_z = False
-            if self.profile.off_low_z is not None:
+            if self.profile.off_low_z is not None and len(cfg) > self.profile.off_low_z:
                 low_z = bool(cfg[self.profile.off_low_z])
 
             phantom = False
@@ -1103,6 +1315,9 @@ class ElgatoWaveDevice:
             return {
                 "connected": True,
                 "name": self.profile.display_name,
+                "profile_key": self.profile.key,
+                "gain_max_db": float(self.profile.gain_max_db),
+                "capabilities": self.profile.capabilities,
                 "gain_db": gain_db,
                 "mute": mute,
                 "phantom_power": phantom,
@@ -1161,6 +1376,12 @@ class ElgatoManager:
         if self.active_device and self.active_device.is_connected():
             return self.active_device
         return self.detect_device()
+
+    def get_profile_by_pid(self, pid: int) -> Optional[ElgatoProfile]:
+        return ELGATO_PROFILES_BY_PID.get(int(pid))
+
+    def list_supported_profiles(self) -> list:
+        return [p.capabilities for p in ELGATO_PROFILES]
 
     def recover_audio_capture(self) -> bool:
         """Recovers a connected device whose USB audio capture endpoint is stuck."""

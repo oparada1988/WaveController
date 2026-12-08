@@ -8,6 +8,12 @@ from wavecontroller.engine.metering.capture_driver import (
     open_pw_record,
 )
 from wavecontroller.utils.logger import get_logger
+from wavecontroller.utils.pipewire_utils import (
+    pw_link_ports,
+    pw_list_incoming_links,
+    pw_list_ports,
+    pw_unlink_ports,
+)
 
 log = get_logger("PeakMonitor")
 
@@ -94,8 +100,8 @@ class MultiChannelPeakMonitor:
     def _discover_mic_target(self) -> tuple:
         """Finds active physical microphone target node name and channels, prioritizing default_input_device."""
         try:
-            out = subprocess.check_output(['pw-link', '-o'], text=True, stderr=subprocess.DEVNULL)
-            all_ports = [l.strip() for l in out.splitlines() if l.strip().startswith("alsa_input.") and ":capture_" in l.strip()]
+            out_ports = pw_list_ports("out", with_ids=False)
+            all_ports = [p for p in out_ports if p.startswith("alsa_input.") and ":capture_" in p]
             
             def_in = getattr(self.pipewire_mgr, "default_input_device", "") if self.pipewire_mgr else ""
             def_ports = []
@@ -123,10 +129,13 @@ class MultiChannelPeakMonitor:
     def _discover_sink_target(self) -> str:
         """Finds active virtual mix sink or output playback device monitor target."""
         try:
-            out = subprocess.check_output(['pw-link', '-o'], text=True, stderr=subprocess.DEVNULL)
-            all_ports = [l.strip() for l in out.splitlines() if ':monitor_' in l.strip()]
+            out_ports = pw_list_ports("out", with_ids=False)
+            all_ports = [p for p in out_ports if ':monitor_' in p]
             
-            personal_ports = [p for p in all_ports if 'personal_mix_sink' in p.lower()]
+            personal_ports = [
+                p for p in all_ports
+                if 'personal_mix_sink' in p.lower() or 'personal_sink' in p.lower()
+            ]
             if personal_ports:
                 return personal_ports[0].split(':')[0]
 
@@ -149,25 +158,24 @@ class MultiChannelPeakMonitor:
         try:
             current_links = set()
             try:
-                links_out = subprocess.check_output(['pw-link', '-l'], text=True, stderr=subprocess.DEVNULL)
-                current_node = None
-                for line in links_out.splitlines():
-                    line_str = line.strip()
-                    if not line.startswith(' ') and ':' in line_str:
-                        current_node = line_str
-                    elif '|<-' in line_str and current_node and 'wave_mic_monitor' in current_node:
-                        src_port = line_str.replace('|<-', '').strip()
+                incoming = pw_list_incoming_links(with_ids=False)
+                for current_node, src_ports in incoming.items():
+                    if 'wave_mic_monitor' not in current_node:
+                        continue
+                    for src_port in src_ports:
                         # Unlink if not an alsa_input physical hardware port or if it is a monitor port
                         if not src_port.startswith("alsa_input.") or "monitor" in src_port.lower():
-                            subprocess.run(['pw-link', '-d', src_port, current_node], stderr=subprocess.DEVNULL)
+                            pw_unlink_ports(src_port, current_node)
                         else:
                             current_links.add((src_port, current_node))
             except Exception:
                 pass
 
             # 2. Discover physical alsa_input capture ports
-            out = subprocess.check_output(['pw-link', '-o'], text=True, stderr=subprocess.DEVNULL)
-            all_ports = [line.strip() for line in out.splitlines() if line.strip().startswith("alsa_input.") and ":capture_" in line.strip()]
+            all_ports = [
+                p for p in pw_list_ports("out", with_ids=False)
+                if p.startswith("alsa_input.") and ":capture_" in p
+            ]
 
             # Match default_input_device if configured, else prioritize USB mics / PCI
             def_in = getattr(self.pipewire_mgr, "default_input_device", "") if self.pipewire_mgr else ""
@@ -190,7 +198,7 @@ class MultiChannelPeakMonitor:
             if mono_port:
                 for dst_port in ('wave_mic_monitor:input_FL', 'wave_mic_monitor:input_FR', 'wave_mic_monitor:input_MONO'):
                     if (mono_port, dst_port) not in current_links:
-                        subprocess.run(['pw-link', mono_port, dst_port], stderr=subprocess.DEVNULL)
+                        pw_link_ports(mono_port, dst_port)
                 return
 
             # Stereo capture
@@ -198,9 +206,9 @@ class MultiChannelPeakMonitor:
             fr_port = next((p for p in selected_ports if p.lower().endswith("fr") or p.endswith("2")), fl_port)
 
             if fl_port and (fl_port, 'wave_mic_monitor:input_FL') not in current_links:
-                subprocess.run(['pw-link', fl_port, 'wave_mic_monitor:input_FL'], stderr=subprocess.DEVNULL)
+                pw_link_ports(fl_port, 'wave_mic_monitor:input_FL')
             if fr_port and (fr_port, 'wave_mic_monitor:input_FR') not in current_links:
-                subprocess.run(['pw-link', fr_port, 'wave_mic_monitor:input_FR'], stderr=subprocess.DEVNULL)
+                pw_link_ports(fr_port, 'wave_mic_monitor:input_FR')
         except Exception:
             pass
 
@@ -208,18 +216,19 @@ class MultiChannelPeakMonitor:
         """Discovers active monitor output ports (virtual mix sinks + hardware outputs) and links wave_sink_monitor to them."""
         try:
             # 1. Discover active monitor output ports from virtual mixes and sound cards
-            out = subprocess.check_output(['pw-link', '-o'], text=True, stderr=subprocess.DEVNULL)
-            ports = [l.strip() for l in out.splitlines() if l.strip()]
+            ports = pw_list_ports("out", with_ids=False)
 
             mon_fls = [p for p in ports if p.endswith(':monitor_FL')]
             mon_frs = [p for p in ports if p.endswith(':monitor_FR')]
 
-            # Strict 1:1 invariant: prioritize WaveController_personal_mix_Sink
+            # Strict 1:1 invariant: prioritize WaveController_personal_Sink / WaveController_personal_mix_Sink
+            # and guarantee both FL and FR come from the EXACT same sink node (never split L/R across mixes).
             primary_fl = None
             primary_fr = None
 
             for fl in mon_fls:
-                if 'personal_mix_sink:monitor_fl' in fl.lower():
+                fl_low = fl.lower()
+                if 'personal_mix_sink:monitor_fl' in fl_low or 'personal_sink:monitor_fl' in fl_low:
                     primary_fl = fl
                     break
             if not primary_fl:
@@ -228,10 +237,16 @@ class MultiChannelPeakMonitor:
                         primary_fl = fl
                         break
 
-            for fr in mon_frs:
-                if 'personal_mix_sink:monitor_fr' in fr.lower():
-                    primary_fr = fr
-                    break
+            if primary_fl:
+                target_fr = primary_fl.rsplit(':', 1)[0] + ':monitor_FR'
+                if target_fr in mon_frs:
+                    primary_fr = target_fr
+            if not primary_fr:
+                for fr in mon_frs:
+                    fr_low = fr.lower()
+                    if 'personal_mix_sink:monitor_fr' in fr_low or 'personal_sink:monitor_fr' in fr_low:
+                        primary_fr = fr
+                        break
             if not primary_fr:
                 for fr in mon_frs:
                     if 'wavecontroller' in fr.lower() and 'sink:monitor_fr' in fr.lower():
@@ -239,34 +254,36 @@ class MultiChannelPeakMonitor:
                         break
 
             # 2. Unlink any extraneous source ports from wave_sink_monitor (strict 1:1 isolation)
+            existing_sink_links = set()
             try:
-                links_out = subprocess.check_output(['pw-link', '-l'], text=True, stderr=subprocess.DEVNULL)
-                current_node = None
-                for line in links_out.splitlines():
-                    line_str = line.strip()
-                    if not line.startswith(' ') and ':' in line_str:
-                        current_node = line_str
-                    elif '|<-' in line_str and current_node and 'wave_sink_monitor' in current_node:
-                        src_port = line_str.replace('|<-', '').strip()
+                incoming = pw_list_incoming_links(with_ids=False)
+                for current_node, src_ports in incoming.items():
+                    if 'wave_sink_monitor' not in current_node:
+                        continue
+                    for src_port in src_ports:
                         if current_node == 'wave_sink_monitor:input_FL' and src_port != primary_fl:
-                            subprocess.run(['pw-link', '-d', src_port, current_node], stderr=subprocess.DEVNULL)
+                            pw_unlink_ports(src_port, current_node)
                         elif current_node == 'wave_sink_monitor:input_FR' and src_port != primary_fr:
-                            subprocess.run(['pw-link', '-d', src_port, current_node], stderr=subprocess.DEVNULL)
+                            pw_unlink_ports(src_port, current_node)
                         elif 'input_mono' in current_node.lower():
-                            subprocess.run(['pw-link', '-d', src_port, current_node], stderr=subprocess.DEVNULL)
+                            pw_unlink_ports(src_port, current_node)
+                        else:
+                            existing_sink_links.add((src_port, current_node))
             except Exception:
                 pass
 
             # 3. Check what input ports wave_sink_monitor has and establish strict 1:1 links
-            io_out = subprocess.check_output(['pw-link', '-io'], text=True, stderr=subprocess.DEVNULL)
-            in_ports = [l.strip() for l in io_out.splitlines() if l.strip().startswith('wave_sink_monitor:')]
+            in_ports = [
+                p for p in pw_list_ports("in", with_ids=False)
+                if p.startswith('wave_sink_monitor:')
+            ]
             has_fl = any(':input_FL' in p for p in in_ports)
             has_fr = any(':input_FR' in p for p in in_ports)
 
-            if has_fl and primary_fl:
-                subprocess.run(['pw-link', primary_fl, 'wave_sink_monitor:input_FL'], stderr=subprocess.DEVNULL)
-            if has_fr and primary_fr:
-                subprocess.run(['pw-link', primary_fr, 'wave_sink_monitor:input_FR'], stderr=subprocess.DEVNULL)
+            if has_fl and primary_fl and (primary_fl, 'wave_sink_monitor:input_FL') not in existing_sink_links:
+                pw_link_ports(primary_fl, 'wave_sink_monitor:input_FL')
+            if has_fr and primary_fr and (primary_fr, 'wave_sink_monitor:input_FR') not in existing_sink_links:
+                pw_link_ports(primary_fr, 'wave_sink_monitor:input_FR')
         except Exception:
             pass
 
@@ -296,13 +313,7 @@ class MultiChannelPeakMonitor:
             self.peaks = {}
 
         try:
-            try:
-                out = subprocess.check_output(['pw-link', '-I', '-o'], text=True, stderr=subprocess.DEVNULL)
-            except Exception:
-                out = ""
-            if not out:
-                out = subprocess.check_output(['pw-link', '-o'], text=True, stderr=subprocess.DEVNULL)
-            all_ports = [l.strip() for l in out.splitlines() if l.strip()]
+            all_ports = pw_list_ports("out", with_ids=True)
         except Exception:
             return
 
@@ -513,30 +524,24 @@ class MultiChannelPeakMonitor:
             # 1. Ingestion Audit: Check existing links and sever rogue ones
             existing_meter_links = {}
             try:
-                try:
-                    links_out = subprocess.check_output(['pw-link', '-I', '-l'], text=True, stderr=subprocess.DEVNULL)
-                except Exception:
-                    links_out = subprocess.check_output(['pw-link', '-l'], text=True, stderr=subprocess.DEVNULL)
-                current_meter = None
-                for line in links_out.splitlines():
-                    line_str = line.strip()
-                    if not line.startswith(' ') and ':' in line_str:
-                        clean_hdr = re.sub(r'^\d+\s+', '', line_str).strip()
-                        current_meter = clean_hdr
-                        if current_meter.startswith("wave_meter_"):
-                            existing_meter_links.setdefault(current_meter, set())
-                    elif '|<-' in line_str and current_meter and current_meter.startswith("wave_meter_"):
-                        dest_node = current_meter.split(':')[0]
-                        raw_src = line_str.split('|<-', 1)[1].strip()
+                incoming = pw_list_incoming_links(with_ids=True)
+                for current_meter, raw_srcs in incoming.items():
+                    if not current_meter.startswith("wave_meter_"):
+                        continue
+                    existing_meter_links.setdefault(current_meter, set())
+                    dest_node = current_meter.split(':')[0]
+                    valid_srcs = authorized_sources.get(dest_node, set())
+                    valid_targets = {p.split()[0] for p in valid_srcs if p} | {
+                        re.sub(r'^\d+\s+', '', p).strip() for p in valid_srcs if p
+                    }
+                    for raw_src in raw_srcs:
                         src_id = raw_src.split()[0] if raw_src and raw_src.split()[0].isdigit() else None
                         src_clean = re.sub(r'^\d+\s+', '', raw_src).strip()
                         src_target = src_id if src_id else src_clean
-                        valid_srcs = authorized_sources.get(dest_node, set())
-                        valid_targets = {p.split()[0] for p in valid_srcs if p} | {re.sub(r'^\d+\s+', '', p).strip() for p in valid_srcs if p}
                         if raw_src not in valid_srcs and src_clean not in valid_targets and (not src_id or src_id not in valid_targets):
-                            subprocess.run(['pw-link', '-d', src_target, current_meter], stderr=subprocess.DEVNULL)
+                            pw_unlink_ports(src_target, current_meter)
                         else:
-                            existing_meter_links.setdefault(current_meter, set()).add(raw_src)
+                            existing_meter_links[current_meter].add(raw_src)
                             if src_id:
                                 existing_meter_links[current_meter].add(src_id)
                             else:
@@ -557,9 +562,9 @@ class MultiChannelPeakMonitor:
                         dest_mono = f"{node_name}:input_MONO"
                         src_target = mono_src.split()[0] if mono_src and mono_src.split()[0].isdigit() else mono_src
                         if mono_src not in existing_meter_links.get(dest_mono, set()) and src_target not in existing_meter_links.get(dest_mono, set()):
-                            subprocess.run(['pw-link', src_target, dest_mono], stderr=subprocess.DEVNULL)
-                            subprocess.run(['pw-link', src_target, f"{node_name}:input_FL"], stderr=subprocess.DEVNULL)
-                            subprocess.run(['pw-link', src_target, f"{node_name}:input_FR"], stderr=subprocess.DEVNULL)
+                            pw_link_ports(src_target, dest_mono)
+                            pw_link_ports(src_target, f"{node_name}:input_FL")
+                            pw_link_ports(src_target, f"{node_name}:input_FR")
                 else:
                     fl_srcs = [p for p in src_ports if p.lower().endswith("fl") or p.endswith("1") or "_l" in p.lower()]
                     fr_srcs = [p for p in src_ports if p.lower().endswith("fr") or p.endswith("2") or "_r" in p.lower()]
@@ -568,21 +573,21 @@ class MultiChannelPeakMonitor:
                         dest_fl = f"{node_name}:input_FL"
                         src_fl = fl_src.split()[0] if fl_src and fl_src.split()[0].isdigit() else fl_src
                         if fl_src not in existing_meter_links.get(dest_fl, set()) and src_fl not in existing_meter_links.get(dest_fl, set()):
-                            subprocess.run(['pw-link', src_fl, dest_fl], stderr=subprocess.DEVNULL)
+                            pw_link_ports(src_fl, dest_fl)
                     for fr_src in fr_srcs:
                         dest_fr = f"{node_name}:input_FR"
                         src_fr = fr_src.split()[0] if fr_src and fr_src.split()[0].isdigit() else fr_src
                         if fr_src not in existing_meter_links.get(dest_fr, set()) and src_fr not in existing_meter_links.get(dest_fr, set()):
-                            subprocess.run(['pw-link', src_fr, dest_fr], stderr=subprocess.DEVNULL)
+                            pw_link_ports(src_fr, dest_fr)
                     if not fl_srcs and not fr_srcs and src_ports:
                         for sp in src_ports:
                             dest_fl = f"{node_name}:input_FL"
                             dest_fr = f"{node_name}:input_FR"
                             sp_target = sp.split()[0] if sp and sp.split()[0].isdigit() else sp
                             if sp not in existing_meter_links.get(dest_fl, set()) and sp_target not in existing_meter_links.get(dest_fl, set()):
-                                subprocess.run(['pw-link', sp_target, dest_fl], stderr=subprocess.DEVNULL)
+                                pw_link_ports(sp_target, dest_fl)
                             if sp not in existing_meter_links.get(dest_fr, set()) and sp_target not in existing_meter_links.get(dest_fr, set()):
-                                subprocess.run(['pw-link', sp_target, dest_fr], stderr=subprocess.DEVNULL)
+                                pw_link_ports(sp_target, dest_fr)
         except Exception:
             pass
 
