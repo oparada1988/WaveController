@@ -1,5 +1,11 @@
 <img width="987" height="347" alt="WaveController-banner" src="https://github.com/user-attachments/assets/fcfb7e80-d887-4def-8a87-501ffbf00e78" />
 
+<p align="center">
+  <a href="https://antigravity.google">
+    <img src="https://img.shields.io/badge/Built%20with-Google%20Antigravity-4285F4?style=for-the-badge&logo=google&logoColor=white" alt="Built with Google Antigravity" />
+  </a>
+</p>
+
 <h2 align="center"><strong>NOTICE: EARLY STAGES OF DEVELOPMENT</strong></h2>
 
 **WaveController** is a native Linux multi-track audio mixing engine, PipeWire session manager, and hardware controller. It is engineered to deliver the full **Elgato Wave Link** and **Wave Device** tier-1 experience natively on Linux, alongside universal support for third-party USB microphones and audio interfaces.
@@ -260,3 +266,9 @@ wavecontroller --daemon
 - [**Technical Roadmap & Milestones**](ROADMAP.md) - Live tracking of milestones and features on [GitHub Milestones](https://github.com/oparada1988/WaveController/milestones).
 - [**Elgato Wave Hardware & PipeWire Architecture**](docs/WaveController_Elgato_Hardware_Technical_Architecture.md) - Reverse-engineered USB memory maps, mode-isolated capacitive muting architecture, and PipeWire graph diagrams.
 - [**License**](LICENSE) - WaveController is licensed under the GNU General Public License v3.0 (GPL-3.0).
+
+---
+
+### Acknowledgments
+
+- Built in collaboration with [**Google Antigravity**](https://antigravity.google) ([`@google-antigravity`](https://github.com/google-antigravity)) — AI-assisted engineering, architecture design, and testing partner.
