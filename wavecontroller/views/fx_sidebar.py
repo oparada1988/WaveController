@@ -135,11 +135,23 @@ class FXSidebar(Gtk.Box):
         globally_enabled = config_manager.get("external_plugin_enabled", {})
         if not isinstance(globally_enabled, dict):
             globally_enabled = {}
+        all_plugins = plugin_scanner.get_all_plugins()
+        hostable = [p for p in all_plugins if fx_manager.is_plugin_hostable(p)]
+        active_ch_ids = fx_manager.get_active_channel_external_plugin_ids()
+        hide_dups = bool(config_manager.get("hide_duplicate_plugin_formats", True))
+        deduped, _ = fx_manager.deduplicate_external_plugins(
+            hostable, keep_ids=active_ch_ids, hide_duplicates=hide_dups
+        )
+        bundle_counts = fx_manager.get_bundle_plugin_counts(all_plugins)
         return sorted(
             [
-                plugin for plugin in plugin_scanner.get_all_plugins()
-                if fx_manager.is_plugin_hostable(plugin)
-                and globally_enabled.get(plugin.id, True)
+                plugin for plugin in deduped
+                if fx_manager.is_plugin_globally_enabled(
+                    plugin,
+                    globally_enabled=globally_enabled,
+                    bundle_counts=bundle_counts,
+                    active_channel_ids=active_ch_ids,
+                )
             ],
             key=lambda plugin: (plugin.format.value, plugin.name.lower()),
         )

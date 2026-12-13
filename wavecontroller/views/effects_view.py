@@ -54,6 +54,7 @@ class EffectsView(Gtk.Box):
         self._dsp_switch_rows = {}
         self._engine_row = None
         self._syncing_ui = False
+        self._syncing_plugin_switches = False
         self._duck_target_ch_rows = []
         self._duck_target_mx_rows = []
         self._duck_trigger_ids = []
@@ -250,12 +251,21 @@ class EffectsView(Gtk.Box):
         search_row.add_suffix(self.search_entry)
         self.grp_vst.add(search_row)
 
+        # Cross-format deduplication toggle (ON by default)
+        self.hide_dups_row = Adw.SwitchRow(
+            title="Hide Duplicate Formats",
+            subtitle="Keep one canonical entry when a plugin is installed in multiple formats (prefers LV2 over CLAP/VST3)",
+        )
+        self.hide_dups_row.set_active(bool(config_manager.get("hide_duplicate_plugin_formats", True)))
+        self.hide_dups_row.connect("notify::active", self._on_hide_duplicates_toggled)
+        self.grp_vst.add(self.hide_dups_row)
+
         pref_page.add(self.grp_vst)
 
         # Group 2b: Custom Scan Paths
         self.grp_custom_paths = Adw.PreferencesGroup(
             title="Custom Scan Paths",
-            description="Extra directories to search for VST3/LV2 bundles (e.g. Flatpak or DAW-bundled plugin folders)"
+            description="Extra directories to search for VST3/LV2 bundles (tip: for multi-format packs like LSP, select the LV2 subfolder)"
         )
         self._custom_path_rows = []
 
@@ -269,14 +279,15 @@ class EffectsView(Gtk.Box):
         self._refresh_custom_paths_display()
 
         # Group 3: Discovered Plugins List
+        self._base_plugins_list_desc = (
+            "Installed LV2, VST3, and CLAP plugins run inside WaveController's crash-isolated native DSP host "
+            "with automatic fault bypass and live latency reporting."
+            if native_avail
+            else "Installed stereo LV2 plugins can be enabled per channel from the FX popover. Build native DSP host to enable VST3/CLAP hosting."
+        )
         self.grp_plugins_list = Adw.PreferencesGroup(
             title="Indexed Plugins Library",
-            description=(
-                "Installed LV2, VST3, and CLAP plugins run inside WaveController's crash-isolated native DSP host "
-                "with automatic fault bypass and live latency reporting."
-                if native_avail
-                else "Installed stereo LV2 plugins can be enabled per channel from the FX popover. Build native DSP host to enable VST3/CLAP hosting."
-            ),
+            description=self._base_plugins_list_desc,
         )
         pref_page.add(self.grp_plugins_list)
 
@@ -357,10 +368,20 @@ class EffectsView(Gtk.Box):
         if success:
             self._on_install_effect_rescan()
 
-    def _on_external_plugin_enabled_toggled(self, row, _gparam, plugin_id: str):
+    def _on_hide_duplicates_toggled(self, row, _gparam):
+        config_manager.set("hide_duplicate_plugin_formats", row.get_active(), immediate=True)
+        self._refresh_plugins_display()
+        if self.on_global_fx_changed_callback:
+            GLib.idle_add(self.on_global_fx_changed_callback)
+
+    def _on_external_plugin_enabled_toggled(self, row, _gparam, plugin_id: str, on_after_toggle=None):
+        if self._syncing_plugin_switches:
+            return
         states = dict(config_manager.get("external_plugin_enabled", {}))
         states[plugin_id] = row.get_active()
         config_manager.set("external_plugin_enabled", states, immediate=True)
+        if on_after_toggle:
+            on_after_toggle()
         if self.pipewire_mgr:
             self.pipewire_mgr.reload_channel_fx()
         if self.on_global_fx_changed_callback:
@@ -378,9 +399,14 @@ class EffectsView(Gtk.Box):
         def _on_response(dlg, response_id):
             if response_id == Gtk.ResponseType.ACCEPT:
                 folder = dlg.get_file()
-                if folder and plugin_scanner.add_custom_scan_path(folder.get_path()):
-                    self._refresh_custom_paths_display()
-                    self._on_install_effect_rescan()
+                if folder:
+                    raw_path = folder.get_path()
+                    _, note = plugin_scanner.normalize_custom_scan_path(raw_path)
+                    if plugin_scanner.add_custom_scan_path(raw_path):
+                        if note:
+                            self.vst_scan_row.set_subtitle(note)
+                        self._refresh_custom_paths_display()
+                        self._on_install_effect_rescan()
             dlg.destroy()
 
         dialog.connect("response", _on_response)
@@ -477,39 +503,56 @@ class EffectsView(Gtk.Box):
                 return False
             return _plugin_display_key(p) not in hostable_keys
 
-        sorted_plugins = sorted([p for p in visible_candidates if _should_show(p)], key=_sort_key)
+        eligible_plugins = [p for p in visible_candidates if _should_show(p)]
+        hide_dups = bool(config_manager.get("hide_duplicate_plugin_formats", True))
+        active_ch_ids = fx_manager.get_active_channel_external_plugin_ids()
+        deduped_plugins, hidden_dups = fx_manager.deduplicate_external_plugins(
+            eligible_plugins, keep_ids=active_ch_ids, hide_duplicates=hide_dups
+        )
+        if hidden_dups > 0:
+            plural = "copy" if hidden_dups == 1 else "copies"
+            self.grp_plugins_list.set_description(
+                f"{self._base_plugins_list_desc} ({hidden_dups} duplicate format {plural} hidden)"
+            )
+        else:
+            self.grp_plugins_list.set_description(self._base_plugins_list_desc)
 
-        for p in sorted_plugins:
-            # Filter match
-            search_str = f"{p.name} {p.vendor} {p.format.value} {p.category.value}".lower()
-            if query and query not in search_str:
-                continue
+        sorted_plugins = sorted(deduped_plugins, key=_sort_key)
+        bundle_counts = fx_manager.get_bundle_plugin_counts(plugins)
+        states = config_manager.get("external_plugin_enabled", {})
+        if not isinstance(states, dict):
+            states = {}
 
+        def _matches_query(p: AudioPlugin) -> bool:
+            if not query:
+                return True
+            search_str = f"{p.name} {p.vendor} {p.format.value} {p.category.value} {os.path.basename(p.path or '')}".lower()
+            return query in search_str
+
+        def _make_plugin_row(p: AudioPlugin, include_remove: bool = True, on_after_toggle=None, current_states=None):
             sub = f"{p.category.value} • {p.vendor} • v{p.version}"
             if p.path:
                 sub += f" ({os.path.basename(p.path)})"
 
-            row = Adw.ActionRow(title=p.name, subtitle=sub)
-
+            eff_states = states if current_states is None else current_states
             if _is_hostable_external_plugin(p):
-                states = config_manager.get("external_plugin_enabled", {})
-                if not isinstance(states, dict):
-                    states = {}
                 row = Adw.SwitchRow(title=p.name, subtitle=sub)
-                row.set_active(states.get(p.id, True))
-                row.connect("notify::active", self._on_external_plugin_enabled_toggled, p.id)
+                is_on = fx_manager.is_plugin_globally_enabled(
+                    p, globally_enabled=eff_states, bundle_counts=bundle_counts, active_channel_ids=active_ch_ids
+                )
+                row.set_active(is_on)
+                row.connect("notify::active", self._on_external_plugin_enabled_toggled, p.id, on_after_toggle)
+            else:
+                row = Adw.ActionRow(title=p.name, subtitle=sub)
 
-            # Badges box
             badge_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
             badge_box.set_valign(Gtk.Align.CENTER)
 
-            # Category pill
             cat_lbl = Gtk.Label(label=p.category.value)
             cat_lbl.add_css_class("caption")
             cat_lbl.add_css_class("dim-label")
             badge_box.append(cat_lbl)
 
-            # Format pill
             fmt_lbl = Gtk.Label(label=p.format.value)
             fmt_lbl.add_css_class("caption")
             if p.format == PluginFormat.BUILTIN:
@@ -520,16 +563,184 @@ class EffectsView(Gtk.Box):
 
             row.add_suffix(badge_box)
 
-            # Only plugins installed via the Install Effect flow are removable here;
-            # built-ins and anything found in a system/user directory are left alone.
-            if p.is_user_installed:
+            if include_remove and p.is_user_installed:
                 remove_btn = Gtk.Button(icon_name="user-trash-symbolic")
                 remove_btn.add_css_class("flat")
                 remove_btn.set_valign(Gtk.Align.CENTER)
                 remove_btn.set_tooltip_text(f"Remove '{p.name}' (installed via WaveController)")
                 remove_btn.connect("clicked", self._on_remove_plugin_clicked, p.id)
                 row.add_suffix(remove_btn)
+            return row
 
+        # Group multi-plugin bundles (> 4 plugins sharing one bundle path, e.g. lsp-plugins.lv2)
+        # into clean collapsible Adw.ExpanderRow packs so large suites don't flood the list.
+        by_bundle: dict = {}
+        for p in sorted_plugins:
+            bpath = (p.path or "").rstrip("/")
+            if bpath:
+                by_bundle.setdefault(bpath, []).append(p)
+
+        multi_bundles = {bp for bp, plist in by_bundle.items() if len(plist) > 4}
+        rendered_bundles = set()
+
+        for p in sorted_plugins:
+            bpath = (p.path or "").rstrip("/")
+            if bpath in multi_bundles:
+                if bpath in rendered_bundles:
+                    continue
+                rendered_bundles.add(bpath)
+
+                pack_all = sorted(by_bundle[bpath], key=lambda item: item.name.lower())
+                pack_visible = [item for item in pack_all if _matches_query(item)]
+                if not pack_visible:
+                    continue
+
+                bundle_name = os.path.basename(bpath)
+                vendors = {item.vendor for item in pack_all if item.vendor and item.vendor.lower() != "unknown"}
+                pack_title = next(iter(vendors)) if len(vendors) == 1 else os.path.splitext(bundle_name)[0]
+                fmt_label = pack_all[0].format.value
+                hostable_pack = [item for item in pack_all if _is_hostable_external_plugin(item)]
+
+                exp = Adw.ExpanderRow(title=pack_title)
+                child_switches: dict = {}
+
+                def _count_enabled(pack_items=hostable_pack) -> int:
+                    cur_states = config_manager.get("external_plugin_enabled", {})
+                    if not isinstance(cur_states, dict):
+                        cur_states = {}
+                    return sum(
+                        1
+                        for item in pack_items
+                        if fx_manager.is_plugin_globally_enabled(
+                            item,
+                            globally_enabled=cur_states,
+                            bundle_counts=bundle_counts,
+                            active_channel_ids=active_ch_ids,
+                        )
+                    )
+
+                toggle_all_btn = Gtk.Button()
+                toggle_all_btn.add_css_class("flat")
+                toggle_all_btn.set_valign(Gtk.Align.CENTER)
+
+                def _refresh_pack_header(
+                    exp_row=exp,
+                    btn=toggle_all_btn,
+                    all_items=pack_all,
+                    vis_items=pack_visible,
+                    h_items=hostable_pack,
+                    f_lbl=fmt_label,
+                    b_name=bundle_name,
+                    has_q=bool(query),
+                ):
+                    en_cnt = _count_enabled(h_items)
+                    if has_q and len(vis_items) != len(all_items):
+                        exp_row.set_subtitle(
+                            f"Showing {len(vis_items)} of {len(all_items)} plugins ({en_cnt} enabled) • {f_lbl} • {b_name}"
+                        )
+                    else:
+                        exp_row.set_subtitle(
+                            f"{len(all_items)} plugins ({en_cnt} enabled) • {f_lbl} • {b_name}"
+                        )
+                    btn.set_label("Disable All" if en_cnt > 0 else "Enable All")
+                    btn.set_tooltip_text(
+                        "Disable all plugins in this pack" if en_cnt > 0 else "Enable all plugins in this pack"
+                    )
+
+                _refresh_pack_header()
+
+                def _on_pack_toggle_all(
+                    _btn,
+                    h_items=hostable_pack,
+                    switches=child_switches,
+                    refresh_hdr=_refresh_pack_header,
+                ):
+                    target = _count_enabled(h_items) == 0
+                    cur_states = dict(config_manager.get("external_plugin_enabled", {}))
+                    for item in h_items:
+                        cur_states[item.id] = target
+                    config_manager.set("external_plugin_enabled", cur_states, immediate=True)
+                    self._syncing_plugin_switches = True
+                    try:
+                        for pid, sw_row in switches.items():
+                            sw_row.set_active(target)
+                    finally:
+                        self._syncing_plugin_switches = False
+                    refresh_hdr()
+                    if self.pipewire_mgr:
+                        self.pipewire_mgr.reload_channel_fx()
+                    if self.on_global_fx_changed_callback:
+                        GLib.idle_add(self.on_global_fx_changed_callback)
+
+                if hostable_pack:
+                    toggle_all_btn.connect("clicked", _on_pack_toggle_all)
+                    exp.add_suffix(toggle_all_btn)
+
+                fmt_pill = Gtk.Label(label=fmt_label)
+                fmt_pill.add_css_class("caption")
+                fmt_pill.add_css_class("success")
+                fmt_pill.set_valign(Gtk.Align.CENTER)
+                exp.add_suffix(fmt_pill)
+
+                if any(item.is_user_installed for item in pack_all):
+                    remove_pack_btn = Gtk.Button(icon_name="user-trash-symbolic")
+                    remove_pack_btn.add_css_class("flat")
+                    remove_pack_btn.set_valign(Gtk.Align.CENTER)
+                    remove_pack_btn.set_tooltip_text(f"Remove '{pack_title}' bundle ({bundle_name})")
+                    remove_pack_btn.connect("clicked", self._on_remove_plugin_clicked, pack_all[0].id)
+                    exp.add_suffix(remove_pack_btn)
+
+                # Populate immediately when searching (small subset) or lazily on first expand
+                # when collapsed, keeping Effects Manager snappy for 170+ plugin suites.
+                populated = {"done": False, "placeholder": None}
+
+                def _populate_children(
+                    exp_row=exp,
+                    vis_items=pack_visible,
+                    switches=child_switches,
+                    pop_state=populated,
+                    refresh_hdr=_refresh_pack_header,
+                ):
+                    if pop_state["done"]:
+                        return
+                    pop_state["done"] = True
+                    if pop_state["placeholder"] is not None:
+                        exp_row.remove(pop_state["placeholder"])
+                        pop_state["placeholder"] = None
+                    cur_states = config_manager.get("external_plugin_enabled", {})
+                    if not isinstance(cur_states, dict):
+                        cur_states = {}
+                    for item in vis_items:
+                        child_row = _make_plugin_row(
+                            item,
+                            include_remove=False,
+                            on_after_toggle=refresh_hdr,
+                            current_states=cur_states,
+                        )
+                        if isinstance(child_row, Adw.SwitchRow):
+                            switches[item.id] = child_row
+                        exp_row.add_row(child_row)
+
+                if query:
+                    _populate_children()
+                    exp.set_expanded(True)
+                else:
+                    placeholder = Adw.ActionRow(title="Loading plugins...")
+                    populated["placeholder"] = placeholder
+                    exp.add_row(placeholder)
+                    exp.connect(
+                        "notify::expanded",
+                        lambda r, _p, pop_fn=_populate_children: pop_fn() if r.get_expanded() else None,
+                    )
+
+                self.grp_plugins_list.add(exp)
+                self._plugin_rows.append(exp)
+                continue
+
+            if not _matches_query(p):
+                continue
+
+            row = _make_plugin_row(p, include_remove=True)
             self.grp_plugins_list.add(row)
             self._plugin_rows.append(row)
 

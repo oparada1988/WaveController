@@ -132,15 +132,86 @@ class PluginScanner:
         except Exception:
             return []
 
+    @staticmethod
+    def _resolve_multi_format_package_lv2_dir(path: str) -> Optional[str]:
+        """
+        Detects an extracted multi-format plugin archive root (such as
+        `lsp-plugins-1.2.37-Linux-x86_64/` containing sibling `LV2/`, `VST3/`, `CLAP/`
+        folders of the exact same plugin bundle) and returns its `LV2` subfolder so
+        WaveController indexes the richest format without redundant cross-format copies.
+        Returns None for normal directories or mixed user libraries that hold unique
+        VST3/CLAP plugins not present in LV2.
+        """
+        if not os.path.isdir(path):
+            return None
+        try:
+            entries = os.listdir(path)
+        except Exception:
+            return None
+
+        child_dirs = {
+            e.lower(): os.path.join(path, e)
+            for e in entries
+            if os.path.isdir(os.path.join(path, e))
+        }
+        lv2_dir = child_dirs.get("lv2")
+        if not lv2_dir:
+            return None
+
+        sibling_format_dirs = [
+            child_dirs[k] for k in ("vst3", "clap", "vst2", "ladspa") if k in child_dirs
+        ]
+        if not sibling_format_dirs:
+            return None
+
+        def _bundle_stems(directory: str, suffix: str) -> set:
+            stems = set()
+            try:
+                for item in os.listdir(directory):
+                    if item.lower().endswith(suffix):
+                        stems.add(item[:-len(suffix)].lower())
+            except Exception:
+                pass
+            return stems
+
+        lv2_stems = _bundle_stems(lv2_dir, ".lv2")
+        if not lv2_stems:
+            return None
+
+        vst3_stems = _bundle_stems(child_dirs["vst3"], ".vst3") if "vst3" in child_dirs else set()
+        clap_stems = _bundle_stems(child_dirs["clap"], ".clap") if "clap" in child_dirs else set()
+        other_stems = vst3_stems | clap_stems
+
+        # Only narrow when every sibling VST3/CLAP bundle is already covered by LV2
+        # (prevents skipping unique VST3/CLAP plugins in a mixed user plugin folder).
+        if other_stems and other_stems.issubset(lv2_stems):
+            return lv2_dir
+        if not other_stems and any(k in child_dirs for k in ("vst2", "ladspa", "standalone", "gstreamer")):
+            return lv2_dir
+        return None
+
+    def normalize_custom_scan_path(self, path: str) -> Tuple[str, Optional[str]]:
+        """Normalizes a user-selected scan directory and narrows multi-format archives to LV2."""
+        abs_path = os.path.abspath(os.path.expanduser(path))
+        lv2_sub = self._resolve_multi_format_package_lv2_dir(abs_path)
+        if lv2_sub:
+            return lv2_sub, (
+                f"Selected LV2 subfolder from '{os.path.basename(abs_path)}' "
+                "to avoid indexing duplicate plugin formats."
+            )
+        return abs_path, None
+
     def add_custom_scan_path(self, path: str) -> bool:
         """Adds an extra directory to be scanned for VST3/LV2 bundles."""
-        path = os.path.abspath(os.path.expanduser(path))
-        if not os.path.isdir(path):
+        norm_path, note = self.normalize_custom_scan_path(path)
+        if not os.path.isdir(norm_path):
             return False
+        if note:
+            log.info(note)
         from wavecontroller.engine.config_manager import config_manager
         paths = list(config_manager.get("custom_plugin_paths", []))
-        if path not in paths:
-            paths.append(path)
+        if norm_path not in paths:
+            paths.append(norm_path)
             config_manager.set("custom_plugin_paths", paths, immediate=True)
         return True
 
@@ -192,6 +263,11 @@ class PluginScanner:
             child_fmt = self._validate_bundle(child_path)
             if child_fmt is not None:
                 bundles.append((child_path, child_fmt))
+
+        if not bundles:
+            lv2_sub = self._resolve_multi_format_package_lv2_dir(source_path)
+            if lv2_sub:
+                return self._find_installable_bundles(lv2_sub)
         return bundles
 
     def install_plugin_from_path(self, source_path: str) -> tuple:
@@ -365,20 +441,29 @@ class PluginScanner:
         discovered: Dict[str, AudioPlugin] = {}
 
         custom_paths = self._get_custom_scan_paths()
+        effective_vst3_custom: List[str] = []
+        effective_lv2_custom: List[str] = []
+        for cp in custom_paths:
+            lv2_sub = self._resolve_multi_format_package_lv2_dir(cp)
+            if lv2_sub:
+                effective_lv2_custom.append(lv2_sub)
+            else:
+                effective_vst3_custom.append(cp)
+                effective_lv2_custom.append(cp)
 
         # 1. Register Built-in Vocal DSP Suite
         for p in self._get_builtin_plugins():
             discovered[p.id] = p
 
         # 2. Scan VST3
-        for path in self.DEFAULT_VST3_PATHS + custom_paths:
+        for path in self.DEFAULT_VST3_PATHS + effective_vst3_custom:
             if os.path.isdir(path):
                 vst_plugins = self._scan_vst3_directory(path)
                 for p in vst_plugins:
                     discovered[p.id] = p
 
         # 3. Scan LV2
-        for path in self.DEFAULT_LV2_PATHS + custom_paths:
+        for path in self.DEFAULT_LV2_PATHS + effective_lv2_custom:
             if os.path.isdir(path):
                 lv2_plugins = self._scan_lv2_directory(path)
                 for p in lv2_plugins:
@@ -398,6 +483,8 @@ class PluginScanner:
                 for p in clap_plugins:
                     discovered[p.id] = p
 
+        self._disambiguate_lv2_names(discovered)
+
         # Mark plugins installed through WaveController's Install Effect flow as removable
         with self._lock:
             manifest_paths = set(self._manifest.keys())
@@ -406,6 +493,53 @@ class PluginScanner:
                 p.is_user_installed = True
 
         return discovered
+
+    @staticmethod
+    def _disambiguate_lv2_names(discovered: Dict[str, AudioPlugin]) -> None:
+        """
+        Appends `(Mono)` / `(Stereo)` (or bundle stem fallback) when distinct LV2
+        plugins declare the exact same `doap:name` (e.g. `rnnoise_mono.lv2` and
+        `rnnoise_stereo.lv2` both naming themselves 'RNNoise suppression for voice').
+        """
+        by_name: Dict[str, List[AudioPlugin]] = {}
+        for p in discovered.values():
+            if p.format == PluginFormat.LV2 and p.name:
+                by_name.setdefault(p.name.strip().lower(), []).append(p)
+
+        for group in by_name.values():
+            if len(group) <= 1:
+                continue
+            topo_labels: Dict[str, str] = {}
+            for p in group:
+                n_in = len(p.audio_input_ports or [])
+                n_out = len(p.audio_output_ports or [])
+                if n_in == 1 and n_out == 1:
+                    topo_labels[p.id] = "Mono"
+                elif n_in == 2 and n_out == 2:
+                    topo_labels[p.id] = "Stereo"
+                elif n_in == 1 and n_out == 2:
+                    topo_labels[p.id] = "Mono → Stereo"
+                elif n_in == 2 and n_out == 1:
+                    topo_labels[p.id] = "Stereo → Mono"
+
+            # Apply channel-topology labels when they distinguish plugins in the group
+            if len(set(topo_labels.values())) > 1:
+                for p in group:
+                    label = topo_labels.get(p.id)
+                    if label and label.lower() not in p.name.lower():
+                        p.name = f"{p.name} ({label})"
+
+            # Fallback to bundle stem if any titles still collide
+            remaining: Dict[str, List[AudioPlugin]] = {}
+            for p in group:
+                remaining.setdefault(p.name.strip().lower(), []).append(p)
+            for dup_group in remaining.values():
+                if len(dup_group) <= 1:
+                    continue
+                for p in dup_group:
+                    stem = os.path.splitext(os.path.basename((p.path or "").rstrip("/")))[0]
+                    if stem and stem.lower() not in p.name.lower():
+                        p.name = f"{p.name} ({stem})"
 
     # --------------------------------------------------------------------------
     # Built-in Plugins
@@ -622,28 +756,200 @@ class PluginScanner:
     # --------------------------------------------------------------------------
     # LV2 Scanner
     # --------------------------------------------------------------------------
-    def _scan_lv2_directory(self, base_path: str) -> List[AudioPlugin]:
-        plugins = []
+    def _scan_lv2_directory(self, base_path: str, _depth: int = 0) -> List[AudioPlugin]:
+        plugins: List[AudioPlugin] = []
+        if not os.path.isdir(base_path):
+            return plugins
+
+        # Support pointing a custom scan path directly at a .lv2 bundle folder
+        if (os.path.basename(base_path).endswith(".lv2")
+                and os.path.exists(os.path.join(base_path, "manifest.ttl"))):
+            return self._parse_lv2_bundle(base_path)
+
         try:
-            entries = os.listdir(base_path)
+            entries = sorted(os.listdir(base_path))
         except Exception:
             return plugins
 
         for entry in entries:
             full_path = os.path.join(base_path, entry)
-            if entry.endswith(".lv2") and os.path.isdir(full_path):
-                parsed = self._parse_lv2_bundle(full_path)
-                plugins.extend(parsed)
+            if not os.path.isdir(full_path):
+                continue
+            if entry.endswith(".lv2"):
+                plugins.extend(self._parse_lv2_bundle(full_path))
+            elif _depth < 2 and not entry.startswith("."):
+                # Also discover bundles unpacked inside a parent directory (e.g. ~/libaudio/lv2/*.lv2)
+                if os.path.exists(os.path.join(full_path, "manifest.ttl")):
+                    plugins.extend(self._parse_lv2_bundle(full_path))
+                else:
+                    plugins.extend(self._scan_lv2_directory(full_path, _depth + 1))
 
         return plugins
 
+    @staticmethod
+    def _split_ttl_statements(src: str) -> List[str]:
+        """Splits Turtle (.ttl) text into top-level `.`-terminated statements."""
+        out: List[str] = []
+        cur: List[str] = []
+        in_quote = False
+        in_angle = False
+        in_comment = False
+        prev_escape = False
+        bracket_depth = 0
+
+        for ch in src:
+            if in_comment:
+                if ch == "\n":
+                    in_comment = False
+                    cur.append(ch)
+                continue
+            if not in_quote and not in_angle and ch == "#":
+                in_comment = True
+                continue
+            if ch == '"' and not in_angle and not prev_escape:
+                in_quote = not in_quote
+            if not in_quote:
+                if ch == "<":
+                    in_angle = True
+                elif ch == ">":
+                    in_angle = False
+                elif not in_angle:
+                    if ch == "[":
+                        bracket_depth += 1
+                    elif ch == "]" and bracket_depth > 0:
+                        bracket_depth -= 1
+            prev_escape = (ch == "\\") and not prev_escape
+
+            if not in_quote and not in_angle and bracket_depth == 0 and ch == ".":
+                stmt = "".join(cur).strip()
+                if stmt:
+                    out.append(stmt)
+                cur.clear()
+            else:
+                cur.append(ch)
+
+        tail = "".join(cur).strip()
+        if tail:
+            out.append(tail)
+        return out
+
+    @staticmethod
+    def _parse_ttl_prefixes(statements: List[str]) -> Dict[str, str]:
+        """Extracts `@prefix alias: <base_uri>` mappings from Turtle statements."""
+        prefixes: Dict[str, str] = {}
+        for stmt in statements:
+            m = re.match(r'(?:@prefix|PREFIX)\s+([A-Za-z0-9_-]*):\s*<([^>]+)>', stmt, re.IGNORECASE)
+            if m:
+                prefixes[m.group(1)] = m.group(2)
+        return prefixes
+
+    @staticmethod
+    def _resolve_ttl_subject(stmt: str, prefixes: Dict[str, str]) -> str:
+        """Resolves the leading Turtle subject (`<uri>` or `prefix:local`) to a full URI."""
+        s = stmt.lstrip()
+        if s.startswith("<"):
+            end = s.find(">")
+            if end > 1:
+                return s[1:end]
+            return ""
+        m = re.match(r'([A-Za-z0-9_-]*):([A-Za-z0-9_.\-/~%]+)', s)
+        if m:
+            base = prefixes.get(m.group(1))
+            if base:
+                return f"{base}{m.group(2)}"
+        return ""
+
+    @staticmethod
+    def _extract_see_also_files(stmt: str) -> List[str]:
+        """Extracts all `<file.ttl>` targets referenced by `rdfs:seeAlso` in a statement."""
+        files: List[str] = []
+        # Match `rdfs:seeAlso <a.ttl>` as well as comma-separated `rdfs:seeAlso <a.ttl>, <b.ttl>`
+        for m in re.finditer(r'rdfs:seeAlso\s+([^;]+)', stmt):
+            for fmatch in re.finditer(r'<([^>]+)>', m.group(1)):
+                rel = fmatch.group(1).strip()
+                if rel and rel not in files:
+                    files.append(rel)
+        return files
+
+    @staticmethod
+    def _extract_bracket_blocks(src: str) -> List[str]:
+        """Extracts top-level `[ ... ]` blocks cleanly, preserving nested `[ ... ]` (e.g. scalePoint)."""
+        blocks: List[str] = []
+        depth = 0
+        cur: List[str] = []
+        in_quote = False
+        in_comment = False
+        prev_escape = False
+
+        for ch in src:
+            if in_comment:
+                if ch == "\n":
+                    in_comment = False
+                continue
+            if not in_quote and ch == "#":
+                in_comment = True
+                continue
+            if ch == '"' and not prev_escape:
+                in_quote = not in_quote
+            prev_escape = (ch == "\\") and not prev_escape
+
+            if not in_quote:
+                if ch == "[":
+                    if depth == 0:
+                        cur.clear()
+                    else:
+                        cur.append(ch)
+                    depth += 1
+                    continue
+                elif ch == "]":
+                    if depth > 0:
+                        depth -= 1
+                        if depth == 0:
+                            blocks.append("".join(cur))
+                            cur.clear()
+                        else:
+                            cur.append(ch)
+                    continue
+            if depth > 0:
+                cur.append(ch)
+
+        return blocks
+
+    @staticmethod
+    def _is_optional_or_sidechain_audio_port(block: str, symbol: str, name: str) -> bool:
+        """Returns True for optional sidechain LV2 audio ports (e.g. LSP Autogain Mono `sc`)."""
+        if "lv2:connectionOptional" in block:
+            return True
+        lower_block = block.lower()
+        if "pg:sidechain" in lower_block or "sidechain" in lower_block:
+            return True
+        sym_l = symbol.lower()
+        name_l = name.lower()
+        if sym_l in ("sc", "sc_in", "sc_l", "sc_r", "sidechain", "sidechain_l", "sidechain_r"):
+            return True
+        if "sidechain" in name_l or "side-chain" in name_l or "side chain" in name_l:
+            return True
+        return False
+
+    def _extract_plugin_ttl_section(self, ttl_data: str, uri: str) -> str:
+        """If a single .ttl file describes multiple plugins, isolate the statement(s) for `uri`."""
+        statements = self._split_ttl_statements(ttl_data)
+        prefixes = self._parse_ttl_prefixes(statements)
+        matching = [
+            stmt for stmt in statements
+            if self._resolve_ttl_subject(stmt, prefixes) == uri
+        ]
+        if matching:
+            return "\n".join(matching)
+        return ttl_data
+
     def _parse_lv2_bundle(self, bundle_path: str) -> List[AudioPlugin]:
-        """Parses an LV2 bundle directory and extracts plugins from manifest.ttl."""
+        """Parses an LV2 bundle directory and extracts every plugin cleanly from manifest.ttl."""
         manifest_path = os.path.join(bundle_path, "manifest.ttl")
         if not os.path.exists(manifest_path):
             return []
 
-        plugins = []
+        plugins: List[AudioPlugin] = []
         bundle_name = os.path.basename(bundle_path)
         default_name = os.path.splitext(bundle_name)[0]
 
@@ -651,124 +957,232 @@ class PluginScanner:
             with open(manifest_path, "r", encoding="utf-8", errors="ignore") as f:
                 content = f.read()
 
-            # Find plugin declarations: <URI> a lv2:Plugin
-            plugin_uris = re.findall(r'<([^>]+)>\s+a\s+lv2:Plugin', content)
-            if not plugin_uris:
-                # Also check without prefix or full URI
-                plugin_uris = re.findall(r'<([^>]+)>\s+a\s+<http://lv2plug.in/ns/lv2core#Plugin>', content)
+            statements = self._split_ttl_statements(content)
+            prefixes = self._parse_ttl_prefixes(statements)
 
-            # Look for binary
-            binary_match = re.search(r'lv2:binary\s+<([^>]+)>', content)
-            bin_name = binary_match.group(1) if binary_match else ""
-            binary_path = os.path.join(bundle_path, bin_name) if bin_name else ""
+            # Determine LV2 core prefix aliases that map to http://lv2plug.in/ns/lv2core#
+            lv2_prefixes = {"lv2"}
+            for alias, base in prefixes.items():
+                if base.rstrip("#/") == "http://lv2plug.in/ns/lv2core":
+                    lv2_prefixes.add(alias)
 
-            # Look for secondary ttl files referenced via rdfs:seeAlso
-            see_also_files = re.findall(r'rdfs:seeAlso\s+<([^>]+)>', content)
+            # Global fallback binary in case lv2:binary is declared on a shared statement
+            global_bin_match = re.search(r'lv2:binary\s+<([^>]+)>', content)
+            global_bin_name = global_bin_match.group(1) if global_bin_match else ""
 
-            # Parse metadata from secondary ttl files
-            detailed_meta = {}
-            audio_input_ports: List[str] = []
-            audio_output_ports: List[str] = []
-            control_params: List[PluginParameter] = []
-            for rel_file in see_also_files:
+            # Group statements per plugin URI (handles multi-plugin bundles like lsp-plugins.lv2)
+            plugin_entries: Dict[str, Dict[str, Any]] = {}
+            plugin_order: List[str] = []
+
+            for stmt in statements:
+                if stmt.startswith("@prefix") or stmt.lower().startswith("prefix "):
+                    continue
+                subj_uri = self._resolve_ttl_subject(stmt, prefixes)
+                if not subj_uri:
+                    continue
+
+                is_plugin_decl = (
+                    "http://lv2plug.in/ns/lv2core#Plugin" in stmt
+                    or any(re.search(rf'\b{re.escape(pfx)}:Plugin\b', stmt) for pfx in lv2_prefixes)
+                )
+                if not is_plugin_decl and subj_uri not in plugin_entries:
+                    continue
+
+                if subj_uri not in plugin_entries:
+                    plugin_entries[subj_uri] = {
+                        "binary": "",
+                        "see_also": [],
+                        "manifest_stmt": stmt,
+                    }
+                    plugin_order.append(subj_uri)
+                else:
+                    plugin_entries[subj_uri]["manifest_stmt"] += "\n" + stmt
+
+                bin_m = re.search(r'lv2:binary\s+<([^>]+)>', stmt)
+                if bin_m and not plugin_entries[subj_uri]["binary"]:
+                    plugin_entries[subj_uri]["binary"] = bin_m.group(1)
+
+                for rel in self._extract_see_also_files(stmt):
+                    if rel not in plugin_entries[subj_uri]["see_also"]:
+                        plugin_entries[subj_uri]["see_also"].append(rel)
+
+            ttl_file_cache: Dict[str, str] = {}
+
+            def _read_bundle_ttl(rel_file: str) -> str:
+                if rel_file in ttl_file_cache:
+                    return ttl_file_cache[rel_file]
                 ttl_path = os.path.join(bundle_path, rel_file)
+                data = ""
                 if os.path.exists(ttl_path):
                     try:
                         with open(ttl_path, "r", encoding="utf-8", errors="ignore") as tf:
-                            ttl_data = tf.read()
-                            # Extract doap:name
-                            name_match = re.search(r'doap:name\s+"([^"]+)"', ttl_data)
-                            if name_match:
-                                detailed_meta["name"] = name_match.group(1)
-                            # Extract category tags
-                            for cat_key in ["Compressor", "Expander", "Limiter", "Gate", "EQ", "ParaEQ", "Reverb", "Delay", "Filter", "Utility"]:
-                                if cat_key.lower() in ttl_data.lower():
-                                    detailed_meta["cat"] = cat_key
-                                    break
-                            in_ports, out_ports, params = self._parse_lv2_ports(ttl_data)
-                            audio_input_ports.extend(in_ports)
-                            audio_output_ports.extend(out_ports)
-                            control_params.extend(params)
+                            data = tf.read()
                     except Exception:
-                        pass
+                        data = ""
+                ttl_file_cache[rel_file] = data
+                return data
 
-            name = detailed_meta.get("name", default_name)
-            category = self._infer_category_from_name(detailed_meta.get("cat", name))
+            def _build_plugin_from_ttl(uri: str, bin_name: str, see_also_files: List[str], manifest_stmt: str) -> AudioPlugin:
+                plugin_ttl_chunks: List[str] = []
+                for rel_file in see_also_files:
+                    raw_ttl = _read_bundle_ttl(rel_file)
+                    if raw_ttl:
+                        plugin_ttl_chunks.append(
+                            self._extract_plugin_ttl_section(raw_ttl, uri) if uri else raw_ttl
+                        )
+                plugin_ttl = "\n".join(plugin_ttl_chunks)
+                search_ttl = f"{plugin_ttl}\n{manifest_stmt}" if plugin_ttl else manifest_stmt
 
-            if plugin_uris:
-                for uri in plugin_uris:
+                # Extract per-plugin binary fallback from secondary ttl if omitted in manifest
+                resolved_bin = bin_name
+                if not resolved_bin:
+                    bm = re.search(r'lv2:binary\s+<([^>]+)>', search_ttl)
+                    resolved_bin = bm.group(1) if bm else global_bin_name
+                binary_path = os.path.join(bundle_path, resolved_bin) if resolved_bin else ""
+
+                # Extract per-plugin name (doap:name)
+                name_match = re.search(r'doap:name\s+"([^"]+)"', search_ttl)
+                if name_match:
+                    name = name_match.group(1).strip()
+                elif uri:
+                    slug = uri.rstrip("/#").rsplit("/", 1)[-1].rsplit("#", 1)[-1]
+                    name = slug.replace("_", " ").replace("-", " ").title() if slug else default_name
+                else:
+                    name = default_name
+
+                # Extract vendor hint (foaf:name or LSP URI)
+                vendor = "LV2"
+                if "lsp-plug.in" in uri.lower() or "lsp-plugins" in bundle_name.lower():
+                    vendor = "LSP Plugins"
+                else:
+                    foaf_m = re.search(r'foaf:name\s+"([^"]+)"', search_ttl)
+                    if foaf_m:
+                        vendor = foaf_m.group(1).strip()
+
+                # Infer category strictly from THIS plugin's own TTL metadata & name
+                cat_hint = name
+                for cat_key in [
+                    "Compressor", "Expander", "Limiter", "Gate", "Autogain", "Gain",
+                    "ParaEQ", "EQ", "Reverb", "Delay", "Filter", "Dynamics", "Utility",
+                ]:
+                    if cat_key.lower() in name.lower():
+                        cat_hint = cat_key
+                        break
+                else:
+                    for rdf_class, mapped in [
+                        ("CompressorPlugin", "Compressor"),
+                        ("ExpanderPlugin", "Expander"),
+                        ("LimiterPlugin", "Limiter"),
+                        ("GatePlugin", "Gate"),
+                        ("DynamicsPlugin", "Compressor"),
+                        ("EQPlugin", "EQ"),
+                        ("ParaEQPlugin", "EQ"),
+                        ("ReverbPlugin", "Reverb"),
+                        ("DelayPlugin", "Delay"),
+                        ("FilterPlugin", "Filter"),
+                        ("AmplifierPlugin", "Utility"),
+                        ("UtilityPlugin", "Utility"),
+                    ]:
+                        if rdf_class in search_ttl:
+                            cat_hint = mapped
+                            break
+                category = self._infer_category_from_name(cat_hint)
+
+                in_ports, out_ports, params = self._parse_lv2_ports(search_ttl)
+
+                if uri:
                     clean_id = f"lv2.{uri.replace('://', '_').replace('/', '_').replace('#', '_').replace('.', '_')}"
-                    plugins.append(AudioPlugin(
-                        id=clean_id,
-                        name=name,
-                        format=PluginFormat.LV2,
-                        category=category,
-                        vendor="LV2",
-                        version="1.0.0",
-                        description=f"LV2 Audio Plugin: {name}",
-                        path=bundle_path,
-                        binary_path=binary_path,
-                        plugin_uri=uri,
-                        audio_input_ports=audio_input_ports,
-                        audio_output_ports=audio_output_ports,
-                        parameters=control_params,
-                        is_builtin=False,
-                        has_custom_gui=True
-                    ))
-            else:
-                # Fallback bundle entry
-                clean_id = f"lv2.{default_name.lower().replace(' ', '_')}"
-                plugins.append(AudioPlugin(
+                else:
+                    clean_id = f"lv2.{default_name.lower().replace(' ', '_')}"
+
+                return AudioPlugin(
                     id=clean_id,
                     name=name,
                     format=PluginFormat.LV2,
                     category=category,
-                    vendor="LV2",
+                    vendor=vendor,
                     version="1.0.0",
                     description=f"LV2 Audio Plugin: {name}",
                     path=bundle_path,
                     binary_path=binary_path,
-                    audio_input_ports=audio_input_ports,
-                    audio_output_ports=audio_output_ports,
-                    parameters=control_params,
+                    plugin_uri=uri,
+                    audio_input_ports=in_ports,
+                    audio_output_ports=out_ports,
+                    parameters=params,
                     is_builtin=False,
-                    has_custom_gui=True
-                ))
+                    has_custom_gui=True,
+                )
+
+            if plugin_order:
+                for uri in plugin_order:
+                    meta = plugin_entries[uri]
+                    plugins.append(
+                        _build_plugin_from_ttl(
+                            uri=uri,
+                            bin_name=meta["binary"],
+                            see_also_files=meta["see_also"],
+                            manifest_stmt=meta["manifest_stmt"],
+                        )
+                    )
+            else:
+                # Fallback single bundle entry if manifest has no explicit lv2:Plugin declaration
+                fallback_see_also = self._extract_see_also_files(content)
+                plugins.append(
+                    _build_plugin_from_ttl(
+                        uri="",
+                        bin_name=global_bin_name,
+                        see_also_files=fallback_see_also,
+                        manifest_stmt=content,
+                    )
+                )
         except Exception as e:
             log.debug(f"Error reading LV2 bundle {bundle_path}: {e}")
 
         return plugins
 
     def _parse_lv2_ports(self, ttl_data: str) -> Tuple[List[str], List[str], List[PluginParameter]]:
-        """Extracts LV2 audio port symbols and basic input controls from Turtle metadata."""
-        audio_inputs = []
-        audio_outputs = []
-        controls = []
+        """Extracts primary LV2 audio port symbols and input controls from Turtle metadata."""
+        primary_audio_inputs: List[str] = []
+        optional_audio_inputs: List[str] = []
+        primary_audio_outputs: List[str] = []
+        optional_audio_outputs: List[str] = []
+        controls: List[PluginParameter] = []
 
         parsed_ports = []
-        for match in re.finditer(r'\[\s*(.*?)\]\s*[,\.;]', ttl_data, re.DOTALL):
-            block = match.group(1)
+        seen_indices = set()
+        for block in self._extract_bracket_blocks(ttl_data):
             if "lv2:AudioPort" not in block and "lv2:ControlPort" not in block:
                 continue
             symbol_match = re.search(r'lv2:symbol\s+"([^"]+)"', block)
             if not symbol_match:
                 continue
             index_match = re.search(r'lv2:index\s+([0-9]+)', block)
+            index = int(index_match.group(1)) if index_match else len(parsed_ports)
+            if index in seen_indices:
+                continue
+            seen_indices.add(index)
             name_match = re.search(r'lv2:name\s+"([^"]+)"', block)
             default_match = re.search(r'lv2:default\s+([-+0-9.eE]+)', block)
             min_match = re.search(r'lv2:minimum\s+([-+0-9.eE]+)', block)
             max_match = re.search(r'lv2:maximum\s+([-+0-9.eE]+)', block)
 
             symbol = symbol_match.group(1)
-            index = int(index_match.group(1)) if index_match else len(parsed_ports)
             parsed_ports.append((index, block, symbol, name_match, default_match, min_match, max_match))
 
         for _, block, symbol, name_match, default_match, min_match, max_match in sorted(parsed_ports, key=lambda p: p[0]):
+            pname = name_match.group(1) if name_match else symbol.replace("_", " ").title()
             if "lv2:AudioPort" in block:
+                is_opt = self._is_optional_or_sidechain_audio_port(block, symbol, pname)
                 if "lv2:InputPort" in block:
-                    audio_inputs.append(symbol)
+                    if is_opt:
+                        optional_audio_inputs.append(symbol)
+                    else:
+                        primary_audio_inputs.append(symbol)
                 elif "lv2:OutputPort" in block:
-                    audio_outputs.append(symbol)
+                    if is_opt:
+                        optional_audio_outputs.append(symbol)
+                    else:
+                        primary_audio_outputs.append(symbol)
             elif "lv2:ControlPort" in block and "lv2:InputPort" in block:
                 try:
                     default_value = float(default_match.group(1)) if default_match else 0.0
@@ -780,7 +1194,7 @@ class PluginScanner:
                     max_value = 1.0
                 controls.append(PluginParameter(
                     id=symbol,
-                    name=name_match.group(1) if name_match else symbol.replace("_", " ").title(),
+                    name=pname,
                     min_value=min_value,
                     max_value=max_value,
                     default_value=default_value,
@@ -788,6 +1202,8 @@ class PluginScanner:
                     step=0.01
                 ))
 
+        audio_inputs = primary_audio_inputs if primary_audio_inputs else optional_audio_inputs
+        audio_outputs = primary_audio_outputs if primary_audio_outputs else optional_audio_outputs
         return audio_inputs, audio_outputs, controls
 
     # --------------------------------------------------------------------------

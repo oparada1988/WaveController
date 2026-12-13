@@ -373,11 +373,16 @@ class ChannelFXChain:
             intensity_map = {}
 
         plugins = []
+        active_ids = {pid for pid, act in enabled.items() if act}
         for plugin_id, active in enabled.items():
-            if not active or not globally_enabled.get(plugin_id, True):
+            if not active:
                 continue
             plugin = plugin_scanner.get_plugin(plugin_id)
             if not plugin or not FXChainManager.is_plugin_hostable(plugin):
+                continue
+            if not FXChainManager.is_plugin_globally_enabled(
+                plugin, globally_enabled=globally_enabled, active_channel_ids=active_ids
+            ):
                 continue
             intensity = self._normalize_intensity(intensity_map.get(plugin_id, 50))
             plugins.append((plugin, intensity))
@@ -865,6 +870,21 @@ class FXChainManager:
     def is_native_host_available() -> bool:
         return bool(find_dsp_host_binary())
 
+    # Bundles containing more than this many hostable plugins (e.g. LSP's 170+ suite)
+    # default to disabled globally so users opt-in to the specific effects they want
+    # instead of flooding every channel FX sidebar.
+    MULTI_PLUGIN_PACK_DEFAULT_OFF_THRESHOLD = 8
+
+    # Preferred format order when deduplicating cross-format copies of the same plugin.
+    # LV2 provides complete Turtle metadata (exact URIs, ports, ranges, units) and
+    # native Rust hosting; CLAP/VST3 remain fully hostable whenever no LV2 copy exists.
+    FORMAT_DEDUP_PRIORITY = {
+        PluginFormat.LV2: 0,
+        PluginFormat.CLAP: 1,
+        PluginFormat.VST3: 2,
+        PluginFormat.LADSPA: 3,
+    }
+
     @staticmethod
     def is_plugin_hostable(plugin) -> bool:
         """Determines whether an indexed external plugin can be hosted live."""
@@ -872,9 +892,17 @@ class FXChainManager:
             return False
         if find_dsp_host_binary():
             if plugin.format == PluginFormat.LV2:
-                return bool(plugin.path) and (
-                    bool(plugin.plugin_uri) or os.path.isdir(plugin.path)
-                )
+                if not (bool(plugin.path) and (bool(plugin.plugin_uri) or os.path.isdir(plugin.path))):
+                    return False
+                in_ports = getattr(plugin, "audio_input_ports", None) or []
+                out_ports = getattr(plugin, "audio_output_ports", None) or []
+                # WaveController channel inserts are mono/stereo (1..2 in, 1..2 out).
+                # Filter out multi-bus studio tools (e.g. 16-ch mixers, 98-out samplers,
+                # 18-out crossovers) when port topology was parsed from Turtle metadata.
+                if in_ports or out_ports:
+                    if not (1 <= len(in_ports) <= 2 and 1 <= len(out_ports) <= 2):
+                        return False
+                return True
             if plugin.format == PluginFormat.VST3:
                 return bool(plugin.path or plugin.binary_path)
             if plugin.format == PluginFormat.CLAP:
@@ -886,9 +914,143 @@ class FXChainManager:
         return (
             plugin.format == PluginFormat.LV2
             and bool(plugin.plugin_uri)
-            and len(getattr(plugin, "audio_input_ports", [])) >= 2
-            and len(getattr(plugin, "audio_output_ports", [])) >= 2
+            and len(getattr(plugin, "audio_input_ports", [])) == 2
+            and len(getattr(plugin, "audio_output_ports", [])) == 2
         )
+
+    @staticmethod
+    def _alnum_key(text: str) -> str:
+        return "".join(ch for ch in (text or "").lower() if ch.isalnum())
+
+    @classmethod
+    def _bundle_stem_keys(cls, plugin) -> tuple:
+        raw_path = (getattr(plugin, "path", "") or "").rstrip("/")
+        if not raw_path:
+            return ("", "")
+        stem = os.path.splitext(os.path.basename(raw_path))[0]
+        stem_key = cls._alnum_key(stem)
+        base_stem = re.sub(r'[_\-\s]*(mono|stereo)$', '', stem, flags=re.IGNORECASE)
+        base_stem_key = cls._alnum_key(base_stem)
+        return (stem_key, base_stem_key)
+
+    @staticmethod
+    def get_active_channel_external_plugin_ids() -> set:
+        """Returns external plugin IDs currently toggled ON in any channel's config."""
+        active = set()
+        all_fx = config_manager.get("channel_fx", {})
+        if not isinstance(all_fx, dict):
+            return active
+        for ch_fx in all_fx.values():
+            if not isinstance(ch_fx, dict):
+                continue
+            ext = ch_fx.get("external_plugins", {})
+            if isinstance(ext, dict):
+                for pid, enabled in ext.items():
+                    if enabled:
+                        active.add(pid)
+        return active
+
+    @classmethod
+    def deduplicate_external_plugins(
+        cls,
+        plugins: List[Any],
+        keep_ids: Optional[set] = None,
+        hide_duplicates: bool = True,
+    ) -> tuple:
+        """
+        Collapses cross-format duplicates (e.g. VST3 + LV2 copies of Dragonfly Reverb,
+        RNNoise, or LSP Plugins) while preserving every distinct plugin within the same
+        format and always keeping any plugin ID present in `keep_ids` (currently active
+        on a channel). Returns `(kept_plugins, hidden_count)`.
+        """
+        if not hide_duplicates:
+            return list(plugins), 0
+
+        keep_set = set(keep_ids) if keep_ids else set()
+        by_priority: Dict[int, List[Any]] = {}
+        for p in plugins:
+            prio = cls.FORMAT_DEDUP_PRIORITY.get(getattr(p, "format", None), 99)
+            by_priority.setdefault(prio, []).append(p)
+
+        seen_name_keys = set()
+        seen_stem_keys = set()
+        seen_base_stem_keys = set()
+        kept: List[Any] = []
+        hidden_count = 0
+
+        for prio in sorted(by_priority.keys()):
+            tier_plugins = by_priority[prio]
+            tier_name_keys = set()
+            tier_stem_keys = set()
+            tier_base_stem_keys = set()
+
+            for p in tier_plugins:
+                name_key = cls._alnum_key(getattr(p, "name", ""))
+                stem_key, base_stem_key = cls._bundle_stem_keys(p)
+
+                is_dup = (
+                    (name_key and name_key in seen_name_keys)
+                    or (stem_key and (stem_key in seen_stem_keys or stem_key in seen_base_stem_keys))
+                )
+                if is_dup and p.id not in keep_set:
+                    hidden_count += 1
+                    continue
+
+                kept.append(p)
+                if name_key:
+                    tier_name_keys.add(name_key)
+                if stem_key:
+                    tier_stem_keys.add(stem_key)
+                if base_stem_key:
+                    tier_base_stem_keys.add(base_stem_key)
+
+            seen_name_keys.update(tier_name_keys)
+            seen_stem_keys.update(tier_stem_keys)
+            seen_base_stem_keys.update(tier_base_stem_keys)
+
+        return kept, hidden_count
+
+    @classmethod
+    def get_bundle_plugin_counts(cls, plugins: List[Any]) -> Dict[str, int]:
+        counts: Dict[str, int] = {}
+        for p in plugins:
+            path = (getattr(p, "path", "") or "").rstrip("/")
+            if path and cls.is_plugin_hostable(p):
+                counts[path] = counts.get(path, 0) + 1
+        return counts
+
+    @classmethod
+    def is_large_plugin_pack(cls, plugin, bundle_counts: Dict[str, int]) -> bool:
+        path = (getattr(plugin, "path", "") or "").rstrip("/")
+        return bool(path) and bundle_counts.get(path, 0) > cls.MULTI_PLUGIN_PACK_DEFAULT_OFF_THRESHOLD
+
+    @classmethod
+    def is_plugin_globally_enabled(
+        cls,
+        plugin,
+        globally_enabled: Optional[Dict[str, Any]] = None,
+        bundle_counts: Optional[Dict[str, int]] = None,
+        active_channel_ids: Optional[set] = None,
+    ) -> bool:
+        """
+        Resolves whether an external plugin is globally enabled in Effects Manager.
+        Explicit user toggles always win; active channel plugins stay enabled; individual
+        plugins default ON while huge multi-plugin packs (>8 plugins in one bundle)
+        default OFF so users opt-in cleanly.
+        """
+        if globally_enabled is None:
+            globally_enabled = config_manager.get("external_plugin_enabled", {})
+        if not isinstance(globally_enabled, dict):
+            globally_enabled = {}
+        if plugin.id in globally_enabled:
+            return bool(globally_enabled[plugin.id])
+        if active_channel_ids is None:
+            active_channel_ids = cls.get_active_channel_external_plugin_ids()
+        if plugin.id in active_channel_ids:
+            return True
+        if bundle_counts is None:
+            bundle_counts = cls.get_bundle_plugin_counts(plugin_scanner.get_all_plugins())
+        return not cls.is_large_plugin_pack(plugin, bundle_counts)
 
     def set_recovery_callback(self, callback) -> None:
         with self._lock:

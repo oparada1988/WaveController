@@ -259,6 +259,7 @@ struct Lv2PortDesc {
     default: f32,
     is_boolean: bool,
     reports_latency: bool,
+    is_optional_audio: bool,
 }
 
 struct Lv2BundleInfo {
@@ -296,58 +297,198 @@ fn extract_number_after(text: &str, key: &str) -> Option<f32> {
     token.parse::<f32>().ok()
 }
 
+fn parse_ttl_prefixes(statements: &[String]) -> HashMap<String, String> {
+    let mut prefixes = HashMap::new();
+    for stmt in statements {
+        let trimmed = stmt.trim_start();
+        let rest = if let Some(r) = trimmed.strip_prefix("@prefix") {
+            r
+        } else if trimmed.len() >= 6 && trimmed[..6].eq_ignore_ascii_case("prefix") {
+            let after = &trimmed[6..];
+            if after.starts_with(char::is_whitespace) {
+                after
+            } else {
+                continue;
+            }
+        } else {
+            continue;
+        };
+        let rest = rest.trim_start();
+        if let Some(colon) = rest.find(':') {
+            let alias = rest[..colon].trim();
+            if let Some(base) = extract_angle_after(&rest[colon + 1..], "") {
+                prefixes.insert(alias.to_string(), base);
+            }
+        }
+    }
+    prefixes
+}
+
+fn resolve_ttl_subject(stmt: &str, prefixes: &HashMap<String, String>) -> String {
+    let s = stmt.trim_start();
+    if let Some(after_lt) = s.strip_prefix('<') {
+        if let Some(end) = after_lt.find('>') {
+            return after_lt[..end].to_string();
+        }
+        return String::new();
+    }
+    let token: String = s
+        .chars()
+        .take_while(|c| !c.is_whitespace() && !matches!(c, ';' | ','))
+        .collect();
+    if let Some(colon) = token.find(':') {
+        let alias = &token[..colon];
+        let local = &token[colon + 1..];
+        if let Some(base) = prefixes.get(alias) {
+            return format!("{base}{local}");
+        }
+    }
+    String::new()
+}
+
+fn is_optional_or_sidechain_audio_port(block: &str, symbol: &str, name: &str) -> bool {
+    if block.contains("lv2:connectionOptional") {
+        return true;
+    }
+    let lower_block = block.to_ascii_lowercase();
+    if lower_block.contains("pg:sidechain") || lower_block.contains("sidechain") {
+        return true;
+    }
+    let sym_l = symbol.to_ascii_lowercase();
+    let name_l = name.to_ascii_lowercase();
+    matches!(
+        sym_l.as_str(),
+        "sc" | "sc_in" | "sc_l" | "sc_r" | "sidechain" | "sidechain_l" | "sidechain_r"
+    ) || name_l.contains("sidechain")
+        || name_l.contains("side-chain")
+        || name_l.contains("side chain")
+}
+
+fn extract_see_also_targets(stmt: &str) -> Vec<String> {
+    let mut files = Vec::new();
+    let mut cursor = stmt;
+    while let Some(pos) = cursor.find("rdfs:seeAlso") {
+        let after = &cursor[pos + "rdfs:seeAlso".len()..];
+        let clause = after.split(';').next().unwrap_or(after);
+        let mut c2 = clause;
+        while let Some(a1) = c2.find('<') {
+            let rem = &c2[a1 + 1..];
+            if let Some(a2) = rem.find('>') {
+                let rel = rem[..a2].trim().to_string();
+                if !rel.is_empty() && !files.contains(&rel) {
+                    files.push(rel);
+                }
+                c2 = &rem[a2 + 1..];
+            } else {
+                break;
+            }
+        }
+        cursor = after;
+    }
+    files
+}
+
+fn extract_plugin_ttl_section(ttl_data: &str, uri: &str) -> String {
+    if uri.is_empty() {
+        return ttl_data.to_string();
+    }
+    let stmts = split_ttl_statements(ttl_data);
+    let prefixes = parse_ttl_prefixes(&stmts);
+    let matched: Vec<String> = stmts
+        .into_iter()
+        .filter(|s| resolve_ttl_subject(s, &prefixes) == uri)
+        .collect();
+    if matched.is_empty() {
+        ttl_data.to_string()
+    } else {
+        matched.join("\n")
+    }
+}
+
 fn parse_lv2_bundle(bundle_dir: &Path, wanted_uri: Option<&str>) -> Result<Lv2BundleInfo, String> {
     let manifest_path = bundle_dir.join("manifest.ttl");
     let manifest = fs::read_to_string(&manifest_path)
         .map_err(|e| format!("Could not read {}: {e}", manifest_path.display()))?;
 
-    // Find plugin URI blocks: `<uri> ... a lv2:Plugin`
+    let manifest_stmts = split_ttl_statements(&manifest);
+    let manifest_prefixes = parse_ttl_prefixes(&manifest_stmts);
+
+    let mut lv2_prefixes: Vec<String> = vec!["lv2".to_string()];
+    for (alias, base) in &manifest_prefixes {
+        if base.trim_end_matches(&['#', '/'][..]) == "http://lv2plug.in/ns/lv2core"
+            && !lv2_prefixes.iter().any(|p| p == alias)
+        {
+            lv2_prefixes.push(alias.clone());
+        }
+    }
+
+    // Find plugin URI blocks: `<uri> ... a lv2:Plugin` OR `plug:autogain_mono a lv2:Plugin`
     let mut plugin_uri = wanted_uri.unwrap_or("").to_string();
     let mut binary_rel = String::new();
     let mut see_also_files: Vec<String> = Vec::new();
+    let mut matched_manifest_stmts: Vec<String> = Vec::new();
 
-    // Split manifest by top-level `.` statements cleanly (ignoring dots inside <...> and "...")
-    for stmt in split_ttl_statements(&manifest) {
-        let is_plugin = stmt.contains("lv2:Plugin")
-            || stmt.contains("http://lv2plug.in/ns/lv2core#Plugin");
-        if !is_plugin {
+    for stmt in &manifest_stmts {
+        let trimmed = stmt.trim_start();
+        if trimmed.starts_with("@prefix")
+            || (trimmed.len() >= 6 && trimmed[..6].eq_ignore_ascii_case("prefix"))
+        {
             continue;
         }
-        let stmt_uri = extract_angle_after(&stmt, "").unwrap_or_default();
-        if !plugin_uri.is_empty() && !stmt_uri.is_empty() && stmt_uri != plugin_uri {
-            continue;
+        let stmt_uri = resolve_ttl_subject(stmt, &manifest_prefixes);
+        let is_plugin = stmt.contains("http://lv2plug.in/ns/lv2core#Plugin")
+            || lv2_prefixes
+                .iter()
+                .any(|p| stmt.contains(&format!("{p}:Plugin")));
+
+        if !plugin_uri.is_empty() {
+            if stmt_uri.is_empty() || stmt_uri != plugin_uri {
+                continue;
+            }
+        } else {
+            if !is_plugin {
+                continue;
+            }
+            if !stmt_uri.is_empty() {
+                plugin_uri = stmt_uri.clone();
+            }
         }
-        if plugin_uri.is_empty() && !stmt_uri.is_empty() {
-            plugin_uri = stmt_uri;
-        }
+
+        matched_manifest_stmts.push(stmt.clone());
         if binary_rel.is_empty() {
-            if let Some(b) = extract_angle_after(&stmt, "lv2:binary") {
+            if let Some(b) = extract_angle_after(stmt, "lv2:binary") {
                 binary_rel = b;
             }
         }
-        let mut cursor = stmt.as_str();
-        while let Some(pos) = cursor.find("rdfs:seeAlso") {
-            let tail = &cursor[pos + "rdfs:seeAlso".len()..];
-            if let Some(rel) = extract_angle_after(tail, "") {
-                if !see_also_files.contains(&rel) {
-                    see_also_files.push(rel);
-                }
+        for rel in extract_see_also_targets(stmt) {
+            if !see_also_files.contains(&rel) {
+                see_also_files.push(rel);
             }
-            cursor = tail;
         }
     }
 
-    // Fallback: locate any .so in bundle_dir if lv2:binary wasn't in manifest.ttl
-    let mut combined_ttl = manifest.clone();
+    // Prefer target plugin's own seeAlso TTL file(s) before manifest fallback so multi-plugin bundles stay isolated
+    let mut plugin_ttl = String::new();
     for rel in &see_also_files {
         let p = bundle_dir.join(rel);
         if let Ok(s) = fs::read_to_string(&p) {
-            combined_ttl.push('\n');
-            combined_ttl.push_str(&s);
+            let section = extract_plugin_ttl_section(&s, &plugin_uri);
+            plugin_ttl.push_str(&section);
+            plugin_ttl.push('\n');
         }
     }
+    let manifest_context = if matched_manifest_stmts.is_empty() {
+        manifest.clone()
+    } else {
+        matched_manifest_stmts.join("\n")
+    };
+    let mut combined_ttl = plugin_ttl;
+    combined_ttl.push_str(&manifest_context);
+
     if binary_rel.is_empty() {
-        if let Some(b) = extract_angle_after(&combined_ttl, "lv2:binary") {
+        if let Some(b) = extract_angle_after(&combined_ttl, "lv2:binary")
+            .or_else(|| extract_angle_after(&manifest, "lv2:binary"))
+        {
             binary_rel = b;
         }
     }
@@ -401,6 +542,8 @@ fn parse_lv2_bundle(bundle_dir: &Path, wanted_uri: Option<&str>) -> Result<Lv2Bu
         let pname = extract_quoted_after(&block, "lv2:name").unwrap_or_else(|| symbol.clone());
         let is_in = block.contains("lv2:InputPort");
         let is_out = block.contains("lv2:OutputPort");
+        let is_optional_audio =
+            is_audio && is_optional_or_sidechain_audio_port(&block, &symbol, &pname);
         let kind = if is_audio {
             if is_in {
                 Lv2PortKind::AudioIn
@@ -442,6 +585,7 @@ fn parse_lv2_bundle(bundle_dir: &Path, wanted_uri: Option<&str>) -> Result<Lv2Bu
             default,
             is_boolean,
             reports_latency,
+            is_optional_audio,
         });
     }
     ports.sort_by_key(|p| p.index);
@@ -461,10 +605,12 @@ fn split_ttl_statements(src: &str) -> Vec<String> {
     let mut in_angle = false;
     let mut in_comment = false;
     let mut prev_escape = false;
+    let mut bracket_depth = 0usize;
     for ch in src.chars() {
         if in_comment {
             if ch == '\n' {
                 in_comment = false;
+                cur.push(ch);
             }
             continue;
         }
@@ -480,10 +626,16 @@ fn split_ttl_statements(src: &str) -> Vec<String> {
                 in_angle = true;
             } else if ch == '>' {
                 in_angle = false;
+            } else if !in_angle {
+                if ch == '[' {
+                    bracket_depth += 1;
+                } else if ch == ']' && bracket_depth > 0 {
+                    bracket_depth -= 1;
+                }
             }
         }
         prev_escape = ch == '\\' && !prev_escape;
-        if !in_quote && !in_angle && ch == '.' {
+        if !in_quote && !in_angle && bracket_depth == 0 && ch == '.' {
             let trimmed = cur.trim();
             if !trimmed.is_empty() {
                 out.push(trimmed.to_string());
@@ -711,7 +863,9 @@ pub struct Lv2Stage {
     plugin_name: String,
     plugin_uri: String,
     audio_in_ports: Vec<u32>,
+    extra_audio_in_ports: Vec<u32>,
     audio_out_ports: Vec<u32>,
+    extra_audio_out_ports: Vec<u32>,
     control_ports: Vec<Lv2PortDesc>,
     control_values: Box<[f32]>,
     latency_slot: Option<usize>,
@@ -719,8 +873,10 @@ pub struct Lv2Stage {
     atom_out_bufs: Vec<Box<[u8; 4096]>>,
     scratch_l: Vec<f32>,
     scratch_r: Vec<f32>,
+    sidechain_zero: Vec<f32>,
     out_l: Vec<f32>,
     out_r: Vec<f32>,
+    discard_out: Vec<f32>,
 }
 
 unsafe impl Send for Lv2Stage {}
@@ -744,13 +900,15 @@ impl Lv2Stage {
                 .map_err(|e| format!("Missing lv2_descriptor symbol: {e}"))?;
 
             let mut desc: *const Lv2Descriptor = std::ptr::null();
+            let mut matched_exact = false;
             let mut resolved_uri = info.plugin_uri.clone();
-            for idx in 0..64 {
+            // Scan up to 1024 descriptors to support large multi-plugin packs (e.g. LSP Plugins ~150+ plugins)
+            for idx in 0..1024 {
                 let d = get_desc(idx);
                 if d.is_null() {
                     break;
                 }
-                if desc.is_null() {
+                if desc.is_null() && info.plugin_uri.is_empty() {
                     desc = d;
                 }
                 if !(*d).uri.is_null() {
@@ -758,12 +916,17 @@ impl Lv2Stage {
                     if info.plugin_uri.is_empty() || u == info.plugin_uri {
                         desc = d;
                         resolved_uri = u.into_owned();
+                        matched_exact = true;
                         break;
                     }
                 }
             }
-            if desc.is_null() {
-                return Err(format!("No matching LV2 descriptor in {}", info.binary_path.display()));
+            if desc.is_null() || (!info.plugin_uri.is_empty() && !matched_exact) {
+                return Err(format!(
+                    "No matching LV2 descriptor for URI '{}' in {}",
+                    info.plugin_uri,
+                    info.binary_path.display()
+                ));
             }
 
             let d = &*desc;
@@ -775,7 +938,9 @@ impl Lv2Stage {
                 .ok_or_else(|| "LV2 descriptor missing connect_port()".to_string())?;
 
             let mut audio_in_ports = Vec::new();
+            let mut extra_audio_in_ports = Vec::new();
             let mut audio_out_ports = Vec::new();
+            let mut extra_audio_out_ports = Vec::new();
             let mut control_ports = Vec::new();
             let mut control_vals = Vec::new();
             let mut latency_slot = None;
@@ -784,8 +949,20 @@ impl Lv2Stage {
 
             for p in &info.ports {
                 match p.kind {
-                    Lv2PortKind::AudioIn => audio_in_ports.push(p.index),
-                    Lv2PortKind::AudioOut => audio_out_ports.push(p.index),
+                    Lv2PortKind::AudioIn => {
+                        if p.is_optional_audio {
+                            extra_audio_in_ports.push(p.index);
+                        } else {
+                            audio_in_ports.push(p.index);
+                        }
+                    }
+                    Lv2PortKind::AudioOut => {
+                        if p.is_optional_audio {
+                            extra_audio_out_ports.push(p.index);
+                        } else {
+                            audio_out_ports.push(p.index);
+                        }
+                    }
                     Lv2PortKind::ControlIn | Lv2PortKind::ControlOut => {
                         let slot = control_vals.len();
                         control_vals.push(p.default);
@@ -799,8 +976,23 @@ impl Lv2Stage {
                 }
             }
 
+            if audio_in_ports.is_empty() && !extra_audio_in_ports.is_empty() {
+                audio_in_ports = std::mem::take(&mut extra_audio_in_ports);
+            }
+            if audio_out_ports.is_empty() && !extra_audio_out_ports.is_empty() {
+                audio_out_ports = std::mem::take(&mut extra_audio_out_ports);
+            }
+
             if audio_in_ports.is_empty() || audio_out_ports.is_empty() {
                 return Err(format!("LV2 plugin '{}' has no audio ports", info.name));
+            }
+
+            // Route any extra primary ports beyond stereo (e.g. mandatory sidechain/aux buses) to silent/discard buffers
+            if audio_in_ports.len() > 2 {
+                extra_audio_in_ports.extend(audio_in_ports.drain(2..));
+            }
+            if audio_out_ports.len() > 2 {
+                extra_audio_out_ports.extend(audio_out_ports.drain(2..));
             }
 
             let bundle_str = format!("{}/", bundle_path.to_string_lossy().trim_end_matches('/'));
@@ -878,7 +1070,9 @@ impl Lv2Stage {
                 plugin_name: info.name,
                 plugin_uri: resolved_uri,
                 audio_in_ports,
+                extra_audio_in_ports,
                 audio_out_ports,
+                extra_audio_out_ports,
                 control_ports,
                 control_values,
                 latency_slot,
@@ -886,8 +1080,10 @@ impl Lv2Stage {
                 atom_out_bufs,
                 scratch_l: vec![0.0; 2048],
                 scratch_r: vec![0.0; 2048],
+                sidechain_zero: vec![0.0; 2048],
                 out_l: vec![0.0; 2048],
                 out_r: vec![0.0; 2048],
+                discard_out: vec![0.0; 2048],
             };
             stage.set_intensity(intensity);
             Ok(stage)
@@ -996,42 +1192,66 @@ impl DspStage for Lv2Stage {
         if self.scratch_l.len() < n {
             self.scratch_l.resize(n, 0.0);
             self.scratch_r.resize(n, 0.0);
+            self.sidechain_zero.resize(n, 0.0);
             self.out_l.resize(n, 0.0);
             self.out_r.resize(n, 0.0);
+            self.discard_out.resize(n, 0.0);
         }
         self.scratch_l[..n].copy_from_slice(&left[..n]);
         self.scratch_r[..n].copy_from_slice(&right[..n]);
 
         unsafe {
-            // Reset atom output capacity before each run()
-            for buf in &mut self.atom_out_bufs {
-                let hdr = &mut *(buf.as_mut_ptr() as *mut Lv2AtomSequenceHeader);
-                hdr.size = (4096 - 8) as u32;
-                hdr.r#type = self._features.atom_sequence_urid;
-            }
             let d = &*self.desc;
             let (Some(connect_port), Some(run)) = (d.connect_port, d.run) else {
                 return;
             };
+            let reset_atoms = |bufs: &mut [Box<[u8; 4096]>], seq_urid: u32| {
+                for buf in bufs {
+                    let hdr = &mut *(buf.as_mut_ptr() as *mut Lv2AtomSequenceHeader);
+                    hdr.size = (4096 - 8) as u32;
+                    hdr.r#type = seq_urid;
+                }
+            };
             if self.handles.len() == 2 {
+                reset_atoms(&mut self.atom_out_bufs, self._features.atom_sequence_urid);
                 connect_port(self.handles[0], self.audio_in_ports[0], self.scratch_l.as_mut_ptr() as *mut c_void);
+                for &extra_in in &self.extra_audio_in_ports {
+                    connect_port(self.handles[0], extra_in, self.sidechain_zero.as_mut_ptr() as *mut c_void);
+                }
                 connect_port(self.handles[0], self.audio_out_ports[0], self.out_l.as_mut_ptr() as *mut c_void);
+                for &extra_out in &self.extra_audio_out_ports {
+                    connect_port(self.handles[0], extra_out, self.discard_out.as_mut_ptr() as *mut c_void);
+                }
                 run(self.handles[0], n as u32);
                 self.flush_worker(self.handles[0]);
 
+                reset_atoms(&mut self.atom_out_bufs, self._features.atom_sequence_urid);
                 connect_port(self.handles[1], self.audio_in_ports[0], self.scratch_r.as_mut_ptr() as *mut c_void);
+                for &extra_in in &self.extra_audio_in_ports {
+                    connect_port(self.handles[1], extra_in, self.sidechain_zero.as_mut_ptr() as *mut c_void);
+                }
                 connect_port(self.handles[1], self.audio_out_ports[0], self.out_r.as_mut_ptr() as *mut c_void);
+                for &extra_out in &self.extra_audio_out_ports {
+                    connect_port(self.handles[1], extra_out, self.discard_out.as_mut_ptr() as *mut c_void);
+                }
                 run(self.handles[1], n as u32);
                 self.flush_worker(self.handles[1]);
             } else {
+                reset_atoms(&mut self.atom_out_bufs, self._features.atom_sequence_urid);
                 let h = self.handles[0];
                 connect_port(h, self.audio_in_ports[0], self.scratch_l.as_mut_ptr() as *mut c_void);
                 if self.audio_in_ports.len() >= 2 {
                     connect_port(h, self.audio_in_ports[1], self.scratch_r.as_mut_ptr() as *mut c_void);
                 }
+                for &extra_in in &self.extra_audio_in_ports {
+                    connect_port(h, extra_in, self.sidechain_zero.as_mut_ptr() as *mut c_void);
+                }
                 connect_port(h, self.audio_out_ports[0], self.out_l.as_mut_ptr() as *mut c_void);
                 if self.audio_out_ports.len() >= 2 {
                     connect_port(h, self.audio_out_ports[1], self.out_r.as_mut_ptr() as *mut c_void);
+                }
+                for &extra_out in &self.extra_audio_out_ports {
+                    connect_port(h, extra_out, self.discard_out.as_mut_ptr() as *mut c_void);
                 }
                 run(h, n as u32);
                 self.flush_worker(h);
@@ -1162,5 +1382,152 @@ mod tests {
         st.process(&mut l, &mut r);
         assert!(l.iter().all(|x| x.is_finite()));
         assert!(r.iter().all(|x| x.is_finite()));
+    }
+
+    #[test]
+    fn parses_lsp_prefixed_multi_plugin_manifest_and_separates_optional_sidechain() {
+        let tmp = std::env::temp_dir().join(format!(
+            "wc_lv2_lsp_test_{}.lv2",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        fs::write(
+            tmp.join("manifest.ttl"),
+            r#"
+@prefix lv2:  <http://lv2plug.in/ns/lv2core#> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+@prefix plug: <http://lsp-plug.in/plugins/lv2/> .
+
+plug:autogain_mono
+    a lv2:Plugin, lv2:DynamicsPlugin ;
+    lv2:binary <lsp-plugins-lv2.so> ;
+    rdfs:seeAlso <autogain_mono.ttl> .
+
+plug:autogain_stereo
+    a lv2:Plugin, lv2:DynamicsPlugin ;
+    lv2:binary <lsp-plugins-lv2.so> ;
+    rdfs:seeAlso <autogain_stereo.ttl> .
+"#,
+        )
+        .unwrap();
+
+        fs::write(
+            tmp.join("autogain_mono.ttl"),
+            r#"
+@prefix doap: <http://usefulinc.com/ns/doap#> .
+@prefix lv2:  <http://lv2plug.in/ns/lv2core#> .
+@prefix plug: <http://lsp-plug.in/plugins/lv2/> .
+@prefix rdf:  <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+
+plug:autogain_mono
+    a lv2:DynamicsPlugin, lv2:Plugin ;
+    doap:name "LSP Autogain Mono" ;
+    lv2:port [
+        a lv2:InputPort, lv2:AudioPort ;
+        lv2:index 0 ;
+        lv2:symbol "in" ;
+        lv2:name "Input" ;
+    ] , [
+        a lv2:OutputPort, lv2:AudioPort ;
+        lv2:index 1 ;
+        lv2:symbol "out" ;
+        lv2:name "Output" ;
+    ] , [
+        a lv2:InputPort, lv2:AudioPort ;
+        lv2:index 2 ;
+        lv2:symbol "sc" ;
+        lv2:name "Sidechain input" ;
+        lv2:portProperty lv2:connectionOptional ;
+    ] , [
+        a lv2:InputPort, lv2:ControlPort ;
+        lv2:index 3 ;
+        lv2:symbol "enabled" ;
+        lv2:name "Enabled" ;
+        lv2:portProperty lv2:toggled ;
+        lv2:minimum 0 ;
+        lv2:maximum 1 ;
+        lv2:default 1 ;
+        lv2:scalePoint [ rdfs:label "Off" ; rdf:value 0 ] , [ rdfs:label "On" ; rdf:value 1 ] ;
+    ] .
+"#,
+        )
+        .unwrap();
+
+        fs::write(
+            tmp.join("autogain_stereo.ttl"),
+            r#"
+@prefix doap: <http://usefulinc.com/ns/doap#> .
+@prefix lv2:  <http://lv2plug.in/ns/lv2core#> .
+@prefix plug: <http://lsp-plug.in/plugins/lv2/> .
+
+plug:autogain_stereo
+    a lv2:DynamicsPlugin, lv2:Plugin ;
+    doap:name "LSP Autogain Stereo" ;
+    lv2:port [
+        a lv2:InputPort, lv2:AudioPort ;
+        lv2:index 0 ;
+        lv2:symbol "in_l" ;
+        lv2:name "Input L" ;
+    ] , [
+        a lv2:InputPort, lv2:AudioPort ;
+        lv2:index 1 ;
+        lv2:symbol "in_r" ;
+        lv2:name "Input R" ;
+    ] , [
+        a lv2:OutputPort, lv2:AudioPort ;
+        lv2:index 2 ;
+        lv2:symbol "out_l" ;
+        lv2:name "Output L" ;
+    ] , [
+        a lv2:OutputPort, lv2:AudioPort ;
+        lv2:index 3 ;
+        lv2:symbol "out_r" ;
+        lv2:name "Output R" ;
+    ] .
+"#,
+        )
+        .unwrap();
+
+        let mono = parse_lv2_bundle(&tmp, Some("http://lsp-plug.in/plugins/lv2/autogain_mono"))
+            .expect("parse autogain_mono");
+        assert_eq!(mono.plugin_uri, "http://lsp-plug.in/plugins/lv2/autogain_mono");
+        assert_eq!(mono.name, "LSP Autogain Mono");
+        let primary_in: Vec<_> = mono
+            .ports
+            .iter()
+            .filter(|p| matches!(p.kind, Lv2PortKind::AudioIn) && !p.is_optional_audio)
+            .collect();
+        let opt_in: Vec<_> = mono
+            .ports
+            .iter()
+            .filter(|p| matches!(p.kind, Lv2PortKind::AudioIn) && p.is_optional_audio)
+            .collect();
+        let primary_out: Vec<_> = mono
+            .ports
+            .iter()
+            .filter(|p| matches!(p.kind, Lv2PortKind::AudioOut) && !p.is_optional_audio)
+            .collect();
+        assert_eq!(primary_in.len(), 1);
+        assert_eq!(opt_in.len(), 1);
+        assert_eq!(opt_in[0].symbol, "sc");
+        assert_eq!(primary_out.len(), 1);
+        assert!(mono.ports.iter().any(|p| p.symbol == "enabled" && p.is_boolean));
+
+        let stereo = parse_lv2_bundle(&tmp, Some("http://lsp-plug.in/plugins/lv2/autogain_stereo"))
+            .expect("parse autogain_stereo");
+        assert_eq!(stereo.name, "LSP Autogain Stereo");
+        assert_eq!(
+            stereo.ports.iter().filter(|p| matches!(p.kind, Lv2PortKind::AudioIn)).count(),
+            2
+        );
+        assert_eq!(
+            stereo.ports.iter().filter(|p| matches!(p.kind, Lv2PortKind::AudioOut)).count(),
+            2
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

@@ -451,6 +451,18 @@ class IPCServer:
                     is_active = bool(chan_ext.get(effect_id, False))
                     globally_ext = dict(config_manager.get("external_plugin_enabled", {}))
                     is_global = bool(globally_ext.get(effect_id, True))
+                    try:
+                        from .plugins import plugin_scanner
+                        from .plugins.fx_chain import FXChainManager
+                        plugin_obj = plugin_scanner.get_plugin(effect_id)
+                        if plugin_obj is not None:
+                            is_global = FXChainManager.is_plugin_globally_enabled(
+                                plugin_obj,
+                                globally_enabled=globally_ext,
+                                active_channel_ids={effect_id} if is_active else set(),
+                            )
+                    except Exception:
+                        pass
                     is_enabled = is_active and is_global and master_enabled
                 res["channel_id"] = ch
                 res["effect_id"] = effect_id
@@ -488,19 +500,31 @@ class IPCServer:
             globally_ext = dict(config_manager.get("external_plugin_enabled", {}))
             available_ext = []
             try:
-                from .plugins import plugin_scanner, PluginFormat
-                for p in plugin_scanner.get_all_plugins():
-                    if (p.format == PluginFormat.LV2 and p.plugin_uri and 
-                            len(p.audio_input_ports) >= 2 and len(p.audio_output_ports) >= 2):
-                        is_global = bool(globally_ext.get(p.id, True))
-                        is_active = bool(chan_ext.get(p.id, False))
-                        available_ext.append({
-                            "id": p.id,
-                            "name": p.name,
-                            "category": p.category.value if hasattr(p.category, "value") else str(p.category),
-                            "enabled": is_active and is_global,
-                            "globally_enabled": is_global
-                        })
+                from .plugins import plugin_scanner
+                from .plugins.fx_chain import FXChainManager
+                all_plugins = plugin_scanner.get_all_plugins()
+                hostable = [p for p in all_plugins if FXChainManager.is_plugin_hostable(p)]
+                active_ch_ids = FXChainManager.get_active_channel_external_plugin_ids()
+                hide_dups = bool(config_manager.get("hide_duplicate_plugin_formats", True))
+                deduped, _ = FXChainManager.deduplicate_external_plugins(
+                    hostable, keep_ids=active_ch_ids, hide_duplicates=hide_dups
+                )
+                bundle_counts = FXChainManager.get_bundle_plugin_counts(all_plugins)
+                for p in sorted(deduped, key=lambda item: (item.format.value, item.name.lower())):
+                    is_global = FXChainManager.is_plugin_globally_enabled(
+                        p,
+                        globally_enabled=globally_ext,
+                        bundle_counts=bundle_counts,
+                        active_channel_ids=active_ch_ids,
+                    )
+                    is_active = bool(chan_ext.get(p.id, False))
+                    available_ext.append({
+                        "id": p.id,
+                        "name": p.name,
+                        "category": p.category.value if hasattr(p.category, "value") else str(p.category),
+                        "enabled": is_active and is_global,
+                        "globally_enabled": is_global
+                    })
             except Exception as e:
                 log.warning(f"Error fetching hostable external plugins: {e}")
 

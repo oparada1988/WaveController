@@ -160,6 +160,308 @@ class NativeDSPHostTests(unittest.TestCase):
             self.assertTrue(res["ok"], res.get("error"))
             self.assertEqual(res["latency_samples"], 480)
 
+    def test_lv2_scanner_parses_lsp_prefixed_multi_plugin_bundle_and_nested_dirs(self):
+        import tempfile
+        from wavecontroller.engine.plugins.scanner import PluginScanner
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            nested_lv2 = Path(tmpdir) / "lv2" / "lsp-plugins.lv2"
+            nested_lv2.mkdir(parents=True)
+            (nested_lv2 / "manifest.ttl").write_text(
+                """
+@prefix lv2:  <http://lv2plug.in/ns/lv2core#> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+@prefix plug: <http://lsp-plug.in/plugins/lv2/> .
+
+plug:autogain_mono
+    a lv2:Plugin, lv2:DynamicsPlugin ;
+    lv2:binary <lsp-plugins-lv2.so> ;
+    rdfs:seeAlso <autogain_mono.ttl> .
+
+plug:autogain_stereo
+    a lv2:Plugin, lv2:DynamicsPlugin ;
+    lv2:binary <lsp-plugins-lv2.so> ;
+    rdfs:seeAlso <autogain_stereo.ttl> .
+""",
+                encoding="utf-8",
+            )
+            (nested_lv2 / "autogain_mono.ttl").write_text(
+                """
+@prefix doap: <http://usefulinc.com/ns/doap#> .
+@prefix lv2:  <http://lv2plug.in/ns/lv2core#> .
+@prefix plug: <http://lsp-plug.in/plugins/lv2/> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+
+plug:autogain_mono
+    a lv2:DynamicsPlugin, lv2:Plugin ;
+    doap:name "LSP Autogain Mono" ;
+    lv2:port [
+        a lv2:InputPort, lv2:AudioPort ;
+        lv2:index 0 ;
+        lv2:symbol "in" ;
+        lv2:name "Input" ;
+    ] , [
+        a lv2:OutputPort, lv2:AudioPort ;
+        lv2:index 1 ;
+        lv2:symbol "out" ;
+        lv2:name "Output" ;
+    ] , [
+        a lv2:InputPort, lv2:AudioPort ;
+        lv2:index 2 ;
+        lv2:symbol "sc" ;
+        lv2:name "Sidechain input" ;
+        lv2:portProperty lv2:connectionOptional ;
+    ] , [
+        a lv2:InputPort, lv2:ControlPort ;
+        lv2:index 3 ;
+        lv2:symbol "target" ;
+        lv2:name "Target loudness" ;
+        lv2:minimum -36.0 ;
+        lv2:maximum 0.0 ;
+        lv2:default -18.0 ;
+        lv2:scalePoint [ rdfs:label "-18 LUFS" ; rdf:value -18.0 ] ;
+    ] .
+""",
+                encoding="utf-8",
+            )
+            (nested_lv2 / "autogain_stereo.ttl").write_text(
+                """
+@prefix doap: <http://usefulinc.com/ns/doap#> .
+@prefix lv2:  <http://lv2plug.in/ns/lv2core#> .
+@prefix plug: <http://lsp-plug.in/plugins/lv2/> .
+
+plug:autogain_stereo
+    a lv2:DynamicsPlugin, lv2:Plugin ;
+    doap:name "LSP Autogain Stereo" ;
+    lv2:port [
+        a lv2:InputPort, lv2:AudioPort ;
+        lv2:index 0 ;
+        lv2:symbol "in_l" ;
+        lv2:name "Input L" ;
+    ] , [
+        a lv2:InputPort, lv2:AudioPort ;
+        lv2:index 1 ;
+        lv2:symbol "in_r" ;
+        lv2:name "Input R" ;
+    ] , [
+        a lv2:OutputPort, lv2:AudioPort ;
+        lv2:index 2 ;
+        lv2:symbol "out_l" ;
+        lv2:name "Output L" ;
+    ] , [
+        a lv2:OutputPort, lv2:AudioPort ;
+        lv2:index 3 ;
+        lv2:symbol "out_r" ;
+        lv2:name "Output R" ;
+    ] .
+""",
+                encoding="utf-8",
+            )
+
+            scanner = PluginScanner()
+            found = scanner._scan_lv2_directory(tmpdir)
+            self.assertEqual(len(found), 2)
+            by_uri = {p.plugin_uri: p for p in found}
+            mono = by_uri["http://lsp-plug.in/plugins/lv2/autogain_mono"]
+            stereo = by_uri["http://lsp-plug.in/plugins/lv2/autogain_stereo"]
+
+            self.assertEqual(mono.name, "LSP Autogain Mono")
+            self.assertEqual(mono.vendor, "LSP Plugins")
+            self.assertEqual(mono.audio_input_ports, ["in"])
+            self.assertEqual(mono.audio_output_ports, ["out"])
+            self.assertTrue(any(param.id == "target" and param.default_value == -18.0 for param in mono.parameters))
+
+            self.assertEqual(stereo.name, "LSP Autogain Stereo")
+            self.assertEqual(stereo.audio_input_ports, ["in_l", "in_r"])
+            self.assertEqual(stereo.audio_output_ports, ["out_l", "out_r"])
+
+    def test_multi_format_archive_root_narrows_to_lv2_but_preserves_mixed_folders(self):
+        import tempfile
+        from wavecontroller.engine.plugins.scanner import PluginScanner
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir) / "lsp-plugins-1.2.37-Linux-x86_64"
+            lv2_bundle = root / "LV2" / "lsp-plugins.lv2"
+            vst3_bundle = root / "VST3" / "lsp-plugins.vst3" / "Contents" / "x86_64-linux"
+            lv2_bundle.mkdir(parents=True)
+            vst3_bundle.mkdir(parents=True)
+            (lv2_bundle / "manifest.ttl").write_text("", encoding="utf-8")
+            (vst3_bundle / "lsp-plugins.so").write_bytes(b"")
+
+            scanner = PluginScanner.__new__(PluginScanner)
+            resolved, note = scanner.normalize_custom_scan_path(str(root))
+            self.assertEqual(resolved, str(root / "LV2"))
+            self.assertIsNotNone(note)
+
+            installable = scanner._find_installable_bundles(str(root))
+            self.assertEqual(len(installable), 1)
+            self.assertEqual(installable[0][0], str(lv2_bundle))
+
+            # Adding a unique VST3 plugin not covered by LV2 turns it into a mixed library
+            unique_vst3 = root / "VST3" / "UniqueEffect.vst3" / "Contents" / "x86_64-linux"
+            unique_vst3.mkdir(parents=True)
+            (unique_vst3 / "UniqueEffect.so").write_bytes(b"")
+            resolved_mixed, note_mixed = scanner.normalize_custom_scan_path(str(root))
+            self.assertEqual(resolved_mixed, str(root))
+            self.assertIsNone(note_mixed)
+
+    def test_lv2_disambiguation_appends_mono_stereo_for_duplicate_titles(self):
+        from wavecontroller.engine.plugins.models import AudioPlugin, PluginCategory, PluginFormat
+        from wavecontroller.engine.plugins.scanner import PluginScanner
+
+        mono = AudioPlugin(
+            id="lv2.rnnoise_mono",
+            name="RNNoise suppression for voice",
+            format=PluginFormat.LV2,
+            category=PluginCategory.NOISE_REDUCTION,
+            path="/home/test/.lv2/rnnoise_mono.lv2",
+            plugin_uri="https://example.org/rnnoise#mono",
+            audio_input_ports=["in"],
+            audio_output_ports=["out"],
+        )
+        stereo = AudioPlugin(
+            id="lv2.rnnoise_stereo",
+            name="RNNoise suppression for voice",
+            format=PluginFormat.LV2,
+            category=PluginCategory.NOISE_REDUCTION,
+            path="/home/test/.lv2/rnnoise_stereo.lv2",
+            plugin_uri="https://example.org/rnnoise#stereo",
+            audio_input_ports=["in_l", "in_r"],
+            audio_output_ports=["out_l", "out_r"],
+        )
+        discovered = {mono.id: mono, stereo.id: stereo}
+        PluginScanner._disambiguate_lv2_names(discovered)
+        self.assertEqual(mono.name, "RNNoise suppression for voice (Mono)")
+        self.assertEqual(stereo.name, "RNNoise suppression for voice (Stereo)")
+
+    def test_cross_format_dedup_multibus_filter_and_large_pack_defaults(self):
+        from wavecontroller.engine.plugins.fx_chain import FXChainManager
+        from wavecontroller.engine.plugins.models import AudioPlugin, PluginCategory, PluginFormat
+
+        # Multi-bus LV2 (>2 in or >2 out) is filtered out; mono/stereo/mono->stereo pass
+        mono_lv2 = AudioPlugin(
+            id="lv2.autogain_mono",
+            name="LSP Autogain Mono",
+            format=PluginFormat.LV2,
+            category=PluginCategory.UTILITY,
+            path="/opt/lsp-plugins.lv2",
+            plugin_uri="http://lsp-plug.in/plugins/lv2/autogain_mono",
+            audio_input_ports=["in"],
+            audio_output_ports=["out"],
+        )
+        multibus_lv2 = AudioPlugin(
+            id="lv2.mixer_x16",
+            name="LSP Mixer x16 Stereo",
+            format=PluginFormat.LV2,
+            category=PluginCategory.UTILITY,
+            path="/opt/lsp-plugins.lv2",
+            plugin_uri="http://lsp-plug.in/plugins/lv2/mixer_x16_stereo",
+            audio_input_ports=[f"in_{i}" for i in range(34)],
+            audio_output_ports=["out_l", "out_r"],
+        )
+        with mock.patch("wavecontroller.engine.plugins.fx_chain.find_dsp_host_binary", return_value="/bin/true"):
+            self.assertTrue(FXChainManager.is_plugin_hostable(mono_lv2))
+            self.assertFalse(FXChainManager.is_plugin_hostable(multibus_lv2))
+
+            # Cross-format dedup prefers LV2 over VST3 while preserving VST3-only and active keep_ids
+            df_lv2 = AudioPlugin(
+                id="lv2.dragonfly_hall",
+                name="Dragonfly Hall Reverb",
+                format=PluginFormat.LV2,
+                category=PluginCategory.SPATIAL,
+                path="/home/test/.lv2/DragonflyHallReverb.lv2",
+                plugin_uri="https://example.org/df/hall",
+                audio_input_ports=["in_l", "in_r"],
+                audio_output_ports=["out_l", "out_r"],
+            )
+            df_vst3 = AudioPlugin(
+                id="vst3.dragonflyhallreverb",
+                name="DragonflyHallReverb",
+                format=PluginFormat.VST3,
+                category=PluginCategory.SPATIAL,
+                path="/home/test/.vst3/DragonflyHallReverb.vst3",
+            )
+            rn_mono = AudioPlugin(
+                id="lv2.rnnoise_mono",
+                name="RNNoise suppression for voice (Mono)",
+                format=PluginFormat.LV2,
+                category=PluginCategory.NOISE_REDUCTION,
+                path="/home/test/.lv2/rnnoise_mono.lv2",
+                plugin_uri="https://example.org/rnnoise#mono",
+                audio_input_ports=["in"],
+                audio_output_ports=["out"],
+            )
+            rn_vst3 = AudioPlugin(
+                id="vst3.rnnoise",
+                name="rnnoise",
+                format=PluginFormat.VST3,
+                category=PluginCategory.NOISE_REDUCTION,
+                path="/home/test/.vst3/rnnoise.vst3",
+            )
+            lsp_vst3 = AudioPlugin(
+                id="vst3.lsp-plugins",
+                name="lsp-plugins",
+                format=PluginFormat.VST3,
+                category=PluginCategory.OTHER,
+                path="/opt/VST3/lsp-plugins.vst3",
+            )
+            vst3_only = AudioPlugin(
+                id="vst3.valhalla",
+                name="Valhalla Supermassive",
+                format=PluginFormat.VST3,
+                category=PluginCategory.SPATIAL,
+                path="/home/test/.vst3/ValhallaSupermassive.vst3",
+            )
+
+            all_items = [df_vst3, df_lv2, rn_vst3, rn_mono, lsp_vst3, mono_lv2, vst3_only]
+            deduped, hidden = FXChainManager.deduplicate_external_plugins(all_items)
+            deduped_ids = {p.id for p in deduped}
+            self.assertEqual(hidden, 3)
+            self.assertEqual(deduped_ids, {"lv2.dragonfly_hall", "lv2.rnnoise_mono", "lv2.autogain_mono", "vst3.valhalla"})
+
+            # Active channel plugin is preserved even if a higher-priority format exists
+            deduped_keep, hidden_keep = FXChainManager.deduplicate_external_plugins(
+                all_items, keep_ids={"vst3.dragonflyhallreverb"}
+            )
+            self.assertEqual(hidden_keep, 2)
+            self.assertIn("vst3.dragonflyhallreverb", {p.id for p in deduped_keep})
+
+            # Large pack (>8 plugins in one bundle) defaults OFF unless explicitly enabled or active
+            pack = [
+                AudioPlugin(
+                    id=f"lv2.pack_{i}",
+                    name=f"Pack Plugin {i}",
+                    format=PluginFormat.LV2,
+                    category=PluginCategory.UTILITY,
+                    path="/opt/big-pack.lv2",
+                    plugin_uri=f"http://example.org/pack/{i}",
+                    audio_input_ports=["in"],
+                    audio_output_ports=["out"],
+                )
+                for i in range(10)
+            ]
+            counts = FXChainManager.get_bundle_plugin_counts(pack + [df_lv2])
+            self.assertTrue(
+                FXChainManager.is_plugin_globally_enabled(
+                    df_lv2, globally_enabled={}, bundle_counts=counts, active_channel_ids=set()
+                )
+            )
+            self.assertFalse(
+                FXChainManager.is_plugin_globally_enabled(
+                    pack[0], globally_enabled={}, bundle_counts=counts, active_channel_ids=set()
+                )
+            )
+            self.assertTrue(
+                FXChainManager.is_plugin_globally_enabled(
+                    pack[0], globally_enabled={"lv2.pack_0": True}, bundle_counts=counts, active_channel_ids=set()
+                )
+            )
+            self.assertTrue(
+                FXChainManager.is_plugin_globally_enabled(
+                    pack[1], globally_enabled={}, bundle_counts=counts, active_channel_ids={"lv2.pack_1"}
+                )
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
