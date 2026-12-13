@@ -1,0 +1,32 @@
+name: Build Updater Package
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Create ZIP and SHA256
+        run: |
+          mkdir -p output
+          REPO_NAME="${GITHUB_REPOSITORY#*/}"
+          git archive --format=zip --prefix="${REPO_NAME}-main/" --output=output/source.zip HEAD
+          sha256sum output/source.zip | cut -d " " -f 1 > output/source.zip.sha256
+
+      - name: Publish to dist branch
+        uses: peaceiris/actions-gh-pages@v4
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          publish_branch: dist
+          publish_dir: ./output
+          force_orphan: true

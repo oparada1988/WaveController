@@ -1562,9 +1562,19 @@ class AudioFlowCanvas(Gtk.DrawingArea):
                     mix_id = target_node.node_id.replace("mix_", "")
                     log.info(f"[AudioFlow] Routing Channel {ch_id} to Mix {mix_id}")
                     if hasattr(self.view, "pipewire_mgr") and self.view.pipewire_mgr:
-                        self.view.pipewire_mgr.set_channel_mix_enabled(ch_id, mix_id, True)
+                        pw_mgr = self.view.pipewire_mgr
+                        pw_mgr.set_channel_mix_enabled(ch_id, mix_id, True)
                         self.view._notify_topology_changed()
-                        self._update_status(f"Linked {src_port.node.label} to {target_node.label}")
+                        cell_st = pw_mgr.get_channel_state(ch_id, mix_id) if hasattr(pw_mgr, "get_channel_state") else {}
+                        master_st = pw_mgr.get_channel_master_state(ch_id) if hasattr(pw_mgr, "get_channel_master_state") else {}
+                        if bool(cell_st.get("muted", False)) or bool(master_st.get("muted", False)):
+                            msg = f"Linked {src_port.node.label} to {target_node.label} (muted — unmute to pass audio)"
+                            self._update_status(msg)
+                            root_win = self.get_root()
+                            if root_win is not None and hasattr(root_win, "add_toast"):
+                                root_win.add_toast(msg)
+                        else:
+                            self._update_status(f"Linked {src_port.node.label} to {target_node.label}")
 
                 # Mix -> Output routing
                 elif src_port.node.stage == "mix" and target_node.stage == "output":

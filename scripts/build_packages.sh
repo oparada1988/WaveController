@@ -62,7 +62,32 @@ if [ "${BUILD_DEB}" = true ]; then
         exit 1
     fi
 
-    PKG_NAME="wavecontroller_${VERSION}_all"
+    # Resolve optional prebuilt native Rust sidecars (staged by CI or local release build)
+    PW_CTRL_BIN=""
+    DSP_HOST_BIN=""
+    for cand in \
+        "${REPO_DIR}/packaging/prebuilt/wavecontroller-pw-control" \
+        "${REPO_DIR}/native/pw-control/target/release/wavecontroller-pw-control"; do
+        if [ -x "${cand}" ]; then
+            PW_CTRL_BIN="${cand}"
+            break
+        fi
+    done
+    for cand in \
+        "${REPO_DIR}/packaging/prebuilt/wavecontroller-dsp-host" \
+        "${REPO_DIR}/native/dsp-host/target/release/wavecontroller-dsp-host"; do
+        if [ -x "${cand}" ]; then
+            DSP_HOST_BIN="${cand}"
+            break
+        fi
+    done
+
+    DEB_ARCH="all"
+    if [ -n "${PW_CTRL_BIN}" ] || [ -n "${DSP_HOST_BIN}" ]; then
+        DEB_ARCH="$(dpkg --print-architecture 2>/dev/null || echo amd64)"
+    fi
+
+    PKG_NAME="wavecontroller_${VERSION}_${DEB_ARCH}"
     STAGE_DIR="${REPO_DIR}/build/deb/${PKG_NAME}"
     rm -rf "${STAGE_DIR}"
     mkdir -p "${STAGE_DIR}"
@@ -70,6 +95,7 @@ if [ "${BUILD_DEB}" = true ]; then
     # Standard FHS tree
     mkdir -p "${STAGE_DIR}/DEBIAN"
     mkdir -p "${STAGE_DIR}/usr/bin"
+    mkdir -p "${STAGE_DIR}/usr/lib/wavecontroller"
     mkdir -p "${STAGE_DIR}/usr/share/wavecontroller"
     mkdir -p "${STAGE_DIR}/usr/share/applications"
     mkdir -p "${STAGE_DIR}/usr/share/icons/hicolor/512x512/apps"
@@ -83,7 +109,9 @@ if [ "${BUILD_DEB}" = true ]; then
     mkdir -p "${STAGE_DIR}/usr/lib/ladspa"
 
     # Control files
-    sed "s/^Version: .*/Version: ${VERSION}/" "${REPO_DIR}/packaging/debian/control" > "${STAGE_DIR}/DEBIAN/control"
+    sed -e "s/^Version: .*/Version: ${VERSION}/" \
+        -e "s/^Architecture: .*/Architecture: ${DEB_ARCH}/" \
+        "${REPO_DIR}/packaging/debian/control" > "${STAGE_DIR}/DEBIAN/control"
     cp "${REPO_DIR}/packaging/debian/postinst" "${STAGE_DIR}/DEBIAN/postinst"
     cp "${REPO_DIR}/packaging/debian/postrm" "${STAGE_DIR}/DEBIAN/postrm"
     chmod 0755 "${STAGE_DIR}/DEBIAN/postinst" "${STAGE_DIR}/DEBIAN/postrm"
@@ -96,6 +124,19 @@ if [ "${BUILD_DEB}" = true ]; then
         "${REPO_DIR}/assets" \
         "${REPO_DIR}/data" \
         "${STAGE_DIR}/usr/share/wavecontroller/"
+    if [ -f "${REPO_DIR}/version" ]; then
+        install -m 0644 "${REPO_DIR}/version" "${STAGE_DIR}/usr/share/wavecontroller/version"
+    fi
+
+    # Native Rust sidecars (wavecontroller-pw-control & wavecontroller-dsp-host)
+    if [ -n "${PW_CTRL_BIN}" ]; then
+        install -m 0755 "${PW_CTRL_BIN}" "${STAGE_DIR}/usr/lib/wavecontroller/wavecontroller-pw-control"
+        echo -e "${GREEN}[OK] Bundled native sidecar: wavecontroller-pw-control${NC}"
+    fi
+    if [ -n "${DSP_HOST_BIN}" ]; then
+        install -m 0755 "${DSP_HOST_BIN}" "${STAGE_DIR}/usr/lib/wavecontroller/wavecontroller-dsp-host"
+        echo -e "${GREEN}[OK] Bundled native sidecar: wavecontroller-dsp-host${NC}"
+    fi
 
     # Executable Launcher Wrapper
     cat << 'EOF' > "${STAGE_DIR}/usr/bin/wavecontroller"
@@ -157,15 +198,33 @@ if [ "${BUILD_RPM}" = true ]; then
     rm -rf "${RPM_TOPDIR}"
     mkdir -p "${RPM_TOPDIR}"/{BUILD,RPMS,SOURCES,SPECS,SRPMS}
 
-    # Prepare tarball
-    SOURCE_TAR="${RPM_TOPDIR}/SOURCES/wavecontroller-${VERSION}.tar.gz"
-    tar -czf "${SOURCE_TAR}" \
-        --transform "s,^\.,wavecontroller-${VERSION}," \
+    # Stage source tree (excluding giant Cargo target/ dirs while bundling prebuilt native binaries)
+    RPM_SRC_STAGE="${RPM_TOPDIR}/STAGE/wavecontroller-${VERSION}"
+    rm -rf "${RPM_SRC_STAGE}"
+    mkdir -p "${RPM_SRC_STAGE}"
+    rsync -a \
         --exclude '.git' \
         --exclude 'build' \
         --exclude 'dist' \
         --exclude '__pycache__' \
-        -C "${REPO_DIR}" .
+        --exclude 'native/pw-control/target' \
+        --exclude 'native/dsp-host/target' \
+        "${REPO_DIR}/" "${RPM_SRC_STAGE}/"
+
+    mkdir -p "${RPM_SRC_STAGE}/packaging/prebuilt"
+    for spec_pair in \
+        "wavecontroller-pw-control:${REPO_DIR}/native/pw-control/target/release/wavecontroller-pw-control" \
+        "wavecontroller-dsp-host:${REPO_DIR}/native/dsp-host/target/release/wavecontroller-dsp-host"; do
+        bname="${spec_pair%%:*}"
+        bpath="${spec_pair#*:}"
+        if [ ! -x "${RPM_SRC_STAGE}/packaging/prebuilt/${bname}" ] && [ -x "${bpath}" ]; then
+            install -m 0755 "${bpath}" "${RPM_SRC_STAGE}/packaging/prebuilt/${bname}"
+        fi
+    done
+
+    # Prepare tarball
+    SOURCE_TAR="${RPM_TOPDIR}/SOURCES/wavecontroller-${VERSION}.tar.gz"
+    tar -czf "${SOURCE_TAR}" -C "${RPM_TOPDIR}/STAGE" "wavecontroller-${VERSION}"
 
     # Prepare spec file
     SPEC_FILE="${RPM_TOPDIR}/SPECS/wavecontroller.spec"

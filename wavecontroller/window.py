@@ -12,6 +12,7 @@ from .views.settings_view import SettingsView
 from .views.setup_wizard import SetupWizardDialog
 from .views.compact_mixer import CompactMixerWindow
 from .views.shortcuts_dialog import ShortcutsManager
+from .views.updater_dialog import check_for_update_on_startup
 from .engine.config_manager import config_manager
 from .engine.profile_manager import profile_manager as default_profile_manager
 from .utils.logger import get_logger
@@ -196,7 +197,9 @@ class WaveMainWindow(Adw.ApplicationWindow):
         main_box.append(self.stack)
 
         toolbar_view.set_content(main_box)
-        self.set_content(toolbar_view)
+        self.toast_overlay = Adw.ToastOverlay()
+        self.toast_overlay.set_child(toolbar_view)
+        self.set_content(self.toast_overlay)
 
         # Populate dynamic device views and sidebar list
         self._rebuild_device_views()
@@ -211,6 +214,9 @@ class WaveMainWindow(Adw.ApplicationWindow):
 
         # Check for untracked connected devices (such as Wave XLR) on launch
         GLib.timeout_add(800, self._check_initial_untracked_devices)
+
+        # Silent startup update check (non-blocking, matches Ballista updater UX)
+        GLib.timeout_add(1600, self._check_for_updates_on_startup)
 
         # Register desktop keyboard accelerators
         self._setup_keyboard_shortcuts()
@@ -1179,6 +1185,23 @@ class WaveMainWindow(Adw.ApplicationWindow):
 
         dialog.connect("response", _on_response)
         dialog.present()
+
+    def add_toast(self, message: str):
+        """Displays a brief Libadwaita toast notification over the main window."""
+        if hasattr(self, "toast_overlay") and self.toast_overlay is not None:
+            self.toast_overlay.add_toast(Adw.Toast.new(message))
+
+    def _check_for_updates_on_startup(self) -> bool:
+        if not self.get_visible():
+            return False
+        fake_override = bool(os.environ.get("WAVECONTROLLER_FAKE_VERSION", "").strip())
+        if not fake_override:
+            if not config_manager.get("first_run_completed", False):
+                return False
+            if not config_manager.get("auto_update_check", True):
+                return False
+        check_for_update_on_startup(self)
+        return False
 
     def _check_first_run_setup(self):
         first_run_done = config_manager.get("first_run_completed", False)

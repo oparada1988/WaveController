@@ -1,5 +1,5 @@
 Name:           wavecontroller
-Version:        0.1.0.0
+Version:        0.1.0.1
 Release:        1%{?dist}
 Summary:        Elgato Wave Link & Advanced Multi-Track Virtual Mixer for Linux
 License:        GPL-3.0-or-later
@@ -39,6 +39,7 @@ rotary dial synchronization, and studio audio profiles.
 %install
 rm -rf %{buildroot}
 mkdir -p %{buildroot}%{_bindir}
+mkdir -p %{buildroot}%{_prefix}/lib/wavecontroller
 mkdir -p %{buildroot}%{_datadir}/wavecontroller
 mkdir -p %{buildroot}%{_datadir}/applications
 mkdir -p %{buildroot}%{_datadir}/icons/hicolor/512x512/apps
@@ -63,6 +64,18 @@ install -m 0755 scripts/wavecontroller_hw_init.py %{buildroot}%{_bindir}/wavecon
 
 # Core application files
 cp -r main.py requirements.txt wavecontroller assets data %{buildroot}%{_datadir}/wavecontroller/
+if [ -f version ]; then
+    install -m 0644 version %{buildroot}%{_datadir}/wavecontroller/version
+fi
+
+# Optional prebuilt native Rust sidecars
+: > native_bins.list
+for native_bin in wavecontroller-pw-control wavecontroller-dsp-host; do
+    if [ -x "packaging/prebuilt/${native_bin}" ]; then
+        install -m 0755 "packaging/prebuilt/${native_bin}" "%{buildroot}%{_prefix}/lib/wavecontroller/${native_bin}"
+        echo "%{_prefix}/lib/wavecontroller/${native_bin}" >> native_bins.list
+    fi
+done
 
 # Bundled LADSPA plugins
 if [ -d wavecontroller/assets/plugins ]; then
@@ -120,9 +133,10 @@ if [ $1 -eq 0 ]; then
     update-desktop-database &>/dev/null || :
 fi
 
-%files
+%files -f native_bins.list
 %{_bindir}/wavecontroller
 %{_bindir}/wavecontroller-hw-init
+%dir %{_prefix}/lib/wavecontroller
 %{_datadir}/wavecontroller
 %{_datadir}/applications/com.oparada.WaveController.desktop
 %{_datadir}/icons/hicolor/*/apps/*
@@ -135,6 +149,9 @@ fi
 %{_prefix}/lib/ladspa/*.so
 
 %changelog
+* Sun Dec 13 2026 Oscar Parada <oparada1988@gmail.com> - 0.1.0.1-1
+- Release v0.1.0.1: Enclosed 4-stage Ballista-style self-updater, user-routed virtual sink protection, Focusrite/Pro-Audio AUX0/AUX1 port linking, serialized per-channel FX reloads with DSP fallback banner, Audio Flow muted-link feedback, smart Elgato startup guard, and prebuilt x86_64 native sidecar delivery
+
 * Mon Dec 07 2026 Oscar Parada <oparada1988@gmail.com> - 0.1.0.0-1
 - Release v0.1.0.0 (Beta 1): Native Rust libpipewire control-plane daemon, native Rust RT DSP insert host (DeepFilterNet 3 + LV2/VST3/CLAP/LADSPA with crash-isolated auto-bypass & latency reporting), expanded Elgato Wave USB backends, Named Studio Profiles, and Sidechain Audio Ducking
 

@@ -269,6 +269,9 @@ install_core_files() {
             "${REPO_DIR}/assets" \
             "${REPO_DIR}/data" \
             "${INSTALL_DIR}/"
+        if [ -f "${REPO_DIR}/version" ]; then
+            cp "${REPO_DIR}/version" "${INSTALL_DIR}/version"
+        fi
 
         # Install bundled core audio DSP plugins to ~/.ladspa
         mkdir -p "${HOME}/.ladspa"
@@ -277,6 +280,8 @@ install_core_files() {
         fi
 
         # Build & install native Rust libpipewire control plane sidecar (optional, falls back to pw-* CLI)
+        local need_prebuilt_pw=false
+        local need_prebuilt_dsp=false
         if [ -f "${REPO_DIR}/native/pw-control/build.sh" ]; then
             local pw_bin_src="${REPO_DIR}/native/pw-control/target/release/wavecontroller-pw-control"
             if command -v cargo &>/dev/null && command -v pkg-config &>/dev/null && pkg-config --exists libpipewire-0.3 2>/dev/null; then
@@ -286,14 +291,15 @@ install_core_files() {
                     install -m 0755 "${pw_bin_src}" "${INSTALL_DIR}/bin/wavecontroller-pw-control"
                     echo -e "${GREEN}[OK] Native libpipewire daemon installed to ${INSTALL_DIR}/bin/wavecontroller-pw-control.${NC}"
                 else
-                    echo -e "${YELLOW}[WARN] Native libpipewire daemon build failed; falling back to pw-cli/pw-link/pw-mon.${NC}"
+                    echo -e "${YELLOW}[WARN] Native libpipewire daemon build failed; checking prebuilt release binary...${NC}"
+                    need_prebuilt_pw=true
                 fi
             elif [ -x "${pw_bin_src}" ]; then
                 mkdir -p "${INSTALL_DIR}/bin"
                 install -m 0755 "${pw_bin_src}" "${INSTALL_DIR}/bin/wavecontroller-pw-control"
                 echo -e "${GREEN}[OK] Prebuilt native libpipewire daemon installed to ${INSTALL_DIR}/bin/wavecontroller-pw-control.${NC}"
             else
-                echo -e "${YELLOW}[INFO] Rust/libpipewire-0.3-dev not found; using standard pw-cli/pw-link/pw-mon control plane.${NC}"
+                need_prebuilt_pw=true
             fi
         fi
 
@@ -307,15 +313,57 @@ install_core_files() {
                     install -m 0755 "${dsp_bin_src}" "${INSTALL_DIR}/bin/wavecontroller-dsp-host"
                     echo -e "${GREEN}[OK] Native DSP insert host installed to ${INSTALL_DIR}/bin/wavecontroller-dsp-host.${NC}"
                 else
-                    echo -e "${YELLOW}[WARN] Native DSP insert host build failed; falling back to PipeWire filter-chain.${NC}"
+                    echo -e "${YELLOW}[WARN] Native DSP insert host build failed; checking prebuilt release binary...${NC}"
+                    need_prebuilt_dsp=true
                 fi
             elif [ -x "${dsp_bin_src}" ]; then
                 mkdir -p "${INSTALL_DIR}/bin"
                 install -m 0755 "${dsp_bin_src}" "${INSTALL_DIR}/bin/wavecontroller-dsp-host"
                 echo -e "${GREEN}[OK] Prebuilt native DSP insert host installed to ${INSTALL_DIR}/bin/wavecontroller-dsp-host.${NC}"
             else
-                echo -e "${YELLOW}[INFO] Rust/libpipewire-0.3-dev not found; using PipeWire filter-chain DSP fallback.${NC}"
+                need_prebuilt_dsp=true
             fi
+        fi
+
+        # Fallback: download SHA256-verified prebuilt x86_64 native sidecars from GitHub Releases
+        if { [ "${need_prebuilt_pw}" = true ] || [ "${need_prebuilt_dsp}" = true ]; } && [ "$(uname -m)" = "x86_64" ] && command -v curl &>/dev/null && command -v tar &>/dev/null; then
+            echo -e "${BLUE}Rust/libpipewire-0.3-dev not detected; attempting to download prebuilt native sidecars...${NC}"
+            local prebuilt_tmp=""
+            prebuilt_tmp="$(mktemp -d)"
+            local bundle_url="https://github.com/oparada1988/WaveController/releases/latest/download/wavecontroller-native-linux-x86_64.tar.gz"
+            local sha_url="${bundle_url}.sha256"
+            if curl -fsSL --max-time 60 -o "${prebuilt_tmp}/native.tar.gz" "${bundle_url}" 2>/dev/null \
+                && curl -fsSL --max-time 20 -o "${prebuilt_tmp}/native.tar.gz.sha256" "${sha_url}" 2>/dev/null; then
+                local expected_sha=""
+                local actual_sha=""
+                expected_sha="$(awk '{print tolower($1)}' "${prebuilt_tmp}/native.tar.gz.sha256" 2>/dev/null || true)"
+                actual_sha="$(sha256sum "${prebuilt_tmp}/native.tar.gz" | awk '{print tolower($1)}' 2>/dev/null || true)"
+                if [ -n "${expected_sha}" ] && [ "${expected_sha}" = "${actual_sha}" ]; then
+                    if tar -xzf "${prebuilt_tmp}/native.tar.gz" -C "${prebuilt_tmp}" 2>/dev/null; then
+                        mkdir -p "${INSTALL_DIR}/bin"
+                        if [ "${need_prebuilt_pw}" = true ] && [ -f "${prebuilt_tmp}/wavecontroller-pw-control" ]; then
+                            install -m 0755 "${prebuilt_tmp}/wavecontroller-pw-control" "${INSTALL_DIR}/bin/wavecontroller-pw-control"
+                            need_prebuilt_pw=false
+                            echo -e "${GREEN}[OK] Downloaded prebuilt wavecontroller-pw-control.${NC}"
+                        fi
+                        if [ "${need_prebuilt_dsp}" = true ] && [ -f "${prebuilt_tmp}/wavecontroller-dsp-host" ]; then
+                            install -m 0755 "${prebuilt_tmp}/wavecontroller-dsp-host" "${INSTALL_DIR}/bin/wavecontroller-dsp-host"
+                            need_prebuilt_dsp=false
+                            echo -e "${GREEN}[OK] Downloaded prebuilt wavecontroller-dsp-host.${NC}"
+                        fi
+                    fi
+                else
+                    echo -e "${YELLOW}[WARN] Prebuilt native sidecar checksum mismatch; skipping download.${NC}"
+                fi
+            fi
+            rm -rf "${prebuilt_tmp}"
+        fi
+
+        if [ "${need_prebuilt_pw}" = true ]; then
+            echo -e "${YELLOW}[INFO] wavecontroller-pw-control unavailable; using standard pw-cli/pw-link/pw-mon control plane.${NC}"
+        fi
+        if [ "${need_prebuilt_dsp}" = true ]; then
+            echo -e "${YELLOW}[INFO] wavecontroller-dsp-host unavailable; using legacy PipeWire filter-chain DSP fallback.${NC}"
         fi
     else
         echo -e "${RED}[ERROR] Repository source directory not found.${NC}"

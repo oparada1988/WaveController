@@ -1,0 +1,1371 @@
+"""
+WaveController Enclosed Self-Updater Engine.
+
+Mirrors Ballista's 4-stage update pipeline while respecting WaveController's
+Python + optional Rust sidecars + WirePlumber + systemd user service layout:
+  1. Lightweight remote version check (raw.githubusercontent.com, zero API limits)
+  2. Streaming download of `dist/source.zip` with strict SHA256 verification
+  3. 100% user-space, passwordless atomic install into `~/.local/share/wavecontroller`
+     (+ incremental cached Cargo rebuild of optional `wavecontroller-pw-control` &
+      `wavecontroller-dsp-host` sidecars when `cargo` + `libpipewire-0.3` exist)
+  4. Detached restart handoff via `systemd-run --user --no-block --collect`
+     (with `setsid` fallback) after clean PipeWire shutdown
+"""
+
+from __future__ import annotations
+
+import filecmp
+import hashlib
+import json
+import os
+import platform
+import re
+import shutil
+import stat
+import subprocess
+import tarfile
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.request
+import zipfile
+from dataclasses import dataclass
+from enum import Enum
+from pathlib import Path
+from typing import Callable, Optional
+
+from .. import __version__
+from ..utils.logger import get_log_dir_path, get_logger
+
+log = get_logger("Updater")
+
+APP_ID = "com.oparada.WaveController"
+DEFAULT_REPO = "oparada1988/WaveController"
+SERVICE_NAME = "wavecontroller.service"
+USER_AGENT = "WaveController-Updater"
+
+
+class InstallMode(str, Enum):
+    USER_INSTALL = "user_install"
+    SYSTEM_PACKAGE = "system_package"
+    DEV_CHECKOUT = "dev_checkout"
+
+
+class ManualCheckKind(str, Enum):
+    UPDATE_AVAILABLE = "update_available"
+    UP_TO_DATE = "up_to_date"
+    ERROR = "error"
+
+
+@dataclass(frozen=True)
+class ManualCheckStatus:
+    kind: ManualCheckKind
+    value: str
+
+
+@dataclass(frozen=True)
+class UpdateResult:
+    installed_bin: Path
+    remote_version: str
+    wireplumber_changed: bool = False
+    system_files_changed: bool = False
+    sidecars_built: tuple[str, ...] = ()
+
+
+# ---------------------------------------------------------------------------
+# Path & Environment Helpers
+# ---------------------------------------------------------------------------
+
+def home_dir() -> Path:
+    return Path(os.path.expanduser("~"))
+
+
+def user_data_dir() -> Path:
+    xdg = os.environ.get("XDG_DATA_HOME", "").strip()
+    return Path(xdg) if xdg else home_dir() / ".local" / "share"
+
+
+def user_config_dir() -> Path:
+    xdg = os.environ.get("XDG_CONFIG_HOME", "").strip()
+    return Path(xdg) if xdg else home_dir() / ".config"
+
+
+def user_cache_dir() -> Path:
+    xdg = os.environ.get("XDG_CACHE_HOME", "").strip()
+    return Path(xdg) if xdg else home_dir() / ".cache"
+
+
+def default_install_dir() -> Path:
+    return user_data_dir() / "wavecontroller"
+
+
+def default_installed_binary_path() -> Path:
+    return home_dir() / ".local" / "bin" / "wavecontroller"
+
+
+def updater_log_path() -> Path:
+    log_dir = Path(get_log_dir_path())
+    log_dir.mkdir(parents=True, exist_ok=True)
+    return log_dir / "updater.log"
+
+
+def augmented_path_env() -> str:
+    """Guarantees `$HOME/.cargo/bin` and `$HOME/.local/bin` are on PATH."""
+    cargo_bin = str(home_dir() / ".cargo" / "bin")
+    local_bin = str(home_dir() / ".local" / "bin")
+    current = os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin")
+    existing = current.split(":") if current else []
+    prefix = [p for p in (cargo_bin, local_bin) if p not in existing]
+    parts = prefix + ([current] if current else [])
+    return ":".join(parts)
+
+
+def find_cargo_binary() -> Optional[Path]:
+    home_cargo = home_dir() / ".cargo" / "bin" / "cargo"
+    if home_cargo.is_file():
+        return home_cargo
+    for entry in augmented_path_env().split(":"):
+        if not entry:
+            continue
+        candidate = Path(entry) / "cargo"
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return candidate
+    return None
+
+
+def has_libpipewire_dev(path_env: str) -> bool:
+    env = dict(os.environ)
+    env["PATH"] = path_env
+    # Mirror native/*/build.sh: inject GCC builtin include dir so bindgen finds stddef.h/stdarg.h
+    if not env.get("BINDGEN_EXTRA_CLANG_ARGS") and shutil.which("gcc"):
+        try:
+            gcc_inc = subprocess.check_output(
+                ["gcc", "-print-file-name=include"],
+                stdin=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                timeout=5,
+            ).strip()
+            if gcc_inc and os.path.isdir(gcc_inc):
+                env["BINDGEN_EXTRA_CLANG_ARGS"] = f"-isystem {gcc_inc}"
+        except Exception:
+            pass
+    try:
+        res = subprocess.run(
+            ["pkg-config", "--exists", "libpipewire-0.3"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            env=env,
+            timeout=10,
+            check=False,
+        )
+        return res.returncode == 0
+    except Exception:
+        return False
+
+
+# ---------------------------------------------------------------------------
+# Install Mode, Repo & Version Logic
+# ---------------------------------------------------------------------------
+
+def detect_install_mode(module_file: Optional[str | Path] = None) -> InstallMode:
+    """
+    Classifies how WaveController was installed:
+      - SYSTEM_PACKAGE: `/usr/share/wavecontroller` (`.deb` / `.rpm`)
+      - USER_INSTALL:   `~/.local/share/wavecontroller` (`install.sh` / updater)
+      - DEV_CHECKOUT:   git repository working tree or other custom path
+    """
+    resolved = Path(os.path.realpath(str(module_file or __file__)))
+    resolved_str = str(resolved)
+
+    if (
+        resolved_str.startswith("/usr/share/wavecontroller/")
+        or resolved_str.startswith("/usr/lib/")
+        or resolved_str.startswith("/opt/wavecontroller/")
+    ):
+        return InstallMode.SYSTEM_PACKAGE
+
+    user_install_root = Path(os.path.realpath(str(default_install_dir())))
+    try:
+        resolved.relative_to(user_install_root)
+        return InstallMode.USER_INSTALL
+    except ValueError:
+        pass
+
+    return InstallMode.DEV_CHECKOUT
+
+
+def resolve_repo() -> str:
+    env_repo = os.environ.get("WAVECONTROLLER_UPDATE_REPO", "").strip()
+    if env_repo:
+        return env_repo
+
+    candidates = [
+        default_install_dir() / "repo",
+        Path(__file__).resolve().parents[2] / "repo",
+    ]
+    for path in candidates:
+        try:
+            if path.is_file():
+                val = path.read_text(encoding="utf-8").strip()
+                if val:
+                    return val
+        except OSError:
+            pass
+
+    return DEFAULT_REPO
+
+
+def resolve_local_version() -> str:
+    fake = os.environ.get("WAVECONTROLLER_FAKE_VERSION", "").strip()
+    if fake:
+        return fake
+    return __version__
+
+
+def parse_version_parts(raw: str) -> Optional[tuple[int, ...]]:
+    """Parses dotted numeric version strings (e.g. `0.1.0.0`, `v0.2.4`) into int tuples."""
+    if not isinstance(raw, str):
+        return None
+    trimmed = raw.strip().lstrip("vV")
+    if not trimmed:
+        return None
+    core = re.split(r"[-+]", trimmed, maxsplit=1)[0]
+    if not core:
+        return None
+    parts = []
+    for seg in core.split("."):
+        if not seg.isdigit():
+            return None
+        parts.append(int(seg))
+    return tuple(parts) if parts else None
+
+
+def is_newer_version(remote: str, local: str) -> bool:
+    """
+    Returns True strictly when `remote` is a newer version than `local`.
+    Supports both 3-part SemVer and WaveController's 4-part `public.beta.alpha.pre-alpha`.
+    Equal, older, empty, or malformed versions always return False.
+    """
+    r_parts = parse_version_parts(remote)
+    l_parts = parse_version_parts(local)
+    if r_parts is None or l_parts is None:
+        return False
+
+    length = max(len(r_parts), len(l_parts))
+    for idx in range(length):
+        rv = r_parts[idx] if idx < len(r_parts) else 0
+        lv = l_parts[idx] if idx < len(l_parts) else 0
+        if rv != lv:
+            return rv > lv
+    return False
+
+
+def changelog_web_url(repo: str) -> str:
+    return f"https://github.com/{repo}/blob/main/CHANGELOG.md"
+
+
+def releases_web_url(repo: str) -> str:
+    return f"https://github.com/{repo}/releases"
+
+
+def fetch_remote_version(repo: str, timeout: float = 12.0) -> str:
+    """
+    Fetches the latest version from `raw.githubusercontent.com/{repo}/refs/heads/main/version`.
+    Falls back cleanly to parsing `__version__` in `wavecontroller/__init__.py` if `version`
+    has not been published on `main` yet.
+    """
+    version_url = f"https://raw.githubusercontent.com/{repo}/refs/heads/main/version"
+    try:
+        req = urllib.request.Request(version_url, headers={"User-Agent": USER_AGENT})
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            ver = resp.read().decode("utf-8", errors="replace").strip()
+            if ver and parse_version_parts(ver) is not None:
+                return ver
+    except urllib.error.HTTPError as e:
+        if e.code != 404:
+            raise RuntimeError("Unable to reach GitHub update server.") from e
+    except Exception as e:
+        raise RuntimeError("Unable to reach GitHub update server.") from e
+
+    # Graceful fallback for repositories before root `version` file exists on main
+    init_url = f"https://raw.githubusercontent.com/{repo}/refs/heads/main/wavecontroller/__init__.py"
+    try:
+        req = urllib.request.Request(init_url, headers={"User-Agent": USER_AGENT})
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            text = resp.read().decode("utf-8", errors="replace")
+    except Exception as e:
+        raise RuntimeError("Unable to reach GitHub update server.") from e
+
+    match = re.search(r'__version__\s*=\s*["\']([^"\']+)["\']', text)
+    if not match:
+        raise RuntimeError("Update server returned an empty version.")
+    ver = match.group(1).strip()
+    if parse_version_parts(ver) is None:
+        raise RuntimeError("Update server returned an invalid version.")
+    return ver
+
+
+# ---------------------------------------------------------------------------
+# Logger & Verification Primitives
+# ---------------------------------------------------------------------------
+
+class UpdaterLogger:
+    """Dedicated per-run updater log writer (`~/.config/WaveController/logs/updater.log`)."""
+
+    def __init__(self, path: Optional[Path] = None):
+        self.path = path or updater_log_path()
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._fp = None
+        try:
+            self._fp = open(self.path, "w", encoding="utf-8")
+        except OSError:
+            self._fp = None
+
+    def line(self, msg: str) -> None:
+        clean = str(msg).rstrip("\r\n")
+        if self._fp is not None:
+            try:
+                self._fp.write(f"{clean}\n")
+                self._fp.flush()
+            except OSError:
+                pass
+
+    def close(self) -> None:
+        if self._fp is not None:
+            try:
+                self._fp.close()
+            except OSError:
+                pass
+            self._fp = None
+
+
+def compute_file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as fp:
+        while True:
+            chunk = fp.read(65536)
+            if not chunk:
+                break
+            digest.update(chunk)
+    return digest.hexdigest().lower()
+
+
+def parse_sha256_text(raw: str) -> Optional[str]:
+    token = raw.strip().split()[0].lower() if raw and raw.strip() else ""
+    if len(token) == 64 and all(c in "0123456789abcdef" for c in token):
+        return token
+    return None
+
+
+def verify_file_sha256(file_path: Path, expected_sha_text: str) -> bool:
+    expected = parse_sha256_text(expected_sha_text)
+    if not expected:
+        return False
+    actual = compute_file_sha256(file_path)
+    return actual == expected
+
+
+def extract_zip_safely(zip_path: Path, extract_dir: Path) -> Path:
+    """Extracts a zip archive while defending against Zip Slip path traversal."""
+    extract_dir.mkdir(parents=True, exist_ok=True)
+    target_root = extract_dir.resolve()
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        for member in zf.infolist():
+            dest_path = (target_root / member.filename).resolve()
+            if target_root != dest_path and target_root not in dest_path.parents:
+                raise RuntimeError("Update archive contains unsafe file paths.")
+        zf.extractall(target_root)
+    return find_extracted_root(target_root)
+
+
+def find_extracted_root(extract_dir: Path) -> Path:
+    entries = list(extract_dir.iterdir())
+    if len(entries) == 1 and entries[0].is_dir():
+        return entries[0]
+    return extract_dir
+
+
+def extract_tar_safely(tar_path: Path, extract_dir: Path) -> Path:
+    """Extracts a tar.gz archive while blocking path traversal and unsafe links."""
+    extract_dir.mkdir(parents=True, exist_ok=True)
+    target_root = extract_dir.resolve()
+    with tarfile.open(tar_path, "r:*") as tf:
+        for member in tf.getmembers():
+            if member.issym() or member.islnk():
+                raise RuntimeError("Native sidecar archive contains disallowed links.")
+            dest_path = (target_root / member.name).resolve()
+            if target_root != dest_path and target_root not in dest_path.parents:
+                raise RuntimeError("Native sidecar archive contains unsafe file paths.")
+        tf.extractall(target_root)
+    return target_root
+
+
+def prebuilt_sidecar_release_urls(repo: str, remote_version: str) -> list[tuple[str, str]]:
+    """Returns candidate `(tarball_url, sha256_url)` pairs for x86_64 prebuilt sidecars."""
+    clean_ver = remote_version.strip().lstrip("vV")
+    asset = "wavecontroller-native-linux-x86_64.tar.gz"
+    urls = []
+    if clean_ver:
+        base = f"https://github.com/{repo}/releases/download/v{clean_ver}/{asset}"
+        urls.append((base, f"{base}.sha256"))
+    latest = f"https://github.com/{repo}/releases/latest/download/{asset}"
+    urls.append((latest, f"{latest}.sha256"))
+    return urls
+
+
+def download_prebuilt_sidecars(
+    repo: str,
+    remote_version: str,
+    dest_dir: Path,
+    needed_binaries: tuple[str, ...],
+    on_install_progress: Callable[[float], None],
+    ulog: UpdaterLogger,
+) -> dict[str, Path]:
+    """
+    Best-effort download of SHA256-verified prebuilt x86_64 native sidecars
+    (`wavecontroller-pw-control`, `wavecontroller-dsp-host`) from GitHub Releases
+    when local Rust/libpipewire-0.3-dev are unavailable. Always non-fatal.
+    """
+    if not needed_binaries:
+        return {}
+    arch = platform.machine().lower()
+    if arch not in ("x86_64", "amd64"):
+        ulog.line(
+            f"[WaveController Updater] Skipping prebuilt x86_64 sidecars on architecture '{arch}'."
+        )
+        return {}
+
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    for tar_url, sha_url in prebuilt_sidecar_release_urls(repo, remote_version):
+        tar_path = dest_dir / "native-sidecars.tar.gz"
+        try:
+            remote_sha = _fetch_remote_sha256(sha_url, timeout=15.0)
+            req = urllib.request.Request(tar_url, headers={"User-Agent": USER_AGENT})
+            with urllib.request.urlopen(req, timeout=90.0) as resp:
+                expected = resp.headers.get("Content-Length")
+                total_len = int(expected.strip()) if expected and expected.strip().isdigit() else 0
+                read_bytes = 0
+                with open(tar_path, "wb") as fp:
+                    while True:
+                        chunk = resp.read(65536)
+                        if not chunk:
+                            break
+                        fp.write(chunk)
+                        read_bytes += len(chunk)
+                        if total_len > 0:
+                            on_install_progress(0.30 + 0.44 * min(1.0, read_bytes / total_len))
+            if compute_file_sha256(tar_path) != remote_sha:
+                ulog.line(
+                    f"[WaveController Updater] WARN: Prebuilt sidecar SHA256 mismatch for {tar_url}; skipping."
+                )
+                tar_path.unlink(missing_ok=True)
+                continue
+
+            out_dir = dest_dir / "extracted"
+            extract_tar_safely(tar_path, out_dir)
+            found: dict[str, Path] = {}
+            for name in needed_binaries:
+                cand = out_dir / name
+                if cand.is_file():
+                    found[name] = cand
+            if found:
+                ulog.line(
+                    f"[WaveController Updater] Downloaded & verified prebuilt sidecars: {', '.join(found.keys())}"
+                )
+                return found
+        except Exception as e:
+            ulog.line(
+                f"[WaveController Updater] Prebuilt sidecars not available at {tar_url} ({e})."
+            )
+            tar_path.unlink(missing_ok=True)
+    return {}
+
+
+# ---------------------------------------------------------------------------
+# Background Update Pipeline (Download -> SHA256 -> Optional Sidecars -> Install)
+# ---------------------------------------------------------------------------
+
+def _download_with_progress(
+    url: str,
+    dest: Path,
+    on_progress: Callable[[float], None],
+    ulog: UpdaterLogger,
+    timeout: float = 300.0,
+) -> int:
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            content_length_hdr = resp.headers.get("Content-Length")
+            expected_bytes = (
+                int(content_length_hdr.strip())
+                if content_length_hdr and content_length_hdr.strip().isdigit()
+                else 0
+            )
+            ulog.line(
+                f"[WaveController Updater] Downloading {url} (expected_bytes={expected_bytes or 'unknown'})"
+            )
+            total_read = 0
+            fallback_pct = 0.08
+            with open(dest, "wb") as out_fp:
+                while True:
+                    chunk = resp.read(65536)
+                    if not chunk:
+                        break
+                    out_fp.write(chunk)
+                    total_read += len(chunk)
+                    if expected_bytes > 0:
+                        pct = 0.04 + 0.84 * min(1.0, total_read / expected_bytes)
+                    else:
+                        fallback_pct += (0.86 - fallback_pct) * 0.04
+                        pct = fallback_pct
+                    on_progress(pct)
+            return total_read
+    except Exception as e:
+        ulog.line(f"[WaveController Updater] Download error: {e}")
+        raise RuntimeError("Failed to download update package from GitHub.") from e
+
+
+def _fetch_remote_sha256(url: str, timeout: float = 20.0) -> str:
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+    except Exception as e:
+        raise RuntimeError("Could not verify update integrity (SHA256 fetch failed).") from e
+
+    parsed = parse_sha256_text(raw)
+    if not parsed:
+        raise RuntimeError("Could not verify update integrity (invalid SHA256 hash).")
+    return parsed
+
+
+def _copy_tree_excluding(src: Path, dst: Path, exclude_names: set[str]) -> None:
+    dst.mkdir(parents=True, exist_ok=True)
+    for entry in src.iterdir():
+        if entry.name in exclude_names:
+            continue
+        target = dst / entry.name
+        if entry.is_symlink():
+            if target.exists() or target.is_symlink():
+                target.unlink()
+            os.symlink(os.readlink(entry), target)
+        elif entry.is_dir():
+            _copy_tree_excluding(entry, target, exclude_names)
+        else:
+            shutil.copy2(entry, target)
+
+
+def _sync_source_cache(src: Path, cache_dir: Path, ulog: UpdaterLogger) -> None:
+    """Syncs extracted source into `~/.cache/wavecontroller/updater-src` preserving Cargo `target/`."""
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    rsync = shutil.which("rsync")
+    if rsync:
+        res = subprocess.run(
+            [
+                rsync,
+                "-a",
+                "--delete",
+                "--exclude=target",
+                "--exclude=.git",
+                "--exclude=__pycache__",
+                f"{src}/",
+                f"{cache_dir}/",
+            ],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+            check=False,
+        )
+        if res.returncode == 0:
+            return
+        ulog.line(
+            f"[WaveController Updater] rsync exited with {res.returncode}; falling back to Python sync."
+        )
+
+    # Pure-Python fallback preserving native/*/target
+    for item in list(cache_dir.iterdir()):
+        if item.name in {".git", "target"}:
+            continue
+        if item.name == "native" and item.is_dir():
+            for crate_dir in list(item.iterdir()):
+                if not crate_dir.is_dir():
+                    crate_dir.unlink(missing_ok=True)
+                    continue
+                for sub in list(crate_dir.iterdir()):
+                    if sub.name == "target":
+                        continue
+                    if sub.is_dir() and not sub.is_symlink():
+                        shutil.rmtree(sub, ignore_errors=True)
+                    else:
+                        sub.unlink(missing_ok=True)
+        elif item.is_dir() and not item.is_symlink():
+            shutil.rmtree(item, ignore_errors=True)
+        else:
+            item.unlink(missing_ok=True)
+
+    _copy_tree_excluding(src, cache_dir, {"target", ".git", "__pycache__"})
+
+
+def _build_optional_rust_sidecar(
+    crate_dir: Path,
+    binary_name: str,
+    cargo_bin: Path,
+    path_env: str,
+    progress_start: float,
+    progress_end: float,
+    on_install_progress: Callable[[float], None],
+    ulog: UpdaterLogger,
+) -> Optional[Path]:
+    """
+    Compiles an optional WaveController Rust sidecar (`wavecontroller-pw-control` or
+    `wavecontroller-dsp-host`). Returns built binary path on success, or None on failure
+    (never aborts the overall Python update).
+    """
+    if not (crate_dir / "Cargo.toml").is_file():
+        return None
+
+    warm_cache = (crate_dir / "target" / "release" / "deps").is_dir()
+    ulog.line(
+        f"[WaveController Updater] Building optional native sidecar {binary_name} "
+        f"(warm_cache={warm_cache})..."
+    )
+
+    env = dict(os.environ)
+    env["PATH"] = path_env
+    # Mirror native/*/build.sh: inject GCC builtin include dir so bindgen finds stddef.h/stdarg.h
+    if not env.get("BINDGEN_EXTRA_CLANG_ARGS") and shutil.which("gcc"):
+        try:
+            gcc_inc = subprocess.check_output(
+                ["gcc", "-print-file-name=include"],
+                stdin=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                timeout=5,
+            ).strip()
+            if gcc_inc and os.path.isdir(gcc_inc):
+                env["BINDGEN_EXTRA_CLANG_ARGS"] = f"-isystem {gcc_inc}"
+        except Exception:
+            pass
+
+    try:
+        proc = subprocess.Popen(
+            [str(cargo_bin), "build", "--release", "--message-format=json-render-diagnostics"],
+            cwd=str(crate_dir),
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            bufsize=1,
+        )
+    except Exception as e:
+        ulog.line(f"[WaveController Updater] Failed to spawn cargo for {binary_name}: {e}")
+        return None
+
+    stderr_lines: list[str] = []
+
+    def _drain_stderr():
+        if proc.stderr is None:
+            return
+        for line in proc.stderr:
+            stderr_lines.append(line.rstrip("\r\n"))
+
+    stderr_thread = threading.Thread(target=_drain_stderr, daemon=True)
+    stderr_thread.start()
+
+    compiled_fresh = 0
+    total_artifacts = 0
+    estimated_total = 10.0 if warm_cache else 95.0
+    span = max(0.01, progress_end - progress_start)
+
+    if proc.stdout is not None:
+        for line in proc.stdout:
+            try:
+                val = json.loads(line)
+            except Exception:
+                continue
+            reason = val.get("reason", "")
+            if reason == "compiler-artifact":
+                total_artifacts += 1
+                if not val.get("fresh", False):
+                    compiled_fresh += 1
+                count = max(1, compiled_fresh) if warm_cache else total_artifacts
+                ratio = min(0.98, count / estimated_total)
+                on_install_progress(progress_start + span * ratio)
+            elif reason == "build-finished":
+                on_install_progress(progress_end)
+
+    returncode = proc.wait()
+    stderr_thread.join(timeout=5.0)
+    for err_line in stderr_lines:
+        ulog.line(err_line)
+
+    built_bin = crate_dir / "target" / "release" / binary_name
+    if returncode != 0 or not built_bin.is_file():
+        ulog.line(
+            f"[WaveController Updater] WARN: Optional sidecar {binary_name} build failed "
+            f"(exit={returncode}); keeping existing binary/fallback."
+        )
+        return None
+
+    ulog.line(
+        f"[WaveController Updater] Built {binary_name} successfully "
+        f"(artifacts={total_artifacts}, compiled={compiled_fresh})."
+    )
+    return built_bin
+
+
+def _atomic_copy_file(src: Path, dst: Path, mode: Optional[int] = None) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    pid = os.getpid()
+    tmp = dst.parent / f".{dst.name}.new.{pid}"
+    try:
+        shutil.copy2(src, tmp)
+        if mode is not None:
+            os.chmod(tmp, mode)
+        os.replace(tmp, dst)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def _atomic_write_text(dst: Path, content: str, mode: int = 0o644) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    pid = os.getpid()
+    tmp = dst.parent / f".{dst.name}.new.{pid}"
+    try:
+        tmp.write_text(content, encoding="utf-8")
+        os.chmod(tmp, mode)
+        os.replace(tmp, dst)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def _atomic_swap_dir(src: Path, dst: Path, exclude_names: set[str]) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    pid = os.getpid()
+    new_dir = dst.parent / f".{dst.name}.new.{pid}"
+    old_dir = dst.parent / f".{dst.name}.old.{pid}"
+    shutil.rmtree(new_dir, ignore_errors=True)
+    shutil.rmtree(old_dir, ignore_errors=True)
+
+    _copy_tree_excluding(src, new_dir, exclude_names)
+    had_old = dst.exists()
+    if had_old:
+        os.replace(dst, old_dir)
+    try:
+        os.replace(new_dir, dst)
+    except Exception:
+        if had_old and old_dir.exists():
+            try:
+                os.replace(old_dir, dst)
+            except OSError:
+                pass
+        shutil.rmtree(new_dir, ignore_errors=True)
+        raise
+    finally:
+        shutil.rmtree(old_dir, ignore_errors=True)
+
+
+def _check_system_files_changed(source_root: Path) -> bool:
+    """
+    Read-only check comparing root-owned system boot/udev/WirePlumber files
+    against the new release so we can display a subtle hint without ever calling sudo.
+    """
+    pairs = [
+        (source_root / "data" / "99-elgato-wave.rules", Path("/etc/udev/rules.d/99-elgato-wave.rules")),
+        (source_root / "scripts" / "wavecontroller_hw_init.py", Path("/usr/local/bin/wavecontroller-hw-init")),
+        (source_root / "data" / "wavecontroller-boot.service", Path("/etc/systemd/system/wavecontroller-boot.service")),
+        (
+            source_root / "data" / "51-wavecontroller-wave-xlr.conf",
+            Path("/etc/wireplumber/wireplumber.conf.d/51-wavecontroller-wave-xlr.conf"),
+        ),
+    ]
+    for src, dst in pairs:
+        if src.is_file() and dst.is_file():
+            try:
+                if not filecmp.cmp(str(src), str(dst), shallow=False):
+                    return True
+            except OSError:
+                pass
+    return False
+
+
+def _install_desktop_icons(install_dir: Path, data_home: Path, ulog: UpdaterLogger) -> None:
+    hicolor = data_home / "icons" / "hicolor"
+    # Clean legacy scalable app icon paths (matching install.sh)
+    for legacy in (
+        hicolor / "scalable" / "apps" / "com.oparada.WaveController.svg",
+        hicolor / "scalable" / "apps" / "WaveController.svg",
+    ):
+        legacy.unlink(missing_ok=True)
+
+    icons_src_dir = install_dir / "assets" / "icons"
+    if not icons_src_dir.is_dir():
+        return
+
+    src_png = icons_src_dir / "com.oparada.WaveController.png"
+    if not src_png.is_file():
+        src_png = icons_src_dir / "WaveController.png"
+
+    if src_png.is_file():
+        pil_image = None
+        try:
+            from PIL import Image
+            pil_image = Image.open(src_png)
+        except Exception:
+            pil_image = None
+
+        for res in (48, 64, 128, 256, 512):
+            res_dir = hicolor / f"{res}x{res}" / "apps"
+            res_dir.mkdir(parents=True, exist_ok=True)
+            for name in ("com.oparada.WaveController.png", "WaveController.png"):
+                dst_png = res_dir / name
+                if pil_image is not None:
+                    try:
+                        resized = pil_image.resize((res, res), Image.Resampling.LANCZOS)
+                        resized.save(dst_png)
+                        continue
+                    except Exception:
+                        pass
+                shutil.copy2(src_png, dst_png)
+
+    subdirs = [
+        hicolor / "scalable" / "apps",
+        hicolor / "symbolic" / "apps",
+        hicolor / "scalable" / "status",
+        hicolor / "symbolic" / "status",
+        hicolor / "scalable" / "panel",
+        hicolor / "22x22" / "status",
+    ]
+    for d in subdirs:
+        d.mkdir(parents=True, exist_ok=True)
+
+    for sym_file in icons_src_dir.glob("*-symbolic.svg"):
+        for target_dir in (
+            hicolor / "scalable" / "apps",
+            hicolor / "symbolic" / "apps",
+            hicolor / "scalable" / "status",
+            hicolor / "symbolic" / "status",
+        ):
+            shutil.copy2(sym_file, target_dir / sym_file.name)
+
+    for svg_file in icons_src_dir.glob("*.svg"):
+        if svg_file.name not in ("WaveController.svg", "com.oparada.WaveController.svg"):
+            shutil.copy2(svg_file, hicolor / "scalable" / "apps" / svg_file.name)
+
+    for tray_file in icons_src_dir.glob("*tray*"):
+        if tray_file.is_file():
+            for target_dir in (
+                hicolor / "scalable" / "status",
+                hicolor / "symbolic" / "status",
+                hicolor / "scalable" / "panel",
+                hicolor / "22x22" / "status",
+            ):
+                try:
+                    shutil.copy2(tray_file, target_dir / tray_file.name)
+                except OSError:
+                    pass
+
+    for cmd in (
+        ["gtk-update-icon-cache", "-f", "-t", str(hicolor)],
+        ["kbuildsycoca6", "--noincremental"],
+    ):
+        if shutil.which(cmd[0]):
+            try:
+                subprocess.run(
+                    cmd,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=15,
+                    check=False,
+                )
+            except Exception as e:
+                ulog.line(f"[WaveController Updater] Non-fatal icon cache warning: {e}")
+
+
+def install_user_artifacts(
+    source_root: Path,
+    built_sidecars: dict[str, Path],
+    remote_version: str,
+    on_install_progress: Callable[[float], None],
+    ulog: UpdaterLogger,
+) -> UpdateResult:
+    """
+    Atomically installs WaveController user-space artifacts without requiring sudo.
+    Preserves `~/.config/WaveController/` completely untouched.
+    """
+    home = home_dir()
+    data_home = user_data_dir()
+    config_home = user_config_dir()
+    install_dir = default_install_dir()
+    bin_dir = home / ".local" / "bin"
+    apps_dir = data_home / "applications"
+    ladspa_dir = home / ".ladspa"
+    wp_conf_dir = config_home / "wireplumber" / "wireplumber.conf.d"
+    wp_scripts_dir = data_home / "wireplumber" / "scripts" / "linking"
+    systemd_user_dir = config_home / "systemd" / "user"
+
+    install_dir.mkdir(parents=True, exist_ok=True)
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    apps_dir.mkdir(parents=True, exist_ok=True)
+    ladspa_dir.mkdir(parents=True, exist_ok=True)
+
+    # 1. Atomically swap core application directories (preserving bin/ and user config)
+    ulog.line(f"[WaveController Updater] Installing application files -> {install_dir}")
+    for dirname in ("wavecontroller", "assets", "data"):
+        src_dir = source_root / dirname
+        if src_dir.is_dir():
+            _atomic_swap_dir(src_dir, install_dir / dirname, {"__pycache__"})
+
+    for filename in ("main.py", "requirements.txt"):
+        src_file = source_root / filename
+        if src_file.is_file():
+            _atomic_copy_file(src_file, install_dir / filename)
+
+    _atomic_write_text(install_dir / "version", f"{remote_version}\n", mode=0o644)
+    on_install_progress(0.84)
+
+    # 2. Install bundled LADSPA .so plugins (non-destructive)
+    bundled_plugins = source_root / "wavecontroller" / "assets" / "plugins"
+    if bundled_plugins.is_dir():
+        for so_file in bundled_plugins.glob("*.so"):
+            dst_so = ladspa_dir / so_file.name
+            if not dst_so.exists():
+                try:
+                    _atomic_copy_file(so_file, dst_so)
+                except OSError as e:
+                    ulog.line(f"[WaveController Updater] Note: skipped LADSPA plugin {so_file.name}: {e}")
+
+    # 3. Atomically install any rebuilt native Rust sidecars
+    installed_sidecars: list[str] = []
+    if built_sidecars:
+        sidecar_bin_dir = install_dir / "bin"
+        sidecar_bin_dir.mkdir(parents=True, exist_ok=True)
+        for name, built_path in built_sidecars.items():
+            if built_path.is_file():
+                dst_bin = sidecar_bin_dir / name
+                ulog.line(f"[WaveController Updater] Installing native sidecar -> {dst_bin}")
+                _atomic_copy_file(built_path, dst_bin, mode=0o755)
+                installed_sidecars.append(name)
+    on_install_progress(0.89)
+
+    # 4. Refresh CLI wrapper in ~/.local/bin/wavecontroller
+    dest_bin = bin_dir / "wavecontroller"
+    wrapper_content = (
+        "#!/usr/bin/env bash\n"
+        'export PATH="${HOME}/.local/bin:${PATH}"\n'
+        'exec /usr/bin/python3 "${HOME}/.local/share/wavecontroller/main.py" "$@"\n'
+    )
+    _atomic_write_text(dest_bin, wrapper_content, mode=0o755)
+
+    # 5. Refresh icons & desktop entry
+    _install_desktop_icons(install_dir, data_home, ulog)
+    desktop_content = (
+        "[Desktop Entry]\n"
+        "Name=WaveController\n"
+        "GenericName=Audio Mixer\n"
+        "Comment=Elgato Wave Link & Advanced Multi-Track Virtual Mixer for Linux\n"
+        f"Exec={dest_bin}\n"
+        "Icon=com.oparada.WaveController\n"
+        "Terminal=false\n"
+        "Type=Application\n"
+        "Categories=AudioVideo;Audio;Mixer;GTK;\n"
+        "StartupWMClass=com.oparada.WaveController\n"
+        "Keywords=audio;mixer;wave;elgato;pipewire;volume;\n"
+    )
+    _atomic_write_text(apps_dir / f"{APP_ID}.desktop", desktop_content, mode=0o755)
+    if shutil.which("update-desktop-database"):
+        try:
+            subprocess.run(
+                ["update-desktop-database", str(apps_dir)],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=15,
+                check=False,
+            )
+        except Exception:
+            pass
+    on_install_progress(0.94)
+
+    # 6. Sync user-space WirePlumber studio configs (defer restart until app Restart Handoff!)
+    wireplumber_changed = False
+    wp_files = [
+        (
+            install_dir / "data" / "51-wavecontroller-wave-xlr.conf",
+            wp_conf_dir / "51-wavecontroller-wave-xlr.conf",
+        ),
+        (
+            install_dir / "data" / "52-wavecontroller-routing.conf",
+            wp_conf_dir / "52-wavecontroller-routing.conf",
+        ),
+        (
+            install_dir / "data" / "wireplumber" / "wavecontroller-route-guard.lua",
+            wp_scripts_dir / "wavecontroller-route-guard.lua",
+        ),
+    ]
+    for src_wp, dst_wp in wp_files:
+        if src_wp.is_file():
+            dst_wp.parent.mkdir(parents=True, exist_ok=True)
+            if not dst_wp.is_file() or not filecmp.cmp(str(src_wp), str(dst_wp), shallow=False):
+                _atomic_copy_file(src_wp, dst_wp, mode=0o644)
+                wireplumber_changed = True
+                ulog.line(f"[WaveController Updater] Updated user WirePlumber config: {dst_wp}")
+
+    # 7. Refresh systemd user unit if already present
+    service_file = systemd_user_dir / SERVICE_NAME
+    if service_file.is_file():
+        unit_content = (
+            "[Unit]\n"
+            "Description=WaveController Audio Routing Daemon\n"
+            "Documentation=https://github.com/oparada1988/WaveController\n"
+            "After=graphical-session.target pipewire.service wireplumber.service\n"
+            "Wants=pipewire.service wireplumber.service\n"
+            "PartOf=graphical-session.target\n"
+            "\n"
+            "[Service]\n"
+            "Type=simple\n"
+            f"ExecStart={dest_bin} --daemon\n"
+            "Restart=on-failure\n"
+            "RestartSec=3\n"
+            "StandardOutput=journal\n"
+            "StandardError=journal\n"
+            "\n"
+            "[Install]\n"
+            "WantedBy=graphical-session.target\n"
+        )
+        try:
+            if service_file.read_text(encoding="utf-8") != unit_content:
+                _atomic_write_text(service_file, unit_content, mode=0o644)
+                if shutil.which("systemctl"):
+                    subprocess.run(
+                        ["systemctl", "--user", "daemon-reload"],
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=10,
+                        check=False,
+                    )
+        except OSError:
+            pass
+
+    system_files_changed = _check_system_files_changed(source_root)
+    if system_files_changed:
+        ulog.line(
+            "[WaveController Updater] Note: system boot/udev files differ from installed copies; "
+            "user may run ./install.sh --upgrade when convenient."
+        )
+
+    on_install_progress(1.0)
+    return UpdateResult(
+        installed_bin=dest_bin,
+        remote_version=remote_version,
+        wireplumber_changed=wireplumber_changed,
+        system_files_changed=system_files_changed,
+        sidecars_built=tuple(installed_sidecars),
+    )
+
+
+def run_update_pipeline(
+    repo: str,
+    local_version: str,
+    remote_version: str,
+    on_event: Callable[[str, object], None],
+) -> None:
+    """
+    Executes the full update pipeline off the GTK main thread.
+    Emits events via `on_event(kind, payload)`:
+      - ("stage_downloading", None)
+      - ("download_progress", float)
+      - ("stage_installing", None)
+      - ("install_progress", float)
+      - ("complete", UpdateResult)
+      - ("failed", (message: str, log_path: Path))
+    """
+    ulog = UpdaterLogger()
+    ulog.line(
+        f"[WaveController Updater] Starting in-app update: "
+        f"{local_version} -> {remote_version} (repo={repo})"
+    )
+
+    try:
+        result = _run_update_pipeline_inner(repo, remote_version, on_event, ulog)
+        ulog.line(
+            f"[WaveController Updater] Update complete! Installed launcher: {result.installed_bin}"
+        )
+        log.info(
+            "WaveController in-app update to %s succeeded (%s)",
+            remote_version,
+            result.installed_bin,
+        )
+        on_event("complete", result)
+    except Exception as exc:
+        msg = str(exc).strip() or "Could not complete update."
+        ulog.line(f"[WaveController Updater] ERROR: {msg}")
+        log.error("WaveController in-app update failed: %s", msg)
+        on_event("failed", (msg, ulog.path))
+    finally:
+        ulog.close()
+
+
+def _run_update_pipeline_inner(
+    repo: str,
+    remote_version: str,
+    on_event: Callable[[str, object], None],
+    ulog: UpdaterLogger,
+) -> UpdateResult:
+    on_event("stage_downloading", None)
+
+    zip_url = f"https://raw.githubusercontent.com/{repo}/refs/heads/dist/source.zip"
+    sha_url = f"https://raw.githubusercontent.com/{repo}/refs/heads/dist/source.zip.sha256"
+
+    with tempfile.TemporaryDirectory(prefix=f"wavecontroller-update-{os.getpid()}-") as tmp_str:
+        tmp_dir = Path(tmp_str)
+        zip_path = tmp_dir / "source.zip"
+
+        # 1. Stream source.zip with live byte progress
+        downloaded_size = _download_with_progress(
+            zip_url,
+            zip_path,
+            on_progress=lambda p: on_event("download_progress", p),
+            ulog=ulog,
+        )
+        if downloaded_size <= 0 or not zip_path.is_file():
+            raise RuntimeError("Downloaded update package was empty.")
+        ulog.line(f"[WaveController Updater] Downloaded source.zip ({downloaded_size} bytes).")
+        on_event("download_progress", 0.90)
+
+        # 2. Strictly verify SHA256 integrity
+        ulog.line(f"[WaveController Updater] Fetching SHA256 from {sha_url}...")
+        remote_sha = _fetch_remote_sha256(sha_url)
+        local_sha = compute_file_sha256(zip_path)
+        if local_sha != remote_sha:
+            ulog.line(
+                f"[WaveController Updater] SHA256 mismatch! expected={remote_sha}, got={local_sha}"
+            )
+            raise RuntimeError("Update checksum mismatch — installation aborted.")
+        ulog.line("[WaveController Updater] SHA256 verified successfully.")
+        on_event("download_progress", 1.0)
+
+        # =====================================================================
+        # Transition to Stage 3: Installing
+        # =====================================================================
+        on_event("stage_installing", None)
+        on_event("install_progress", 0.08)
+
+        # 3. Extract archive safely
+        extract_dir = tmp_dir / "extract"
+        ulog.line("[WaveController Updater] Extracting update archive...")
+        content_root = extract_zip_safely(zip_path, extract_dir)
+        if not (content_root / "main.py").is_file() or not (
+            content_root / "wavecontroller" / "__init__.py"
+        ).is_file():
+            raise RuntimeError("Update package is missing WaveController source files.")
+        on_event("install_progress", 0.16)
+
+        # 4. Optional native Rust sidecar builds in persistent cache dir
+        built_sidecars: dict[str, Path] = {}
+        cargo_bin = find_cargo_binary()
+        path_env = augmented_path_env()
+        has_pw_dev = has_libpipewire_dev(path_env) if cargo_bin else False
+
+        if cargo_bin and has_pw_dev:
+            cache_src_dir = user_cache_dir() / "wavecontroller" / "updater-src"
+            ulog.line(
+                f"[WaveController Updater] Syncing native sidecar build cache -> {cache_src_dir}"
+            )
+            _sync_source_cache(content_root, cache_src_dir, ulog)
+            on_event("install_progress", 0.22)
+
+            sidecar_specs = [
+                ("pw-control", "wavecontroller-pw-control", 0.22, 0.50),
+                ("dsp-host", "wavecontroller-dsp-host", 0.50, 0.78),
+            ]
+            for folder, bin_name, p_start, p_end in sidecar_specs:
+                crate_dir = cache_src_dir / "native" / folder
+                built = _build_optional_rust_sidecar(
+                    crate_dir=crate_dir,
+                    binary_name=bin_name,
+                    cargo_bin=cargo_bin,
+                    path_env=path_env,
+                    progress_start=p_start,
+                    progress_end=p_end,
+                    on_install_progress=lambda p: on_event("install_progress", p),
+                    ulog=ulog,
+                )
+                if built is not None:
+                    built_sidecars[bin_name] = built
+        else:
+            ulog.line(
+                "[WaveController Updater] Rust/libpipewire-0.3-dev not detected; "
+                "checking GitHub Releases for SHA256-verified prebuilt native sidecars..."
+            )
+            on_event("install_progress", 0.28)
+
+        # Fallback to prebuilt GitHub Release sidecars for any binary not built locally
+        missing_sidecars = tuple(
+            name
+            for name in ("wavecontroller-pw-control", "wavecontroller-dsp-host")
+            if name not in built_sidecars
+        )
+        if missing_sidecars:
+            prebuilt = download_prebuilt_sidecars(
+                repo=repo,
+                remote_version=remote_version,
+                dest_dir=tmp_dir / "prebuilt-sidecars",
+                needed_binaries=missing_sidecars,
+                on_install_progress=lambda p: on_event("install_progress", p),
+                ulog=ulog,
+            )
+            built_sidecars.update(prebuilt)
+            if not prebuilt:
+                ulog.line(
+                    "[WaveController Updater] Prebuilt sidecars unavailable; "
+                    "preserving any existing binaries / standard fallbacks."
+                )
+        on_event("install_progress", 0.78)
+
+        # 5. Atomically install Python files, assets, icons, launcher, and user WirePlumber configs
+        return install_user_artifacts(
+            source_root=content_root,
+            built_sidecars=built_sidecars,
+            remote_version=remote_version,
+            on_install_progress=lambda p: on_event("install_progress", p),
+            ulog=ulog,
+        )
+
+
+# ---------------------------------------------------------------------------
+# Detached Restart Handoff (Safe for both Direct Launch & systemd service)
+# ---------------------------------------------------------------------------
+
+def is_systemd_user_service_active() -> bool:
+    if not shutil.which("systemctl"):
+        return False
+    try:
+        res = subprocess.run(
+            ["systemctl", "--user", "is-active", "--quiet", SERVICE_NAME],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+            check=False,
+        )
+        return res.returncode == 0
+    except Exception:
+        return False
+
+
+def build_restart_handoff_script(via_systemd: bool, wireplumber_changed: bool = False) -> str:
+    wp_block = ""
+    if wireplumber_changed:
+        wp_block = (
+            "if systemctl --user is-active --quiet wireplumber.service 2>/dev/null; then\n"
+            "    systemctl --user restart wireplumber.service 2>/dev/null || true\n"
+            "    sleep 1.2\n"
+            "fi\n"
+        )
+
+    wait_block = (
+        "i=0\n"
+        'while kill -0 "$1" 2>/dev/null && [ "$i" -lt 160 ]; do\n'
+        "    sleep 0.05\n"
+        "    i=$((i + 1))\n"
+        "done\n"
+    )
+
+    if via_systemd:
+        return (
+            wait_block
+            + wp_block
+            + f"systemctl --user restart {SERVICE_NAME} 2>/dev/null "
+            + f"|| systemctl --user start {SERVICE_NAME} 2>/dev/null || true\n"
+            + "j=0\n"
+            + 'while [ "$j" -lt 60 ]; do\n'
+            + f"    if busctl --user status {APP_ID} >/dev/null 2>&1; then\n"
+            + "        break\n"
+            + "    fi\n"
+            + "    sleep 0.1\n"
+            + "    j=$((j + 1))\n"
+            + "done\n"
+            + 'exec "$2"\n'
+        )
+    return wait_block + wp_block + 'exec "$2"\n'
+
+
+def spawn_detached_restart_handoff(
+    new_bin: Path,
+    wireplumber_changed: bool = False,
+) -> None:
+    """
+    Spawns a detached helper outside WaveController's cgroup that:
+      1. Waits until the current WaveController PID finishes clean PipeWire shutdown,
+      2. Restarts WirePlumber only if user WirePlumber configs changed during update,
+      3. If `wavecontroller.service` was active, restarts it, waits for D-Bus readiness,
+         and invokes `~/.local/bin/wavecontroller` to present the GUI window;
+         otherwise directly `exec`s the new launcher.
+    """
+    pid_str = str(os.getpid())
+    bin_str = str(new_bin)
+    via_systemd = is_systemd_user_service_active()
+    script = build_restart_handoff_script(
+        via_systemd=via_systemd,
+        wireplumber_changed=wireplumber_changed,
+    )
+
+    if shutil.which("systemd-run"):
+        cmd = ["systemd-run", "--user", "--no-block", "--collect", "--quiet"]
+        for var in (
+            "DISPLAY",
+            "WAYLAND_DISPLAY",
+            "XDG_RUNTIME_DIR",
+            "DBUS_SESSION_BUS_ADDRESS",
+            "XDG_CURRENT_DESKTOP",
+            "XDG_DATA_HOME",
+            "XDG_CONFIG_HOME",
+            "XDG_CACHE_HOME",
+            "HOME",
+            "PATH",
+        ):
+            val = os.environ.get(var)
+            if val is not None:
+                cmd.append(f"--setenv={var}={val}")
+        cmd.extend(["--", "sh", "-c", script, "wavecontroller-restart", pid_str, bin_str])
+        try:
+            res = subprocess.run(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=10,
+                check=False,
+            )
+            if res.returncode == 0:
+                log.info(
+                    "Scheduled detached WaveController restart via systemd-run "
+                    "(systemd_service=%s, wireplumber_changed=%s)",
+                    via_systemd,
+                    wireplumber_changed,
+                )
+                return
+        except Exception as e:
+            log.warning("systemd-run handoff failed (%s); falling back to setsid", e)
+
+    try:
+        subprocess.Popen(
+            ["setsid", "sh", "-c", script, "wavecontroller-restart", pid_str, bin_str],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        log.info("Scheduled detached WaveController restart via setsid fallback")
+    except Exception as e:
+        log.error("Failed to schedule WaveController restart handoff: %s", e)

@@ -6,6 +6,8 @@ from gi.repository import Gtk, Adw, Gio, GLib
 
 from ..engine.config_manager import config_manager
 from ..engine.profile_manager import profile_manager as default_profile_manager
+from ..engine.updater import ManualCheckKind
+from ..views.updater_dialog import check_for_update_interactive
 from ..utils.logger import get_log_file_path, get_log_dir_path, get_log_size_str, export_logs_to, clear_logs
 from ..utils.autostart import is_autostart_enabled, set_autostart_enabled
 from ..utils.gtk_helpers import blocked_handler
@@ -552,6 +554,67 @@ class SettingsView(Gtk.Box):
 
         pref_page.add(grp_backup)
 
+        # Software Updates (mirrors Ballista enclosed updater controls)
+        grp_updates = Adw.PreferencesGroup(title="Software Updates")
+
+        self.auto_update_row = Adw.SwitchRow(
+            title="Automatically Check for Updates",
+            subtitle="Check GitHub on startup and notify when a newer WaveController release is available"
+        )
+        self.auto_update_row.set_active(config_manager.get("auto_update_check", True))
+        self._auto_update_handler_id = self.auto_update_row.connect(
+            "notify::active",
+            lambda r, _p: config_manager.set("auto_update_check", r.get_active(), immediate=True),
+        )
+        grp_updates.add(self.auto_update_row)
+
+        self.update_row = Adw.ActionRow(
+            title="Check for Updates",
+            subtitle="Check GitHub for newer WaveController releases",
+            icon_name="software-update-available-symbolic",
+        )
+        update_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        update_box.set_valign(Gtk.Align.CENTER)
+        update_spinner = Gtk.Spinner()
+        update_spinner.set_visible(False)
+        check_updates_btn = Gtk.Button(label="Check for Updates")
+        check_updates_btn.add_css_class("flat")
+        update_box.append(update_spinner)
+        update_box.append(check_updates_btn)
+        self.update_row.add_suffix(update_box)
+
+        def _on_check_updates_clicked(_btn):
+            check_updates_btn.set_sensitive(False)
+            update_spinner.set_visible(True)
+            update_spinner.start()
+            self.update_row.set_subtitle("Checking for updates...")
+
+            parent_root = self.get_root() or self
+
+            def _on_status(status):
+                update_spinner.stop()
+                update_spinner.set_visible(False)
+                check_updates_btn.set_sensitive(True)
+                win = self.get_root()
+                if status.kind == ManualCheckKind.UPDATE_AVAILABLE:
+                    self.update_row.set_subtitle(f"WaveController {status.value} is available")
+                elif status.kind == ManualCheckKind.UP_TO_DATE:
+                    msg = f"WaveController {status.value} is already up to date"
+                    self.update_row.set_subtitle(msg)
+                    if win is not None and hasattr(win, "add_toast"):
+                        win.add_toast(msg)
+                else:
+                    self.update_row.set_subtitle(status.value)
+                    if win is not None and hasattr(win, "add_toast"):
+                        win.add_toast(status.value)
+
+            check_for_update_interactive(parent_root, _on_status)
+
+        check_updates_btn.connect("clicked", _on_check_updates_clicked)
+        grp_updates.add(self.update_row)
+
+        pref_page.add(grp_updates)
+
         # Center-Aligned About Footer (Zero emojis, clean typography & links)
         grp_about = Adw.PreferencesGroup()
         about_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
@@ -588,6 +651,12 @@ class SettingsView(Gtk.Box):
         scrolled.set_vexpand(True)
         scrolled.set_child(pref_page)
         self.append(scrolled)
+
+    def sync_auto_update_switch(self, active: bool):
+        """Syncs the Automatic Update Checks toggle when changed from the updater modal."""
+        if hasattr(self, "auto_update_row") and hasattr(self, "_auto_update_handler_id"):
+            with blocked_handler(self.auto_update_row, self._auto_update_handler_id):
+                self.auto_update_row.set_active(bool(active))
 
     def _update_log_info(self):
         self.log_info_row.set_subtitle(f"{get_log_file_path()} ({get_log_size_str()})")

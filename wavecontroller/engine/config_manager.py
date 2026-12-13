@@ -16,6 +16,7 @@ class ConfigManager:
     DEFAULT_CONFIG = {
         "version": 1,
         "first_run_completed": False,
+        "auto_update_check": True,
         "channels": [],
         "mixes": [],
         "assigned_apps": {},

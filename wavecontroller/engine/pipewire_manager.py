@@ -155,6 +155,11 @@ class PipeWireManager:
         self._stream_watch_timer = None
         self._stream_watch_timer_lock = threading.Lock()
         self._stream_watch_reconcile_lock = threading.Lock()
+        self._unassigned_sync_lock = threading.Lock()
+        self._fx_reload_guard = threading.Lock()
+        self._fx_reload_active = set()
+        self._fx_reload_pending = set()
+        self._fx_reload_debounce_sec = 0.12
 
         # Dedicated Isolated Routing Sub-Managers
         self.source_manager = MicrophoneSourceManager(self, hardware_mgr=self.hardware_mgr)
@@ -1653,19 +1658,30 @@ class PipeWireManager:
 
         An 'unassigned' stream is any Stream/Output/Audio PipeWire node that does NOT belong
         to any channel's assigned_apps list. If a virtual channel is selected as the system
-        output, it is the fallback; otherwise streams are released to physical hardware.
+        output, it is the fallback; otherwise streams are released to physical hardware while
+        respecting any stream the user/app explicitly routed to an exposed WaveController sink.
         """
+        sync_lock = getattr(self, "_unassigned_sync_lock", None)
+        if sync_lock is not None and not sync_lock.acquire(blocking=False):
+            return
         try:
             # 1. Build the complete set of match tokens for ALL assigned apps across ALL channels
+            #    and snapshot all currently exposed WaveController virtual channel sinks.
             with self._lock:
                 all_assigned_apps = []
                 for apps in self.assigned_apps.values():
                     all_assigned_apps.extend(apps)
+                exposed_channel_sinks = {
+                    f"WaveController_Channel_{ch['id']}"
+                    for ch in self.channels
+                    if ch.get("expose_sink", False)
+                }
 
             assigned_tokens_list = [self._get_match_tokens(a) for a in all_assigned_apps]
 
             # 2. Resolve the selected virtual channel, or physical hardware when none is selected.
             target_node_name = self._get_selected_virtual_output_node_name()
+            enforcing_virtual_default = bool(target_node_name)
             all_in_ports = in_ports
             if all_in_ports is None:
                 all_in_ports = pw_list_ports("in", with_ids=True)
@@ -1705,8 +1721,22 @@ class PipeWireManager:
                     and ":playback_" in port
                 ] or target_ports
 
-            target_fl = [p for p in target_ports if any(s in p.lower().split(":")[-1] for s in ("_fl", "playback_0", "playback_fl"))]
-            target_fr = [p for p in target_ports if any(s in p.lower().split(":")[-1] for s in ("_fr", "playback_1", "playback_fr"))]
+            tgt_port_names = [p.split(":")[-1].lower() if ":" in p else p.lower() for p in target_ports]
+            tgt_zero_idx, tgt_aux_zero_idx = self._detect_port_indexing(tgt_port_names)
+            target_fl = []
+            target_fr = []
+            for p in target_ports:
+                p_suf = p.split(":")[-1].lower() if ":" in p else p.lower()
+                is_fl, is_fr, _ = self._classify_stereo_port(
+                    p_suf,
+                    zero_indexed=tgt_zero_idx,
+                    aux_zero_indexed=tgt_aux_zero_idx,
+                    single_port=(len(target_ports) == 1),
+                )
+                if is_fl:
+                    target_fl.append(p)
+                if is_fr:
+                    target_fr.append(p)
 
             # 3. Enumerate all live Stream/Output/Audio nodes from pw-dump
             pw_data = safe_pw_dump()
@@ -1716,13 +1746,16 @@ class PipeWireManager:
             if not hasattr(self, "_bound_unassigned_nodes"):
                 self._bound_unassigned_nodes = set()
 
-            # Known system/compositor binaries that should NOT be forcibly routed
+            # Known system/compositor/ephemeral binaries that should NOT be forcibly routed
             _SYSTEM_STREAM_SKIP = frozenset({
                 "mutter", "gnome-shell", "gnome-session", "gnome-settings-daemon",
                 "pulseaudio", "pipewire-pulse", "pipewire-media-session", "wireplumber",
                 "pavucontrol", "easyeffects", "carla", "qjackctl",
                 "gst-launch", "gst-plugin-scanner",
+                "libcanberra", "canberra-gtk-play", "pw-play", "paplay",
             })
+
+            cur_links = links_map or {}
 
             for obj in pw_data:
                 if obj.get("type") != "PipeWire:Interface:Node":
@@ -1735,6 +1768,10 @@ class PipeWireManager:
                 app_name = props.get("application.name", "")
                 binary = props.get("application.process.binary", "")
 
+                # Skip unnamed/ephemeral notification & probe streams with no app or binary identity
+                if not app_name and not binary:
+                    continue
+
                 # Skip all WaveController-internal nodes
                 if (node_name.startswith("WaveController_") or
                         node_name.startswith("output.WaveController_") or
@@ -1742,7 +1779,7 @@ class PipeWireManager:
                         node_name.startswith("wave_")):
                     continue
 
-                # Skip known system/compositor streams that should not be force-routed
+                # Skip known system/compositor/ephemeral streams that should not be force-routed
                 binary_low = binary.lower() if binary else ""
                 node_low = node_name.lower()
                 app_low = app_name.lower() if app_name else ""
@@ -1770,17 +1807,8 @@ class PipeWireManager:
                     self._bound_unassigned_nodes.discard(nid)
                     continue
 
-                # 5. This is a genuinely unassigned stream — bind it to the selected fallback
-                if nid not in self._bound_unassigned_nodes:
-                    pw_set_metadata("default", nid, "target.object", target_node_name)
-                    self._bound_unassigned_nodes.add(nid)
-                    log.info(f"[WaveController.PipeWire] Unassigned stream '{app_name or node_name}' (id={nid}) "
-                             f"bound to fallback output '{target_node_name}'.")
-
-                # 6. Belt-and-suspenders: also pw-link directly to physical FL/FR ports
-                # Resolve this node's output ports from the provided out_ports list
-                app_fl_ports = []
-                app_fr_ports = []
+                # Resolve this stream's live output ports before deciding whether to bind/re-link
+                matched_stream_ports = []
                 if out_ports:
                     for p in out_ports:
                         clean_p = re.sub(r'^\d+\s+', '', p).strip()
@@ -1793,20 +1821,65 @@ class PipeWireManager:
                                 continue
                         elif not (clean_p.startswith(f"{node_name}:") or (app_name and clean_p.startswith(f"{app_name}:"))):
                             continue
-                        p_low = clean_p.rsplit(":", 1)[-1].lower()
                         p_target = p_id_str if p_id_str else clean_p
-                        if "_mono" in p_low or p_low in ("output_mono", "playback_mono"):
+                        matched_stream_ports.append((p_target, clean_p))
+
+                # 4b. Respect user/app-chosen WaveController virtual sinks when WaveController is NOT
+                #     managing system defaults (system_defaults_enabled is False or no virtual default).
+                if not enforcing_virtual_default and exposed_channel_sinks:
+                    explicit_target = str(props.get("target.object") or props.get("node.target") or "").strip()
+                    routed_to_exposed_sink = explicit_target in exposed_channel_sinks
+                    if not routed_to_exposed_sink:
+                        for src_target, src_clean in matched_stream_ports:
+                            if str(src_target).isdigit():
+                                raw_dests = set(cur_links.get(src_target, set())) | set(cur_links.get(f"{src_target} {src_clean}", set()))
+                            else:
+                                raw_dests = set(cur_links.get(src_target, set())) | set(cur_links.get(src_clean, set()))
+                            for d in raw_dests:
+                                d_clean = re.sub(r'^\d+\s+', '', str(d)).strip()
+                                if ":" in d_clean and d_clean.split(":", 1)[0] in exposed_channel_sinks:
+                                    routed_to_exposed_sink = True
+                                    break
+                            if routed_to_exposed_sink:
+                                break
+                    if routed_to_exposed_sink:
+                        self._bound_unassigned_nodes.discard(nid)
+                        continue
+
+                # 5. This is a genuinely unassigned stream — bind it to the selected fallback
+                if nid not in self._bound_unassigned_nodes:
+                    pw_set_metadata("default", nid, "target.object", target_node_name)
+                    self._bound_unassigned_nodes.add(nid)
+                    log.info(f"[WaveController.PipeWire] Unassigned stream '{app_name or node_name}' (id={nid}) "
+                             f"bound to fallback output '{target_node_name}'.")
+
+                # 6. Belt-and-suspenders: also pw-link directly to target FL/FR ports
+                app_fl_ports = []
+                app_fr_ports = []
+                if matched_stream_ports:
+                    stream_port_names = [clean_p.rsplit(":", 1)[-1].lower() for _, clean_p in matched_stream_ports]
+                    s_zero_idx, s_aux_zero_idx = self._detect_port_indexing(stream_port_names)
+                    is_single = len(matched_stream_ports) == 1
+                    for p_target, clean_p in matched_stream_ports:
+                        p_low = clean_p.rsplit(":", 1)[-1].lower()
+                        is_fl, is_fr, is_mono = self._classify_stereo_port(
+                            p_low,
+                            zero_indexed=s_zero_idx,
+                            aux_zero_indexed=s_aux_zero_idx,
+                            single_port=is_single,
+                        )
+                        if is_mono:
                             app_fl_ports.append((p_target, clean_p))
                             app_fr_ports.append((p_target, clean_p))
-                        elif any(s in p_low for s in ("_fl", "output_fl", "playback_fl", "output_0", "_l")):
-                            app_fl_ports.append((p_target, clean_p))
-                        elif any(s in p_low for s in ("_fr", "output_fr", "playback_fr", "output_1", "_r")):
-                            app_fr_ports.append((p_target, clean_p))
+                        else:
+                            if is_fl:
+                                app_fl_ports.append((p_target, clean_p))
+                            if is_fr:
+                                app_fr_ports.append((p_target, clean_p))
 
                 # Resolve current links for these ports by specific numeric port ID when available
                 # so multi-stream apps sharing the same node/port name (e.g. Halo's 4 streams)
                 # each get individually verified and linked to the fallback output.
-                cur_links = links_map or {}
                 for src_target, src_clean in app_fl_ports:
                     if str(src_target).isdigit():
                         raw_dests = set(cur_links.get(src_target, set())) | set(cur_links.get(f"{src_target} {src_clean}", set()))
@@ -1849,6 +1922,9 @@ class PipeWireManager:
 
         except Exception:
             pass
+        finally:
+            if sync_lock is not None:
+                sync_lock.release()
 
     def _reconcile_app_streams_fast(self):
         """Ultra-fast reactive stream interceptor ensuring assigned apps
@@ -3524,54 +3600,85 @@ class PipeWireManager:
             daemon=True,
         ).start()
 
+    @staticmethod
+    def _detect_port_indexing(port_names: list) -> tuple:
+        """Detects 0-based numeric (`_0`) and 0-based AUX (`aux0` / `_aux0`) port conventions."""
+        zero_indexed = any(p.endswith("_0") for p in port_names)
+        aux_zero_indexed = any(bool(re.search(r'(?:^|_)aux0$', p)) for p in port_names)
+        return zero_indexed, aux_zero_indexed
+
+    @staticmethod
+    def _classify_stereo_port(
+        port_name: str,
+        zero_indexed: bool = False,
+        aux_zero_indexed: bool = True,
+        single_port: bool = False,
+    ) -> tuple:
+        """Classifies a lowercase PipeWire port suffix into `(is_fl, is_fr, is_pure_mono)`.
+
+        Supports standard stereo (`_fl`/`_fr`), 0/1-indexed numeric (`_0`/`_1`/`_2`),
+        short L/R (`_l`/`_r`), mono (`_mono`), and multi-input Pro Audio interfaces
+        exposing `capture_AUX0`/`capture_AUX1` (or `aux0`/`aux1`, `aux1`/`aux2`).
+        """
+        is_aux0 = bool(re.search(r'(?:^|_)aux0$', port_name))
+        is_aux1 = bool(re.search(r'(?:^|_)aux1$', port_name))
+        is_aux2 = bool(re.search(r'(?:^|_)aux2$', port_name))
+
+        is_fl = (
+            "_fl" in port_name
+            or port_name.endswith("_0")
+            or (port_name.endswith("_1") and not zero_indexed)
+            or is_aux0
+            or (is_aux1 and not aux_zero_indexed)
+            or "_mono" in port_name
+            or port_name.endswith("_l")
+            or port_name in ("playback_l", "capture_l", "input_l", "output_l")
+        )
+        is_fr = (
+            "_fr" in port_name
+            or port_name.endswith("_2")
+            or (port_name.endswith("_1") and zero_indexed)
+            or (is_aux1 and aux_zero_indexed)
+            or (is_aux2 and not aux_zero_indexed)
+            or port_name.endswith("_r")
+            or port_name in ("playback_r", "capture_r", "input_r", "output_r")
+        )
+        is_pure_mono = (
+            single_port
+            or ("_mono" in port_name)
+            or (port_name in ("capture_mono", "playback_mono", "input_mono", "output_mono"))
+        )
+        return is_fl, is_fr, is_pure_mono
+
     def _link_stereo_ports(self, src_ports: list, dst_ports: list, unlink: bool = False, links_map: dict = None):
         """Helper to establish or destroy stereo/mono PipeWire link connections accurately using port names or integer IDs."""
         if not src_ports or not dst_ports:
             return
         src_port_names = [s.split(":")[-1].lower() if ":" in s else s.lower() for s in src_ports]
         dst_port_names = [d.split(":")[-1].lower() if ":" in d else d.lower() for d in dst_ports]
-        src_zero_indexed = any(p.endswith("_0") for p in src_port_names)
-        dst_zero_indexed = any(p.endswith("_0") for p in dst_port_names)
+        src_zero_indexed, src_aux_zero_indexed = self._detect_port_indexing(src_port_names)
+        dst_zero_indexed, dst_aux_zero_indexed = self._detect_port_indexing(dst_port_names)
 
         for src_p in src_ports:
             port_name = src_p.split(":")[-1].lower() if ":" in src_p else src_p.lower()
-            is_fl = (
-                "_fl" in port_name
-                or port_name.endswith("_0")
-                or (port_name.endswith("_1") and not src_zero_indexed)
-                or "_mono" in port_name
-                or port_name.endswith("_l")
-                or port_name in ("playback_l", "capture_l", "input_l", "output_l")
+            is_fl, is_fr, is_pure_mono = self._classify_stereo_port(
+                port_name,
+                zero_indexed=src_zero_indexed,
+                aux_zero_indexed=src_aux_zero_indexed,
+                single_port=(len(src_ports) == 1),
             )
-            is_fr = (
-                "_fr" in port_name
-                or port_name.endswith("_2")
-                or (port_name.endswith("_1") and src_zero_indexed)
-                or port_name.endswith("_r")
-                or port_name in ("playback_r", "capture_r", "input_r", "output_r")
-            )
-            is_pure_mono = (len(src_ports) == 1) or ("_mono" in port_name) or (port_name in ("capture_mono", "playback_mono", "input_mono", "output_mono"))
-            
+
             src_target = src_p.split()[0] if src_p and src_p.split()[0].isdigit() else src_p
             src_clean = re.sub(r'^\d+\s+', '', src_p).strip()
             for dst_p in dst_ports:
                 dst_port_name = dst_p.split(":")[-1].lower() if ":" in dst_p else dst_p.lower()
-                dst_fl = (
-                    "_fl" in dst_port_name
-                    or dst_port_name.endswith("_0")
-                    or (dst_port_name.endswith("_1") and not dst_zero_indexed)
-                    or "_mono" in dst_port_name
-                    or dst_port_name.endswith("_l")
-                    or dst_port_name in ("playback_l", "capture_l", "input_l", "output_l")
+                dst_fl, dst_fr, _ = self._classify_stereo_port(
+                    dst_port_name,
+                    zero_indexed=dst_zero_indexed,
+                    aux_zero_indexed=dst_aux_zero_indexed,
+                    single_port=(len(dst_ports) == 1),
                 )
-                dst_fr = (
-                    "_fr" in dst_port_name
-                    or dst_port_name.endswith("_2")
-                    or (dst_port_name.endswith("_1") and dst_zero_indexed)
-                    or dst_port_name.endswith("_r")
-                    or dst_port_name in ("playback_r", "capture_r", "input_r", "output_r")
-                )
-                
+
                 match = False
                 if is_pure_mono:
                     match = True
@@ -3888,7 +3995,8 @@ class PipeWireManager:
                     # Link Stage 1 — Verification & Retry: ensure every effective_ch_out_port is linked to lb_in_ports
                     if effective_ch_out_ports and lb_in_ports:
                         try:
-                            ch_zero_indexed = any(p.split(":")[-1].lower().endswith("_0") for p in effective_ch_out_ports)
+                            ch_port_names = [p.split(":")[-1].lower() if ":" in p else p.lower() for p in effective_ch_out_ports]
+                            ch_zero_indexed, ch_aux_zero_indexed = self._detect_port_indexing(ch_port_names)
                             for ch_p in effective_ch_out_ports:
                                 ch_id_str = ch_p.split()[0] if ch_p.split()[0].isdigit() else None
                                 if not ch_id_str:
@@ -3896,9 +4004,12 @@ class PipeWireManager:
                                 ch_p_id = int(ch_id_str)
                                 ch_clean = re.sub(r'^\d+\s+', '', ch_p).strip()
                                 ch_suf = ch_clean.split(":")[-1].lower()
-                                is_ch_fl = "_fl" in ch_suf or ch_suf.endswith("_0") or (ch_suf.endswith("_1") and not ch_zero_indexed) or "_mono" in ch_suf or ch_suf.endswith("_l")
-                                is_ch_fr = "_fr" in ch_suf or ch_suf.endswith("_2") or (ch_suf.endswith("_1") and ch_zero_indexed) or ch_suf.endswith("_r")
-                                is_ch_mono = (len(effective_ch_out_ports) == 1) or "_mono" in ch_suf
+                                is_ch_fl, is_ch_fr, is_ch_mono = self._classify_stereo_port(
+                                    ch_suf,
+                                    zero_indexed=ch_zero_indexed,
+                                    aux_zero_indexed=ch_aux_zero_indexed,
+                                    single_port=(len(effective_ch_out_ports) == 1),
+                                )
 
                                 for lbi_p in lb_in_ports:
                                     lbi_id_str = lbi_p.split()[0] if lbi_p.split()[0].isdigit() else None
@@ -5241,6 +5352,9 @@ class PipeWireManager:
         """
         Dynamically restarts or updates the pre-fader real-time PipeWire filter-chain
         for the specified channel and reconnects its routing without dropouts.
+
+        Serialized and coalesced per channel so rapid back-to-back FX toggles never
+        spawn racing filter-chain restarts for the same channel.
         """
         target_ids = []
         known_ids = {ch["id"] for ch in self.channels}
@@ -5259,15 +5373,46 @@ class PipeWireManager:
             if not target_ids:
                 target_ids = ["elgato_wave_xlr", "mic"]
 
-        def _bg_reload():
-            for c_id in target_ids:
-                try:
-                    if self.fx_manager.is_fx_enabled(c_id) and self.fx_manager.has_active_effects(c_id):
-                        self.fx_manager.get_chain(c_id).start()
-                    else:
-                        self.fx_manager.stop_fx_node(c_id)
-                    self._sync_channel_audio_routing(channel_id=c_id)
-                except Exception:
-                    log.exception(f"reload_channel_fx failed for channel '{c_id}'")
+        if not hasattr(self, "_fx_reload_guard"):
+            self._fx_reload_guard = threading.Lock()
+            self._fx_reload_active = set()
+            self._fx_reload_pending = set()
+        debounce_sec = float(getattr(self, "_fx_reload_debounce_sec", 0.12))
 
-        threading.Thread(target=_bg_reload, name="WaveController-ReloadFX", daemon=True).start()
+        for c_id in target_ids:
+            with self._fx_reload_guard:
+                self._fx_reload_pending.add(c_id)
+                if c_id in self._fx_reload_active:
+                    # Existing per-channel worker will pick up the coalesced reload pass
+                    continue
+                self._fx_reload_active.add(c_id)
+
+            def _bg_reload_channel(ch_target=c_id):
+                try:
+                    while True:
+                        if debounce_sec > 0:
+                            time.sleep(debounce_sec)
+                        with self._fx_reload_guard:
+                            if ch_target not in self._fx_reload_pending:
+                                return
+                            self._fx_reload_pending.discard(ch_target)
+                        try:
+                            if self.fx_manager.is_fx_enabled(ch_target) and self.fx_manager.has_active_effects(ch_target):
+                                self.fx_manager.get_chain(ch_target).start()
+                            else:
+                                self.fx_manager.stop_fx_node(ch_target)
+                            self._sync_channel_audio_routing(channel_id=ch_target)
+                        except Exception:
+                            log.exception(f"reload_channel_fx failed for channel '{ch_target}'")
+                        with self._fx_reload_guard:
+                            if ch_target not in self._fx_reload_pending:
+                                return
+                finally:
+                    with self._fx_reload_guard:
+                        self._fx_reload_active.discard(ch_target)
+
+            threading.Thread(
+                target=_bg_reload_channel,
+                name=f"WaveController-ReloadFX-{c_id}",
+                daemon=True,
+            ).start()

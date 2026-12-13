@@ -4,6 +4,31 @@ All notable changes to WaveController are documented in this file.
 
 ## [Unreleased]
 
+## [0.1.0.1] - 2026-12-13
+
+### Added
+- **Enclosed 4-Stage Self-Updater (Ballista Parity)**:
+  - Added non-blocking startup update checks and **Settings → Software Updates** (**Automatically Check for Updates** toggle + **Check for Updates** button with spinner and toast feedback).
+  - Implemented the enclosed 4-stage `Adw.Dialog` updater (`Update available` → `Downloading` → `Installing` → `Update complete` + `Error recovery` with `View Log`) using `dist/source.zip` + strict `SHA256` verification, 100% passwordless user-space atomic installation, optional cached Cargo sidecar rebuilds, `.deb`/`.rpm` system-package detection (**Download Package**), and detached `systemd-run` / `setsid` restart handoff.
+  - Added `.github/workflows/build-zip.yml` and root `version` manifest to publish signed update archives to the `dist` branch on push to `main`.
+- **Prebuilt Native Sidecar CI & Delivery**:
+  - Extended `.github/workflows/build-packages.yml`, `scripts/build_packages.sh`, and `packaging/rpm/wavecontroller.spec` to compile and bundle `wavecontroller-pw-control` and `wavecontroller-dsp-host` into `.deb` / `.rpm` packages and publish a SHA256-verified `wavecontroller-native-linux-x86_64.tar.gz` release bundle.
+  - Added automatic SHA256-verified prebuilt `x86_64` sidecar download fallback in `install.sh` and the in-app updater when Rust / `libpipewire-0.3-dev` are unavailable locally.
+- **Visible Legacy DSP Fallback Banner**:
+  - Added an `Adw.Banner` in **Effects Manager** clearly notifying users when `wavecontroller-dsp-host` is not installed and WaveController is running in legacy PipeWire filter-chain fallback mode (`LV2 + RNNoise`).
+
+### Fixed
+- **Respect User-Chosen Virtual Sinks (`_sync_unassigned_app_streams`)**:
+  - Stopped unlinking or overriding `target.object` on unassigned apps that a user/app explicitly routed to an exposed `WaveController_Channel_*` virtual sink when *"Allow WaveController to set system defaults"* is disabled.
+  - Added a concurrency lock to prevent duplicate concurrent stream bindings and filtered out unnamed/ephemeral notification streams (`libcanberra`, `pw-play`, `paplay`).
+- **Multi-Input USB Interface `AUX0`/`AUX1` Linking**:
+  - Added 0-based and 1-based `AUX` port suffix classification in `_link_stereo_ports()` and Stage-1 verification so Pro Audio / multi-input interfaces (such as Focusrite Scarlett `capture_AUX0`/`capture_AUX1`) map cleanly onto `FL`/`FR`.
+- **Per-Channel Serialized FX Reloads**:
+  - Serialized and coalesced `reload_channel_fx()` per channel with a 120 ms debounce so rapid FX toggles never spawn racing filter-chain restarts.
+- **Audio Flow Muted-Link Feedback & Non-Elgato Startup Guard**:
+  - Surfaced clear status bar and toast feedback when linking a muted channel → mix path in Audio Flow (preserving mute state to avoid accidental hot-mic).
+  - Skipped the 10-second Elgato startup recovery polling loop and suppressed the false `"Elgato audio card was not available"` warning when no Elgato Wave hardware is connected or configured.
+
 ## [0.1.0.0] - 2026-12-07 (Beta 1)
 
 ### Added

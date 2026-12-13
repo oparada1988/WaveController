@@ -148,9 +148,49 @@ class USBHardwareManager:
         self._ensure_default_tracked_devices()
         self._start_hotplug_monitor()
 
+    def _has_elgato_hardware_or_config(self) -> bool:
+        """Returns True if an Elgato Wave device is connected via USB/PipeWire or configured."""
+        if getattr(elgato_manager, "is_connected", False) or getattr(elgato_manager, "device", None) is not None:
+            return True
+        if any(bool(dev.get("is_elgato")) for dev in self.discovered_devices.values()):
+            return True
+
+        elgato_markers = ("elgato", "wave_xlr", "wave_3", "wave_1", "xlr_dock")
+        tracked = list(config_manager.get("tracked_devices", []) or [])
+        primary = str(config_manager.get("primary_device_key", "") or "")
+        for key in tracked + ([primary] if primary else []):
+            key_low = str(key).lower()
+            if any(m in key_low for m in elgato_markers):
+                return True
+
+        # Check sysfs USB vendor IDs for Elgato Systems GmbH (0x0fd9) to cover cold-boot enumeration
+        usb_root = "/sys/bus/usb/devices"
+        try:
+            if os.path.isdir(usb_root):
+                for entry in os.listdir(usb_root):
+                    vid_path = os.path.join(usb_root, entry, "idVendor")
+                    if os.path.isfile(vid_path):
+                        try:
+                            with open(vid_path, "r", encoding="utf-8") as fp:
+                                if fp.read().strip().lower() == "0fd9":
+                                    return True
+                        except OSError:
+                            pass
+        except OSError:
+            pass
+        return False
+
     def _reset_elgato_capture_profile_after_startup(self):
         """Waits for physical microphone PCM, then performs one bounded profile recovery if needed."""
         if self._startup_capture_recovery_done:
+            return
+
+        if not self._has_elgato_hardware_or_config():
+            self._startup_capture_recovery_done = True
+            log.info(
+                "[WaveController.Hardware] No Elgato Wave hardware configured or detected; "
+                "skipping Elgato startup recovery"
+            )
             return
 
         card_id = None

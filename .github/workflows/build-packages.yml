@@ -1,4 +1,4 @@
-name: Build Linux Packages (.deb & .rpm)
+name: Build Linux Packages (.deb & .rpm) & Native Sidecars
 
 on:
   release:
@@ -12,12 +12,79 @@ permissions:
   contents: write
 
 jobs:
-  build-deb:
-    name: Build Debian / Ubuntu Package (.deb)
-    runs-on: ubuntu-latest
+  build-native-x86_64:
+    name: Build Native Rust Sidecars (x86_64)
+    runs-on: ubuntu-22.04
     steps:
       - name: Checkout Codebase
         uses: actions/checkout@v4
+
+      - name: Install PipeWire & Bindgen Build Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential \
+            pkg-config \
+            libpipewire-0.3-dev \
+            libclang-dev \
+            clang
+
+      - name: Set up Rust Toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo Build (pw-control)
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: native/pw-control -> target
+          prefix-key: pw-control
+
+      - name: Cache Cargo Build (dsp-host)
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: native/dsp-host -> target
+          prefix-key: dsp-host
+
+      - name: Build wavecontroller-pw-control & wavecontroller-dsp-host
+        run: |
+          chmod +x native/pw-control/build.sh native/dsp-host/build.sh
+          ./native/pw-control/build.sh release
+          ./native/dsp-host/build.sh release
+
+          mkdir -p native_dist/bin
+          install -m 0755 native/pw-control/target/release/wavecontroller-pw-control native_dist/bin/wavecontroller-pw-control
+          install -m 0755 native/dsp-host/target/release/wavecontroller-dsp-host native_dist/bin/wavecontroller-dsp-host
+
+          tar -czf native_dist/wavecontroller-native-linux-x86_64.tar.gz \
+            -C native_dist/bin wavecontroller-pw-control wavecontroller-dsp-host
+          sha256sum native_dist/wavecontroller-native-linux-x86_64.tar.gz | cut -d " " -f 1 \
+            > native_dist/wavecontroller-native-linux-x86_64.tar.gz.sha256
+          ls -lh native_dist/ native_dist/bin/
+
+      - name: Upload Native Sidecar Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: wavecontroller-native-x86_64
+          path: native_dist/
+
+  build-deb:
+    name: Build Debian / Ubuntu Package (.deb)
+    needs: [build-native-x86_64]
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout Codebase
+        uses: actions/checkout@v4
+
+      - name: Download Prebuilt Native Sidecars
+        uses: actions/download-artifact@v4
+        with:
+          name: wavecontroller-native-x86_64
+          path: native_dist
+
+      - name: Stage Prebuilt Native Binaries
+        run: |
+          mkdir -p packaging/prebuilt
+          install -m 0755 native_dist/bin/wavecontroller-pw-control packaging/prebuilt/wavecontroller-pw-control
+          install -m 0755 native_dist/bin/wavecontroller-dsp-host packaging/prebuilt/wavecontroller-dsp-host
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -26,8 +93,8 @@ jobs:
 
       - name: Install Build Tools
         run: |
-          sudo apt update
-          sudo apt install -y dpkg-dev rsync
+          sudo apt-get update
+          sudo apt-get install -y dpkg-dev rsync
 
       - name: Build Debian Package
         run: |
@@ -42,6 +109,7 @@ jobs:
 
   build-rpm:
     name: Build Fedora / RHEL Package (.rpm)
+    needs: [build-native-x86_64]
     runs-on: ubuntu-latest
     container:
       image: fedora:latest
@@ -57,6 +125,18 @@ jobs:
       - name: Checkout Codebase
         uses: actions/checkout@v4
 
+      - name: Download Prebuilt Native Sidecars
+        uses: actions/download-artifact@v4
+        with:
+          name: wavecontroller-native-x86_64
+          path: native_dist
+
+      - name: Stage Prebuilt Native Binaries
+        run: |
+          mkdir -p packaging/prebuilt
+          install -m 0755 native_dist/bin/wavecontroller-pw-control packaging/prebuilt/wavecontroller-pw-control
+          install -m 0755 native_dist/bin/wavecontroller-dsp-host packaging/prebuilt/wavecontroller-dsp-host
+
       - name: Build RPM Package
         run: |
           chmod +x scripts/build_packages.sh
@@ -69,8 +149,8 @@ jobs:
           path: dist/*.rpm
 
   publish-assets:
-    name: Attach Packages to GitHub Release
-    needs: [build-deb, build-rpm]
+    name: Attach Packages & Prebuilt Sidecars to GitHub Release
+    needs: [build-native-x86_64, build-deb, build-rpm]
     if: github.event_name == 'release' || startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
@@ -89,10 +169,21 @@ jobs:
           name: wavecontroller-rpm
           path: release_dist
 
+      - name: Download Prebuilt Native Sidecars
+        uses: actions/download-artifact@v4
+        with:
+          name: wavecontroller-native-x86_64
+          path: native_dist
+
+      - name: Stage Portable Sidecar Bundle
+        run: |
+          cp native_dist/wavecontroller-native-linux-x86_64.tar.gz release_dist/
+          cp native_dist/wavecontroller-native-linux-x86_64.tar.gz.sha256 release_dist/
+
       - name: Generate Checksums
         run: |
           cd release_dist
-          sha256sum *.* > SHA256SUMS.txt
+          sha256sum *.deb *.rpm *.tar.gz > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Upload Assets to Release

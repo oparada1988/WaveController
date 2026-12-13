@@ -76,13 +76,23 @@ class EffectsView(Gtk.Box):
 
         # Group 1: Native Microphone Vocal DSP Chain
         native_avail = fx_manager.is_native_host_available()
+        if not native_avail:
+            fallback_banner = Adw.Banner(
+                title="Native DSP host (wavecontroller-dsp-host) not installed — using legacy PipeWire Filter-Chain (LV2 + RNNoise only)."
+            )
+            fallback_banner.set_revealed(True)
+            self._dsp_fallback_banner = fallback_banner
+            self.append(fallback_banner)
+        else:
+            self._dsp_fallback_banner = None
+
         grp_fx = Adw.PreferencesGroup(
-            title="Microphone DSP Chain (Native RT Host)" if native_avail else "Microphone DSP Chain (PipeWire Filter-Chain)",
+            title="Microphone DSP Chain (Native RT Host)" if native_avail else "Microphone DSP Chain (Legacy PipeWire Filter-Chain)",
             description=(
                 "Real-time vocal processing with DeepFilterNet 3, LV2, VST3, and CLAP insert hosting, "
                 "crash-isolated auto-bypass, and live latency reporting."
                 if native_avail
-                else "Hardware-accelerated vocal processing applied directly to your microphone pre-fader."
+                else "Running in legacy PipeWire filter-chain fallback mode (LV2 + RNNoise). Install wavecontroller-dsp-host for DeepFilterNet 3, VST3, and CLAP hosting."
             ),
         )
 
