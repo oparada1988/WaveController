@@ -30,8 +30,12 @@ from ..engine.updater import (
     ManualCheckKind,
     ManualCheckStatus,
     UpdateResult,
+    apply_system_files_via_pkexec,
     changelog_web_url,
+    check_remote_system_files_changed,
+    default_install_dir,
     default_installed_binary_path,
+    describe_system_files,
     detect_install_mode,
     fetch_remote_version,
     is_newer_version,
@@ -141,18 +145,32 @@ def check_for_update_on_startup(parent: Gtk.Widget) -> None:
             remote_ver,
             repo,
         )
-        GLib.idle_add(_present_from_idle, parent, repo, local_ver, remote_ver)
+        mode = detect_install_mode()
+        changed_sys = ()
+        if mode != InstallMode.SYSTEM_PACKAGE:
+            changed_sys = check_remote_system_files_changed(repo)
+        GLib.idle_add(_present_from_idle, parent, repo, local_ver, remote_ver, changed_sys)
 
     threading.Thread(target=_worker, name="wc-startup-update-check", daemon=True).start()
 
 
 def _present_from_idle(
-    parent: Gtk.Widget, repo: str, local_ver: str, remote_ver: str
+    parent: Gtk.Widget,
+    repo: str,
+    local_ver: str,
+    remote_ver: str,
+    changed_system_files: tuple[str, ...] = (),
 ) -> bool:
     parent_win = _resolve_parent_window(parent)
     if parent_win is not None and not parent_win.get_visible():
         return False
-    show_updater_dialog(parent, repo, local_ver, remote_ver)
+    show_updater_dialog(
+        parent,
+        repo,
+        local_ver,
+        remote_ver,
+        changed_system_files=changed_system_files,
+    )
     return False
 
 
@@ -183,8 +201,12 @@ def check_for_update_interactive(
                 remote_ver,
                 repo,
             )
+            mode = detect_install_mode()
+            changed_sys = ()
+            if mode != InstallMode.SYSTEM_PACKAGE:
+                changed_sys = check_remote_system_files_changed(repo)
             GLib.idle_add(
-                _deliver_manual_available, parent, on_status, repo, local_ver, remote_ver
+                _deliver_manual_available, parent, on_status, repo, local_ver, remote_ver, changed_sys
             )
         else:
             log.info(
@@ -203,9 +225,16 @@ def _deliver_manual_available(
     repo: str,
     local_ver: str,
     remote_ver: str,
+    changed_system_files: tuple[str, ...] = (),
 ) -> bool:
     on_status(ManualCheckStatus(ManualCheckKind.UPDATE_AVAILABLE, remote_ver))
-    show_updater_dialog(parent, repo, local_ver, remote_ver)
+    show_updater_dialog(
+        parent,
+        repo,
+        local_ver,
+        remote_ver,
+        changed_system_files=changed_system_files,
+    )
     return False
 
 
@@ -223,12 +252,50 @@ def _deliver_manual_error(
     return False
 
 
+def _show_system_files_details_dialog(
+    parent: Gtk.Widget, repo: str, changed_rel_paths: tuple[str, ...]
+) -> None:
+    """Shows a clear, transparent breakdown of which root-owned system files changed and why."""
+    specs = describe_system_files(changed_rel_paths)
+    lines = [
+        "This update modifies root-owned system configuration files outside your home folder:",
+        "",
+    ]
+    for spec in specs:
+        lines.append(f"• {spec.label}\n  {spec.system_dest}\n  {spec.reason}")
+    lines.extend([
+        "",
+        "Your WaveController app files will install first without requiring a password.",
+        "Once complete, you can click 'Update System Files (Admin)' to apply these changes "
+        "via your desktop administrator prompt (pkexec), or skip and run './install.sh --upgrade' later.",
+    ])
+
+    parent_win = _resolve_parent_window(parent)
+    msg = Adw.MessageDialog(
+        transient_for=parent_win,
+        heading="Root-Owned System Updates",
+        body="\n".join(lines),
+    )
+    msg.add_response("changelog", "Open Change Log")
+    msg.add_response("ok", "Got It")
+    msg.set_default_response("ok")
+    msg.set_close_response("ok")
+
+    def _on_resp(_d, resp):
+        if resp == "changelog":
+            _open_external_url(changelog_web_url(repo), parent_win)
+
+    msg.connect("response", _on_resp)
+    msg.present()
+
+
 def show_updater_dialog(
     parent: Gtk.Widget,
     repo: str,
     local_version: str,
     remote_version: str,
     install_mode: Optional[InstallMode] = None,
+    changed_system_files: tuple[str, ...] = (),
 ) -> None:
     """Presents the enclosed 4-stage WaveController Updater modal (`Adw.Dialog`)."""
     global _ACTIVE_DIALOG
@@ -237,13 +304,17 @@ def show_updater_dialog(
 
     mode = install_mode or detect_install_mode()
     is_sys_pkg = mode == InstallMode.SYSTEM_PACKAGE
+    has_sys_warn = (not is_sys_pkg) and bool(changed_system_files)
     parent_win = _resolve_parent_window(parent)
+
+    dlg_w = 400 if has_sys_warn else (380 if is_sys_pkg else 360)
+    dlg_h = 286 if has_sys_warn else (236 if is_sys_pkg else 216)
 
     use_adw_dialog = hasattr(Adw, "Dialog")
     if use_adw_dialog:
         dialog = Adw.Dialog(
-            content_width=380 if is_sys_pkg else 360,
-            content_height=236 if is_sys_pkg else 216,
+            content_width=dlg_w,
+            content_height=dlg_h,
             can_close=True,
         )
         dialog.add_css_class("wave-updater-dialog")
@@ -252,8 +323,8 @@ def show_updater_dialog(
             transient_for=parent_win,
             modal=True,
             resizable=False,
-            default_width=380 if is_sys_pkg else 360,
-            default_height=236 if is_sys_pkg else 216,
+            default_width=dlg_w,
+            default_height=dlg_h,
         )
         dialog.add_css_class("wave-updater-dialog")
 
@@ -336,6 +407,32 @@ def show_updater_dialog(
         pkg_hint.set_halign(Gtk.Align.CENTER)
         pkg_hint.set_margin_bottom(6)
         avail_page.append(pkg_hint)
+    elif has_sys_warn:
+        warn_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        warn_box.add_css_class("updater-sys-warning")
+        warn_box.set_halign(Gtk.Align.FILL)
+        warn_box.set_margin_start(14)
+        warn_box.set_margin_end(14)
+        warn_box.set_margin_bottom(8)
+
+        warn_lbl = Gtk.Label(label="This update includes root-owned system updates.")
+        warn_lbl.add_css_class("updater-sys-warning-text")
+        warn_lbl.set_halign(Gtk.Align.CENTER)
+        warn_lbl.set_justify(Gtk.Justification.CENTER)
+        warn_lbl.set_wrap(True)
+
+        details_btn = Gtk.Button(label="Read here for more details")
+        details_btn.add_css_class("flat")
+        details_btn.add_css_class("updater-changelog-link")
+        details_btn.set_halign(Gtk.Align.CENTER)
+        details_btn.set_cursor_from_name("pointer")
+        details_btn.connect(
+            "clicked",
+            lambda _b: _show_system_files_details_dialog(parent, repo, changed_system_files),
+        )
+        warn_box.append(warn_lbl)
+        warn_box.append(details_btn)
+        avail_page.append(warn_box)
 
     dont_show_cb = Gtk.CheckButton(label="Don't show this again")
     dont_show_cb.add_css_class("updater-checkbox")
@@ -403,7 +500,7 @@ def show_updater_dialog(
     # =========================================================================
     # Stage 4: Update Complete
     # =========================================================================
-    done_page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18)
+    done_page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
     done_page.set_valign(Gtk.Align.CENTER)
     done_page.set_halign(Gtk.Align.FILL)
 
@@ -411,21 +508,29 @@ def show_updater_dialog(
     done_title.add_css_class("updater-stage-title")
     done_title.set_halign(Gtk.Align.CENTER)
 
+    sys_apply_btn = Gtk.Button(label="Update System Files (Admin)")
+    sys_apply_btn.add_css_class("updater-btn-secondary")
+    sys_apply_btn.set_halign(Gtk.Align.CENTER)
+    sys_apply_btn.set_visible(False)
+
     restart_btn = Gtk.Button(label="Restart WaveController")
     restart_btn.add_css_class("updater-btn-primary")
     restart_btn.add_css_class("updater-restart-btn")
     restart_btn.set_halign(Gtk.Align.CENTER)
 
     sys_note_lbl = Gtk.Label(
-        label="Boot/udev rules also changed — run ./install.sh --upgrade when convenient."
+        label="Root-owned boot/udev rules also changed — apply now or run ./install.sh --upgrade later."
     )
     sys_note_lbl.add_css_class("updater-hint")
     sys_note_lbl.set_halign(Gtk.Align.CENTER)
     sys_note_lbl.set_justify(Gtk.Justification.CENTER)
     sys_note_lbl.set_wrap(True)
+    sys_note_lbl.set_margin_start(14)
+    sys_note_lbl.set_margin_end(14)
     sys_note_lbl.set_visible(False)
 
     done_page.append(done_title)
+    done_page.append(sys_apply_btn)
     done_page.append(restart_btn)
     done_page.append(sys_note_lbl)
     stack.add_named(done_page, "complete")
@@ -554,6 +659,9 @@ def show_updater_dialog(
                     inst_bar.set_fraction(1.0)
                     anim["stage"] = 0
                     state["result"] = res
+                    has_changed_sys = bool(res.system_files_changed and res.changed_system_files)
+                    sys_apply_btn.set_visible(has_changed_sys)
+                    sys_apply_btn.set_sensitive(has_changed_sys)
                     sys_note_lbl.set_visible(bool(res.system_files_changed))
                     _set_closable(True)
                     GLib.timeout_add(220, lambda: (stack.set_visible_child_name("complete"), False)[1])
@@ -602,6 +710,37 @@ def show_updater_dialog(
 
     close_btn.connect("clicked", _on_close_clicked)
     update_btn.connect("clicked", _on_update_clicked)
+
+    # Wire Stage 4 optional pkexec System Files button (only shown when root-owned files changed)
+    def _on_apply_sys_clicked(_btn):
+        res: Optional[UpdateResult] = state.get("result")
+        changed_paths = res.changed_system_files if res is not None else ()
+        if not changed_paths:
+            sys_apply_btn.set_visible(False)
+            return
+        sys_apply_btn.set_sensitive(False)
+        restart_btn.set_sensitive(False)
+        sys_note_lbl.set_text("Waiting for administrator approval…")
+        sys_note_lbl.set_visible(True)
+
+        def _pk_worker():
+            ok, msg = apply_system_files_via_pkexec(default_install_dir(), changed_paths)
+
+            def _finish():
+                restart_btn.set_sensitive(True)
+                sys_note_lbl.set_text(msg)
+                sys_note_lbl.set_visible(True)
+                if ok:
+                    sys_apply_btn.set_visible(False)
+                else:
+                    sys_apply_btn.set_sensitive(True)
+                return False
+
+            GLib.idle_add(_finish)
+
+        threading.Thread(target=_pk_worker, name="wc-updater-pkexec", daemon=True).start()
+
+    sys_apply_btn.connect("clicked", _on_apply_sys_clicked)
 
     # Wire Stage 4 Restart button
     def _on_restart_clicked(_btn):

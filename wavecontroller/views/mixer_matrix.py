@@ -144,6 +144,7 @@ class MixerMatrixView(Gtk.Box):
         scrolled.set_vexpand(True)
         self.fx_sidebar = FXSidebar(
             self.pipewire_mgr,
+            hardware_mgr=self.hardware_mgr,
             on_closed=self._hide_fx_sidebar,
             on_fx_changed=self._on_fx_sidebar_changed,
         )

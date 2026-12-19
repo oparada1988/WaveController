@@ -4,6 +4,27 @@ All notable changes to WaveController are documented in this file.
 
 ## [Unreleased]
 
+## [0.1.0.2] - 2026-12-18
+
+### Added
+- **Elgato Wave XLR Dock MK.2 (`0fd9:00c7`) & Wave FX MK.2 Protocol Support**:
+  - Implemented the native MK.2 / Wave FX USB Vendor Control protocol (`0xC1`/`0x41`, `bRequest=0x01`, Interface 3 AltSetting 0, automatic `0x0203`/`0x0103` bank probing, `LIBUSB_ERROR_IO` single-retry recovery, and FW `>= 1.0.15` ClipGuard 2.0 + Hardware Gain Lock handling) for **XLR Dock MK.2 (`0fd9:00c7`)** and **Wave XLR MK.2 (`0fd9:00b6`)**.
+  - Added full onboard **Hardware Wave FX (`HW • 0 ms`)** controls in **FXSidebar** and **Device Settings**: Hardware Low-Cut Filter, Expander (with Threshold/Ratio/Attack/Release/Range tuning), Voice Tune (+ Strength 0–100%), Compressor (with Threshold/Ratio/Attack/Release/Make-Up tuning), and an interactive **4-Band Hardware Parametric EQ** curve editor (`wave_fx_eq_dialog.py`) with draggable biquad nodes and vocal presets.
+  - Added official **XLR Dock MK.2** hero artwork (`ElgatoXLRDockMK2.png`, `ElgatoXLRDockMK2_small.png`) and monochrome sidebar symbolic icon (`elgato-xlr-dock-mk2-symbolic.svg`).
+- **Resizable Sidebar (`window.py`, `style.css`)**:
+  - Added a smooth `6 px` draggable resize sash (`68 px` collapsed minimum ↔ `295 px` expanded maximum) with double-click toggle, persisted `sidebar_width`, responsive `In / Out` badge hiding, ellipsized labels, and automatic centered icon-only transition matching the collapsed sidebar.
+- **Gated Root-Owned System File Updater (`updater.py`, `updater_dialog.py`)**:
+  - Added lightweight pre-download SHA-256 detection for root-owned system files (`/etc/udev/rules.d/99-elgato-wave.rules`, `/usr/local/bin/wavecontroller-hw-init`, `/etc/systemd/system/wavecontroller-boot.service`, `/etc/wireplumber/wireplumber.conf.d/51-wavecontroller-wave-xlr.conf`).
+  - Displays a transparent Stage 1 warning banner (*"This update includes root-owned system updates. Read here for more details"*) and offers an opt-in Stage 4 **"Update System Files (Admin)"** button via PolicyKit (`pkexec`) strictly when root-owned system files have changed.
+
+### Fixed
+- **Stream Deck XL V2 (`0fd9:008f`) PID Collision & USB Probe Backoff**:
+  - Corrected Gen 1 XLR Dock USB PID from `0x008F` (Stream Deck XL V2) to `0x00A6` across `elgato_wave.py`, `usb_hardware.py`, `device_settings.py`, `99-elgato-wave.rules`, and `wavecontroller_hw_init.py`, and added per-PID exponential probe backoff to prevent log flooding.
+- **`"MK.2"` Matching & WirePlumber Rules**:
+  - Fixed `"mk.2"` (dot-separated) capability/icon/hero matching so XLR Dock MK.2 reports its true `0–80 dB` preamp range and hides non-existent rotary knob diagnostics, and broadened `51-wavecontroller-wave-xlr.conf` to match `usb-Elgato(_Systems)?_Elgato_Wave_.*` and `XLR_Dock`.
+- **Generic USB Audio Device Controls (`usb_hardware.py`, `device_settings.py`, `pipewire_manager.py`)**:
+  - Added numeric PipeWire node-ID resolvers (`_resolve_sink_node_id()`, `_resolve_source_node_id()`) with `pactl` fallback for `wpctl` volume/mute commands, added `get_input_volume()`, scoped Elgato state strictly to `is_elgato`, targeted `toggle_mic_monitoring()` and `_play_test_chime()` to the selected `device_key`, filtered **Assigned Output Mix** to output (`sink`) mixes, and invalidated `_mix_node_ids_cache` on `target_device` updates.
+
 ## [0.1.0.1] - 2026-12-13
 
 ### Added

@@ -112,6 +112,34 @@ window.theme-midnight .wave-create-channel-box {
     font-weight: 600;
 }
 
+.wave-sidebar.sidebar-collapsed .wave-sidebar-row {
+    padding: 8px 0;
+    margin: 2px 8px;
+}
+
+.wave-sidebar.sidebar-collapsed .wave-sidebar-row > box {
+    margin: 0;
+    padding: 0;
+}
+
+.wave-sidebar-resize-handle {
+    background-color: transparent;
+    min-width: 6px;
+    margin-left: -3px;
+    margin-right: -2px;
+    transition: background-color 140ms ease;
+}
+
+.wave-sidebar-resize-handle:hover,
+.wave-sidebar-resize-handle.dragging {
+    background-color: alpha(@accent_bg_color, 0.45);
+}
+
+window.theme-midnight .wave-sidebar-resize-handle:hover,
+window.theme-midnight .wave-sidebar-resize-handle.dragging {
+    background-color: rgba(145, 70, 255, 0.50);
+}
+
 .wave-content-header {
     padding: 14px 20px;
     border-bottom: 1px solid @borders;
@@ -1233,6 +1261,23 @@ window.compact-mixer-window {
 
 .theme-midnight .updater-hint {
     color: rgba(228, 228, 231, 0.65);
+}
+
+.updater-sys-warning {
+    background-color: rgba(245, 158, 11, 0.12);
+    border: 1px solid rgba(245, 158, 11, 0.36);
+    border-radius: 8px;
+    padding: 6px 10px;
+}
+
+.updater-sys-warning-text {
+    font-size: 11.5px;
+    font-weight: 600;
+    color: #d97706;
+}
+
+.theme-midnight .updater-sys-warning-text {
+    color: #fbbf24;
 }
 
 .updater-checkbox {

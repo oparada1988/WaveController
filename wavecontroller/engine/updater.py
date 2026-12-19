@@ -20,6 +20,7 @@ import json
 import os
 import platform
 import re
+import shlex
 import shutil
 import stat
 import subprocess
@@ -65,11 +66,53 @@ class ManualCheckStatus:
 
 
 @dataclass(frozen=True)
+class SystemFileSpec:
+    rel_path: str
+    system_dest: Path
+    mode: int
+    label: str
+    reason: str
+
+
+SYSTEM_FILE_SPECS: tuple[SystemFileSpec, ...] = (
+    SystemFileSpec(
+        rel_path="data/99-elgato-wave.rules",
+        system_dest=Path("/etc/udev/rules.d/99-elgato-wave.rules"),
+        mode=0o644,
+        label="Elgato USB udev rules",
+        reason="Updates user-space USB device permissions and hotplug rules for Elgato Wave & XLR Dock hardware.",
+    ),
+    SystemFileSpec(
+        rel_path="scripts/wavecontroller_hw_init.py",
+        system_dest=Path("/usr/local/bin/wavecontroller-hw-init"),
+        mode=0o755,
+        label="Hardware boot pre-init helper",
+        reason="Restores saved Elgato preamp gain and DSP settings cleanly on boot and USB hotplug.",
+    ),
+    SystemFileSpec(
+        rel_path="data/wavecontroller-boot.service",
+        system_dest=Path("/etc/systemd/system/wavecontroller-boot.service"),
+        mode=0o644,
+        label="Boot pre-init systemd unit",
+        reason="Ensures Elgato hardware pre-initialization runs before desktop login.",
+    ),
+    SystemFileSpec(
+        rel_path="data/51-wavecontroller-wave-xlr.conf",
+        system_dest=Path("/etc/wireplumber/wireplumber.conf.d/51-wavecontroller-wave-xlr.conf"),
+        mode=0o644,
+        label="System WirePlumber studio profile",
+        reason="Applies 48 kHz lock, zero idle-suspend, and ALSA soft-mixer rules across all Elgato Wave & XLR Dock models.",
+    ),
+)
+
+
+@dataclass(frozen=True)
 class UpdateResult:
     installed_bin: Path
     remote_version: str
     wireplumber_changed: bool = False
     system_files_changed: bool = False
+    changed_system_files: tuple[str, ...] = ()
     sidecars_built: tuple[str, ...] = ()
 
 
@@ -772,28 +815,140 @@ def _atomic_swap_dir(src: Path, dst: Path, exclude_names: set[str]) -> None:
         shutil.rmtree(old_dir, ignore_errors=True)
 
 
-def _check_system_files_changed(source_root: Path) -> bool:
+def list_changed_system_files(
+    source_root: Path, specs: tuple[SystemFileSpec, ...] = SYSTEM_FILE_SPECS
+) -> tuple[str, ...]:
     """
-    Read-only check comparing root-owned system boot/udev/WirePlumber files
-    against the new release so we can display a subtle hint without ever calling sudo.
+    Read-only check returning relative paths of root-owned system files that
+    exist locally and differ from `source_root`, without ever invoking sudo.
     """
-    pairs = [
-        (source_root / "data" / "99-elgato-wave.rules", Path("/etc/udev/rules.d/99-elgato-wave.rules")),
-        (source_root / "scripts" / "wavecontroller_hw_init.py", Path("/usr/local/bin/wavecontroller-hw-init")),
-        (source_root / "data" / "wavecontroller-boot.service", Path("/etc/systemd/system/wavecontroller-boot.service")),
-        (
-            source_root / "data" / "51-wavecontroller-wave-xlr.conf",
-            Path("/etc/wireplumber/wireplumber.conf.d/51-wavecontroller-wave-xlr.conf"),
-        ),
-    ]
-    for src, dst in pairs:
+    changed: list[str] = []
+    for spec in specs:
+        src = source_root / spec.rel_path
+        dst = spec.system_dest
         if src.is_file() and dst.is_file():
             try:
                 if not filecmp.cmp(str(src), str(dst), shallow=False):
-                    return True
+                    changed.append(spec.rel_path)
             except OSError:
                 pass
-    return False
+    return tuple(changed)
+
+
+def _check_system_files_changed(source_root: Path) -> bool:
+    return bool(list_changed_system_files(source_root))
+
+
+def check_remote_system_files_changed(
+    repo: str,
+    timeout: float = 6.0,
+    specs: tuple[SystemFileSpec, ...] = SYSTEM_FILE_SPECS,
+) -> tuple[str, ...]:
+    """
+    Lightweight pre-download check for Stage 1 ('Update available'):
+    compares SHA-256 of each locally present root-owned system file against
+    its counterpart on GitHub `main`. Fails open cleanly on network errors.
+    """
+    changed: list[str] = []
+    for spec in specs:
+        if not spec.system_dest.is_file():
+            continue
+        try:
+            local_sha = compute_file_sha256(spec.system_dest)
+        except OSError:
+            continue
+        raw_url = f"https://raw.githubusercontent.com/{repo}/refs/heads/main/{spec.rel_path}"
+        try:
+            req = urllib.request.Request(raw_url, headers={"User-Agent": USER_AGENT})
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                remote_bytes = resp.read()
+            remote_sha = hashlib.sha256(remote_bytes).hexdigest().lower()
+            if remote_sha != local_sha:
+                changed.append(spec.rel_path)
+        except Exception:
+            continue
+    return tuple(changed)
+
+
+def describe_system_files(
+    rel_paths: tuple[str, ...], specs: tuple[SystemFileSpec, ...] = SYSTEM_FILE_SPECS
+) -> list[SystemFileSpec]:
+    """Maps changed relative paths to their human-readable SystemFileSpec entries."""
+    by_rel = {s.rel_path: s for s in specs}
+    return [by_rel[p] for p in rel_paths if p in by_rel]
+
+
+def apply_system_files_via_pkexec(
+    install_dir: Path,
+    changed_rel_paths: tuple[str, ...],
+    specs: tuple[SystemFileSpec, ...] = SYSTEM_FILE_SPECS,
+) -> tuple[bool, str]:
+    """
+    Updates ONLY the specified changed root-owned system files from the verified
+    user-space `install_dir` using native PolicyKit elevation (`pkexec`).
+    Never runs unless `changed_rel_paths` is non-empty.
+    """
+    if not changed_rel_paths:
+        return True, "System files are already up to date."
+
+    pkexec_bin = shutil.which("pkexec")
+    if not pkexec_bin:
+        return False, "PolicyKit (pkexec) is not available — run ./install.sh --upgrade in a terminal."
+
+    by_rel = {s.rel_path: s for s in specs}
+    steps: list[str] = []
+    reload_udev = False
+    reload_systemd = False
+
+    for rel in changed_rel_paths:
+        spec = by_rel.get(rel)
+        if spec is None:
+            continue
+        src = (install_dir / spec.rel_path).resolve()
+        if not src.is_file():
+            continue
+        mode_str = f"{spec.mode:04o}"
+        q_src = shlex.quote(str(src))
+        q_dst = shlex.quote(str(spec.system_dest))
+        steps.append(f"install -D -m {mode_str} {q_src} {q_dst}")
+        if spec.rel_path == "scripts/wavecontroller_hw_init.py":
+            steps.append(f"ln -sf {q_dst} /usr/bin/wavecontroller-hw-init")
+        elif spec.rel_path == "data/99-elgato-wave.rules":
+            reload_udev = True
+        elif spec.rel_path == "data/wavecontroller-boot.service":
+            reload_systemd = True
+
+    if not steps:
+        return True, "No updated system files found to apply."
+
+    if reload_udev:
+        steps.append("udevadm control --reload-rules || true")
+        steps.append("udevadm trigger --subsystem-match=usb --attr-match=idVendor=0fd9 || true")
+    if reload_systemd:
+        steps.append("systemctl daemon-reload || true")
+
+    cmd_script = "set -e\n" + "\n".join(steps) + "\n"
+    try:
+        res = subprocess.run(
+            [pkexec_bin, "/bin/sh", "-c", cmd_script],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return False, "Administrator prompt timed out — run ./install.sh --upgrade when convenient."
+    except Exception as e:
+        return False, f"Failed to launch administrator prompt: {e}"
+
+    if res.returncode == 0:
+        return True, "System boot/udev/WirePlumber files updated successfully."
+    if res.returncode in (126, 127):
+        return False, "Administrator approval cancelled — run ./install.sh --upgrade when convenient."
+    err_detail = (res.stderr or res.stdout or "").strip().splitlines()
+    msg = err_detail[-1] if err_detail else f"Exited with status {res.returncode}"
+    return False, f"System file update failed ({msg}) — you can still run ./install.sh --upgrade."
 
 
 def _install_desktop_icons(install_dir: Path, data_home: Path, ulog: UpdaterLogger) -> None:
@@ -919,7 +1074,7 @@ def install_user_artifacts(
 
     # 1. Atomically swap core application directories (preserving bin/ and user config)
     ulog.line(f"[WaveController Updater] Installing application files -> {install_dir}")
-    for dirname in ("wavecontroller", "assets", "data"):
+    for dirname in ("wavecontroller", "assets", "data", "scripts"):
         src_dir = source_root / dirname
         if src_dir.is_dir():
             _atomic_swap_dir(src_dir, install_dir / dirname, {"__pycache__"})
@@ -1056,11 +1211,12 @@ def install_user_artifacts(
         except OSError:
             pass
 
-    system_files_changed = _check_system_files_changed(source_root)
+    changed_system_files = list_changed_system_files(source_root)
+    system_files_changed = bool(changed_system_files)
     if system_files_changed:
         ulog.line(
-            "[WaveController Updater] Note: system boot/udev files differ from installed copies; "
-            "user may run ./install.sh --upgrade when convenient."
+            "[WaveController Updater] Note: root-owned system files differ from installed copies "
+            f"({', '.join(changed_system_files)}); optional pkexec update will be offered on completion."
         )
 
     on_install_progress(1.0)
@@ -1069,6 +1225,7 @@ def install_user_artifacts(
         remote_version=remote_version,
         wireplumber_changed=wireplumber_changed,
         system_files_changed=system_files_changed,
+        changed_system_files=changed_system_files,
         sidecars_built=tuple(installed_sidecars),
     )
 

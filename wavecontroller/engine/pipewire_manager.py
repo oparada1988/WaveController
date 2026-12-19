@@ -4613,12 +4613,18 @@ class PipeWireManager:
                         m["icon"] = icon
                     if target_device is not None:
                         m["target_device"] = target_device
+                        self._mix_node_ids_cache.pop(mix_id, None)
                     self._save_state_to_config(immediate=True)
 
                     def _bg_mix_update():
                         self._ensure_virtual_mix_nodes()
                         self._refresh_node_cache()
                         self._sync_channel_audio_routing(mix_id=mix_id)
+                        if target_device is not None and hasattr(self, "_sync_monitor_output_links"):
+                            try:
+                                self._sync_monitor_output_links()
+                            except Exception:
+                                pass
 
                     threading.Thread(target=_bg_mix_update, daemon=True).start()
                     return True
@@ -4984,9 +4990,11 @@ class PipeWireManager:
             res = "slack"
         elif "teams" in app_low:
             res = "teams"
+        elif any(token in app_low for token in ("xlr dock mk.2", "xlr_dock_mk.2", "xlr dock mk2", "xlr_dock_mk2", "xlr dock", "xlr_dock", "00c7", "00a6")):
+            res = "elgato-xlr-dock-mk2-symbolic"
         elif any(token in app_low for token in ("wave:3", "wave 3", "wave_3", "wave:1", "wave 1", "wave neo")) or any(pid in app_low for pid in ("0070", "006f", "009c")):
             res = "elgato-wave-3-symbolic"
-        elif any(token in app_low for token in ("wave xlr mk2", "wave_xlr_mk2", "mk2")) or "00b6" in app_low:
+        elif any(token in app_low for token in ("wave xlr mk.2", "wave_xlr_mk.2", "wave xlr mk2", "wave_xlr_mk2", "wave xlr pro", "wave_xlr_pro", "mk.2", "mk2")) or any(pid in app_low for pid in ("00b6", "00b4")):
             res = "elgato-wave-xlr-mk2-symbolic"
         elif app_low in ("elgato wave xlr", "wave xlr") or "007d" in app_low or app_low.startswith("elgato wave"):
             res = "elgato-wave-xlr-symbolic"

@@ -574,8 +574,12 @@ class ChannelCard(Gtk.Box):
             if dev_icon and dev_icon not in ("audio-input-microphone-symbolic", "network-offline-symbolic"):
                 return dev_icon
             dev_name_low = str(getattr(self.hardware_mgr, "device_name", "")).lower()
+            if any(x in dev_name_low for x in ("xlr dock", "xlr_dock", "00c7", "00a6")):
+                return "elgato-xlr-dock-mk2-symbolic"
             if any(x in dev_name_low for x in ("wave:3", "wave 3", "wave_3", "wave:1", "wave 1", "0070", "006f")):
                 return "elgato-wave-3-symbolic"
+            if any(x in dev_name_low for x in ("mk.2", "mk2", "00b6", "00b4")):
+                return "elgato-wave-xlr-mk2-symbolic"
             return "elgato-wave-xlr-symbolic"
 
         if str(self.channel_info.get("type", "")).lower() == "virtual":
@@ -590,6 +594,8 @@ class ChannelCard(Gtk.Box):
         generic_fallbacks = (
             "network-offline-symbolic",
             "elgato-wave-xlr-symbolic",
+            "elgato-wave-xlr-mk2-symbolic",
+            "elgato-xlr-dock-mk2-symbolic",
             "elgato-wave-3-symbolic",
             "audio-x-generic-symbolic",
             "audio-x-generic",
@@ -598,16 +604,17 @@ class ChannelCard(Gtk.Box):
             "application-default-icon",
             "audio-card-symbolic",
         )
+        elgato_icons = ("elgato-wave-xlr-symbolic", "elgato-wave-xlr-mk2-symbolic", "elgato-xlr-dock-mk2-symbolic", "elgato-wave-3-symbolic")
         if ch_icon and ch_icon not in generic_fallbacks:
             return ch_icon
-        elif ch_icon in ("elgato-wave-xlr-symbolic", "elgato-wave-3-symbolic") and self.is_wave_channel:
+        elif ch_icon in elgato_icons and self.is_wave_channel:
             return ch_icon
 
         assigned = self.pipewire_mgr.get_assigned_apps(self.channel_info["id"]) if self.pipewire_mgr else []
         primary_app = assigned[0] if assigned else self.channel_info.get("name", "")
         resolved = self.pipewire_mgr.resolve_icon_for_app(primary_app) if self.pipewire_mgr else None
         if not resolved or resolved in ("network-offline-symbolic", "audio-card-symbolic", "audio-x-generic-symbolic"):
-            if ch_icon and ch_icon != "network-offline-symbolic" and (ch_icon not in ("elgato-wave-xlr-symbolic", "elgato-wave-3-symbolic") or self.is_wave_channel):
+            if ch_icon and ch_icon != "network-offline-symbolic" and (ch_icon not in elgato_icons or self.is_wave_channel):
                 return ch_icon
             return "audio-input-microphone-symbolic" if self.channel_info.get("type") == "source" else "audio-card-symbolic"
         self.channel_info["icon"] = resolved
@@ -659,17 +666,29 @@ class ChannelCard(Gtk.Box):
         """Updates the FX badge button visuals to reflect active vs bypassed processing."""
         if hasattr(self, "fx_btn") and self.fx_btn:
             ch_id = self.channel_info.get("id", "")
+            sw_active = False
             if is_active is None:
                 if hasattr(self.pipewire_mgr, "fx_manager"):
-                    is_active = self.pipewire_mgr.fx_manager.is_fx_enabled(ch_id)
-                else:
-                    is_active = False
+                    sw_active = bool(self.pipewire_mgr.fx_manager.is_fx_enabled(ch_id))
+            else:
+                sw_active = bool(is_active)
 
-            if is_active:
+            hw_fx_names = []
+            if self.is_wave_channel and self.hardware_mgr and hasattr(self.hardware_mgr, "get_active_wave_fx_names"):
+                hw_fx_names = self.hardware_mgr.get_active_wave_fx_names()
+
+            effective_active = bool(sw_active or hw_fx_names)
+            if effective_active:
                 self.fx_btn.set_label("FX")
                 self.fx_btn.add_css_class("active-fx")
                 self.fx_btn.remove_css_class("dimmed-fx")
-                self.fx_btn.set_tooltip_text(f"Audio Effects Active for '{self.channel_info.get('name')}' (Click to configure)")
+                parts = []
+                if hw_fx_names:
+                    parts.append(f"Hardware Wave FX: {', '.join(hw_fx_names)}")
+                if sw_active:
+                    parts.append("Software DSP Active")
+                detail = " • ".join(parts) if parts else f"Audio Effects Active for '{self.channel_info.get('name')}'"
+                self.fx_btn.set_tooltip_text(f"{detail} (Click to configure)")
             else:
                 self.fx_btn.set_label("FX")
                 self.fx_btn.add_css_class("dimmed-fx")

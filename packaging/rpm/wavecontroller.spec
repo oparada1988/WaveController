@@ -1,5 +1,5 @@
 Name:           wavecontroller
-Version:        0.1.0.1
+Version:        0.1.0.2
 Release:        1%{?dist}
 Summary:        Elgato Wave Link & Advanced Multi-Track Virtual Mixer for Linux
 License:        GPL-3.0-or-later
@@ -149,6 +149,9 @@ fi
 %{_prefix}/lib/ladspa/*.so
 
 %changelog
+* Fri Dec 18 2026 Oscar Parada <oparada1988@gmail.com> - 0.1.0.2-1
+- Release v0.1.0.2: Native Elgato Wave FX MK.2 USB protocol (Wave XLR MK.2 & XLR Dock MK.2 0fd9:00c7), onboard Hardware Wave FX rack & interactive 4-band parametric EQ curve editor, XLR Dock MK.2 artwork & symbolic icon, Stream Deck XL V2 (008f) PID collision fix, generic USB audio device control fixes, resizable sidebar, and gated pkexec system-file updater warning
+
 * Sun Dec 13 2026 Oscar Parada <oparada1988@gmail.com> - 0.1.0.1-1
 - Release v0.1.0.1: Enclosed 4-stage Ballista-style self-updater, user-routed virtual sink protection, Focusrite/Pro-Audio AUX0/AUX1 port linking, serialized per-channel FX reloads with DSP fallback banner, Audio Flow muted-link feedback, smart Elgato startup guard, and prebuilt x86_64 native sidecar delivery
 

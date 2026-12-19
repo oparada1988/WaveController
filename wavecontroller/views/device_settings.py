@@ -4,6 +4,7 @@ gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
 from gi.repository import Gtk, Adw, GLib
 from ..utils.gtk_helpers import blocked_handler
+from .wave_fx_eq_dialog import WaveFxEqDialog
 
 class UnifiedDeviceSettingsView(Gtk.Box):
     """
@@ -31,8 +32,8 @@ class UnifiedDeviceSettingsView(Gtk.Box):
         dev_name_low = str(device_info.get("name", "")).lower()
         self.is_elgato = (
             device_info.get("is_elgato", False)
-            or any(w in dev_name_low for w in ("elgato", "wave xlr", "wave xlr mk2", "wave xlr pro", "xlr dock", "wave:3", "wave:1", "wave neo"))
-            or any(tok in self.device_key.lower() for tok in ("0fd9", "00b6", "00b4", "008f", "00c7"))
+            or any(w in dev_name_low for w in ("elgato", "wave xlr", "wave xlr mk.2", "wave xlr mk2", "wave xlr pro", "xlr dock", "wave:3", "wave:1", "wave neo"))
+            or any(tok in self.device_key.lower() for tok in ("0fd9", "00b6", "00b4", "00a6", "00c7"))
         )
         self.elgato_caps = (
             self.hardware_mgr.get_elgato_capabilities(self.device_key)
@@ -190,22 +191,107 @@ class UnifiedDeviceSettingsView(Gtk.Box):
                 grp_mic.add(listen_row)
 
                 # Hardware DSP & Filters
+                has_wave_fx = bool(self.elgato_caps.get("has_wave_fx_dsp", False))
                 if has_clipguard:
-                    self.clipguard_row = Adw.SwitchRow(title="Clipguard Protection", subtitle="Dual-stage analog limiter prevents vocal clipping")
+                    cg_title = "Clipguard 2.0 Protection" if has_wave_fx else "Clipguard Protection"
+                    cg_sub = "Dual-stage hardware limiter prevents vocal clipping" if has_wave_fx else "Dual-stage analog limiter prevents vocal clipping"
+                    self.clipguard_row = Adw.SwitchRow(title=cg_title, subtitle=cg_sub)
                     self.clipguard_row.set_active(self.hardware_mgr.clipguard_enabled)
                     self._clipguard_handler_id = self.clipguard_row.connect("notify::active", lambda r, *a: self.hardware_mgr.toggle_clipguard())
                     grp_mic.add(self.clipguard_row)
 
                 if has_low_cut:
-                    self.low_cut_row = Adw.ComboRow(title="Enhanced Low-Cut Filter", subtitle="Hardware DSP high-pass filter removing desk rumble")
-                    self.low_cut_model = Gtk.StringList.new(["Off", "80 Hz", "120 Hz"])
-                    self.low_cut_row.set_model(self.low_cut_model)
-                    self.low_cut_row.set_selected(1 if self.hardware_mgr.low_cut_filter == "80Hz" else (2 if self.hardware_mgr.low_cut_filter == "120Hz" else 0))
-                    self._low_cut_handler_id = self.low_cut_row.connect("notify::selected", self._on_low_cut_changed)
-                    grp_mic.add(self.low_cut_row)
+                    if has_wave_fx:
+                        self.low_cut_switch_row = Adw.SwitchRow(
+                            title="Hardware Low-Cut Filter",
+                            subtitle="Onboard Wave FX high-pass filter removing desk rumble"
+                        )
+                        lc_active = str(self.hardware_mgr.low_cut_filter).strip().lower() not in ("off", "0", "false", "")
+                        self.low_cut_switch_row.set_active(lc_active)
+                        self._low_cut_switch_handler_id = self.low_cut_switch_row.connect(
+                            "notify::active", lambda r, *a: self.hardware_mgr.set_low_cut("80Hz" if r.get_active() else "Off")
+                        )
+                        grp_mic.add(self.low_cut_switch_row)
+                    else:
+                        self.low_cut_row = Adw.ComboRow(title="Enhanced Low-Cut Filter", subtitle="Hardware DSP high-pass filter removing desk rumble")
+                        self.low_cut_model = Gtk.StringList.new(["Off", "80 Hz", "120 Hz"])
+                        self.low_cut_row.set_model(self.low_cut_model)
+                        self.low_cut_row.set_selected(1 if self.hardware_mgr.low_cut_filter == "80Hz" else (2 if self.hardware_mgr.low_cut_filter == "120Hz" else 0))
+                        self._low_cut_handler_id = self.low_cut_row.connect("notify::selected", self._on_low_cut_changed)
+                        grp_mic.add(self.low_cut_row)
+
+                if has_wave_fx:
+                    # Wave FX Processor — Onboard LEWITT Hardware DSP
+                    if bool(self.elgato_caps.get("has_expander", True)):
+                        self.expander_row = Adw.SwitchRow(
+                            title="Wave FX Expander",
+                            subtitle="Onboard LEWITT noise gate reducing background room noise"
+                        )
+                        self.expander_row.set_active(bool(getattr(self.hardware_mgr, "expander_enabled", False)))
+                        self._expander_handler_id = self.expander_row.connect(
+                            "notify::active", lambda r, *a: self.hardware_mgr.set_expander(r.get_active())
+                        )
+                        grp_mic.add(self.expander_row)
+
+                    if bool(self.elgato_caps.get("has_voice_tune", True)):
+                        vt_active = bool(getattr(self.hardware_mgr, "voice_tune_enabled", False))
+                        self.voice_tune_row = Adw.SwitchRow(
+                            title="Wave FX Voice Tune",
+                            subtitle="Onboard LEWITT vocal presence & tone shaping"
+                        )
+                        self.voice_tune_row.set_active(vt_active)
+                        self._voice_tune_handler_id = self.voice_tune_row.connect(
+                            "notify::active", self._on_voice_tune_toggled
+                        )
+                        grp_mic.add(self.voice_tune_row)
+
+                        vt_strength = int(getattr(self.hardware_mgr, "voice_tune_strength", 0))
+                        self.voice_tune_strength_row = Adw.ActionRow(
+                            title="Voice Tune Strength",
+                            subtitle=f"{vt_strength}%"
+                        )
+                        self.vt_adj = Gtk.Adjustment(value=vt_strength, lower=0, upper=100, step_increment=1, page_increment=5)
+                        self.vt_slider = Gtk.Scale(orientation=Gtk.Orientation.HORIZONTAL, adjustment=self.vt_adj)
+                        self.vt_slider.set_size_request(180, -1)
+                        self.vt_slider.set_valign(Gtk.Align.CENTER)
+                        self.vt_slider.set_sensitive(vt_active)
+                        self._vt_strength_handler_id = self.vt_slider.connect("value-changed", self._on_voice_tune_strength_changed)
+                        self.voice_tune_strength_row.add_suffix(self.vt_slider)
+                        grp_mic.add(self.voice_tune_strength_row)
+
+                    if bool(self.elgato_caps.get("has_compressor", True)):
+                        self.compressor_row = Adw.SwitchRow(
+                            title="Wave FX Compressor",
+                            subtitle="Onboard LEWITT studio dynamics compressor"
+                        )
+                        self.compressor_row.set_active(bool(getattr(self.hardware_mgr, "compressor_enabled", False)))
+                        self._compressor_handler_id = self.compressor_row.connect(
+                            "notify::active", lambda r, *a: self.hardware_mgr.set_compressor(r.get_active())
+                        )
+                        grp_mic.add(self.compressor_row)
+
+                    # Wave FX 4-Band Parametric Hardware EQ
+                    eq_row = Adw.ActionRow(
+                        title="Wave FX 4-Band Parametric EQ",
+                        subtitle="Onboard LEWITT hardware EQ (zero-latency monitor + capture)"
+                    )
+                    eq_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+                    eq_box.set_valign(Gtk.Align.CENTER)
+                    eq_edit_btn = Gtk.Button(label="Edit EQ…")
+                    eq_edit_btn.add_css_class("flat")
+                    eq_edit_btn.connect("clicked", self._on_open_hw_eq_dialog)
+                    self.hw_eq_switch = Gtk.Switch(active=bool(getattr(self.hardware_mgr, "hw_eq_enabled", False)))
+                    self.hw_eq_switch.set_valign(Gtk.Align.CENTER)
+                    self._hw_eq_handler_id = self.hw_eq_switch.connect(
+                        "notify::active", lambda s, *a: self.hardware_mgr.set_hw_eq(enabled=s.get_active())
+                    )
+                    eq_box.append(eq_edit_btn)
+                    eq_box.append(self.hw_eq_switch)
+                    eq_row.add_suffix(eq_box)
+                    grp_mic.add(eq_row)
             else:
                 # Generic Device Input Capture Level (0 to 100%)
-                curr_inp_vol = self.hardware_mgr.get_output_volume(self.device_key) # Reuses wpctl query
+                curr_inp_vol = self.hardware_mgr.get_input_volume(self.device_key)
                 self.gain_row = Adw.ActionRow(title="Input Capture Level", subtitle=f"{curr_inp_vol}%")
                 self.gain_adj = Gtk.Adjustment(value=curr_inp_vol, lower=0, upper=100, step_increment=1, page_increment=5)
                 self.gain_slider = Gtk.Scale(orientation=Gtk.Orientation.HORIZONTAL, adjustment=self.gain_adj)
@@ -274,20 +360,25 @@ class UnifiedDeviceSettingsView(Gtk.Box):
             mute_row.add_suffix(self.mute_btn)
             grp_out.add(mute_row)
 
-            # Assigned Mix Selection
+            # Assigned Mix Selection (Output / Sink mixes only)
             if self.pipewire_mgr:
-                self.mix_row = Adw.ComboRow(title="Assigned Output Mix", subtitle="Select which WaveController sub-mix routes to this output")
-                mix_names = [m.get("name", "Mix") for m in self.pipewire_mgr.mixes]
-                self.mix_model = Gtk.StringList.new(mix_names)
-                self.mix_row.set_model(self.mix_model)
-                
-                assigned_id = self.hardware_mgr.get_device_assigned_mix(self.device_key)
-                for idx, m in enumerate(self.pipewire_mgr.mixes):
-                    if m.get("id") == assigned_id:
-                        self.mix_row.set_selected(idx)
-                        break
-                self.mix_row.connect("notify::selected", self._on_assigned_mix_changed)
-                grp_out.add(self.mix_row)
+                self._output_mixes = [
+                    m for m in self.pipewire_mgr.mixes
+                    if m.get("type", "source" if m.get("id") not in ("personal", "personal_mix") else "sink") == "sink"
+                ]
+                if self._output_mixes:
+                    self.mix_row = Adw.ComboRow(title="Assigned Output Mix", subtitle="Select which WaveController sub-mix routes to this output")
+                    mix_names = [m.get("name", "Mix") for m in self._output_mixes]
+                    self.mix_model = Gtk.StringList.new(mix_names)
+                    self.mix_row.set_model(self.mix_model)
+
+                    assigned_id = self.hardware_mgr.get_device_assigned_mix(self.device_key)
+                    for idx, m in enumerate(self._output_mixes):
+                        if m.get("id") == assigned_id:
+                            self.mix_row.set_selected(idx)
+                            break
+                    self.mix_row.connect("notify::selected", self._on_assigned_mix_changed)
+                    grp_out.add(self.mix_row)
 
             # Test Sound Chime
             test_row = Adw.ActionRow(title="Audio Test Chime", subtitle="Play clean stereo chime to verify output")
@@ -331,10 +422,11 @@ class UnifiedDeviceSettingsView(Gtk.Box):
         cat = diag.get("category", "generic_usb")
 
         if cat == "elgato":
-            fw_version = diag.get("firmware_version", "v3.7.3 (USB DFU 1.10)")
-            serial = diag.get("serial", "DS16M2A01160")
+            fw_version = diag.get("firmware_version", "USB DFU 1.10 (Pending USB Sync)")
+            serial = diag.get("serial", "Unavailable")
             dial_mode = diag.get("dial_mode", "Gain")
             vendor = diag.get("vendor_info", "0x0FD9 (Elgato Systems GmbH)")
+            caps = diag.get("capabilities") or self.elgato_caps or {}
 
             fw_row = Adw.ActionRow(title="Firmware Version", subtitle=f"Installed: {fw_version}")
             update_btn = Gtk.Button(label="Check for Updates")
@@ -347,13 +439,13 @@ class UnifiedDeviceSettingsView(Gtk.Box):
             serial_row = Adw.ActionRow(title="Hardware Serial Number", subtitle=serial)
             grp_diag.add(serial_row)
 
-            self.dial_mode_row = Adw.ActionRow(title="Rotary Knob Dial Target", subtitle=f"Active Mode: {dial_mode}")
-            grp_diag.add(self.dial_mode_row)
+            if caps.get("has_dial_modes", False):
+                self.dial_mode_row = Adw.ActionRow(title="Rotary Knob Dial Target", subtitle=f"Active Mode: {dial_mode}")
+                grp_diag.add(self.dial_mode_row)
 
             usb_row = Adw.ActionRow(title="USB Interface &amp; Protocol", subtitle=f"{vendor} • {diag.get('bus_path', 'USB')}")
             grp_diag.add(usb_row)
 
-            caps = diag.get("capabilities") or self.elgato_caps or {}
             if caps:
                 cap_parts = [f"Preamp 0–{int(round(float(caps.get('gain_max_db', 75))))} dB"]
                 if int(caps.get("input_channels", 1)) > 1:
@@ -447,7 +539,7 @@ class UnifiedDeviceSettingsView(Gtk.Box):
 
     def _on_hardware_synced(self, curr: dict, changed: dict):
         """Called when physical rotary dial, 48V, or touch mute is adjusted on the hardware."""
-        if not self.get_mapped():
+        if not self.is_elgato or not self.get_mapped():
             return
         self._syncing_from_hw = True
         try:
@@ -471,12 +563,52 @@ class UnifiedDeviceSettingsView(Gtk.Box):
                     with blocked_handler(self.clipguard_row, getattr(self, "_clipguard_handler_id", None)):
                         self.clipguard_row.set_active(val)
 
-            if "low_cut" in changed and hasattr(self, "low_cut_row"):
+            if "low_cut" in changed:
                 mode = str(changed["low_cut"])
-                sel = 1 if mode == "80Hz" else (2 if mode == "120Hz" else 0)
-                if self.low_cut_row.get_selected() != sel:
-                    with blocked_handler(self.low_cut_row, getattr(self, "_low_cut_handler_id", None)):
-                        self.low_cut_row.set_selected(sel)
+                if hasattr(self, "low_cut_switch_row"):
+                    val = mode.strip().lower() not in ("off", "0", "false", "")
+                    if self.low_cut_switch_row.get_active() != val:
+                        with blocked_handler(self.low_cut_switch_row, getattr(self, "_low_cut_switch_handler_id", None)):
+                            self.low_cut_switch_row.set_active(val)
+                if hasattr(self, "low_cut_row"):
+                    sel = 1 if mode == "80Hz" else (2 if mode == "120Hz" else 0)
+                    if self.low_cut_row.get_selected() != sel:
+                        with blocked_handler(self.low_cut_row, getattr(self, "_low_cut_handler_id", None)):
+                            self.low_cut_row.set_selected(sel)
+
+            if "expander" in changed and hasattr(self, "expander_row"):
+                val = bool(changed["expander"])
+                if self.expander_row.get_active() != val:
+                    with blocked_handler(self.expander_row, getattr(self, "_expander_handler_id", None)):
+                        self.expander_row.set_active(val)
+
+            if "voice_tune" in changed and hasattr(self, "voice_tune_row"):
+                val = bool(changed["voice_tune"])
+                if self.voice_tune_row.get_active() != val:
+                    with blocked_handler(self.voice_tune_row, getattr(self, "_voice_tune_handler_id", None)):
+                        self.voice_tune_row.set_active(val)
+                if hasattr(self, "vt_slider"):
+                    self.vt_slider.set_sensitive(val)
+
+            if "voice_tune_strength" in changed and hasattr(self, "vt_adj") and hasattr(self, "vt_slider"):
+                val = int(round(changed["voice_tune_strength"]))
+                if int(round(self.vt_adj.get_value())) != val:
+                    with blocked_handler(self.vt_slider, getattr(self, "_vt_strength_handler_id", None)):
+                        self.vt_adj.set_value(val)
+                if hasattr(self, "voice_tune_strength_row"):
+                    self.voice_tune_strength_row.set_subtitle(f"{val}%")
+
+            if "compressor" in changed and hasattr(self, "compressor_row"):
+                val = bool(changed["compressor"])
+                if self.compressor_row.get_active() != val:
+                    with blocked_handler(self.compressor_row, getattr(self, "_compressor_handler_id", None)):
+                        self.compressor_row.set_active(val)
+
+            if "hw_eq_enabled" in changed and hasattr(self, "hw_eq_switch"):
+                val = bool(changed["hw_eq_enabled"])
+                if self.hw_eq_switch.get_active() != val:
+                    with blocked_handler(self.hw_eq_switch, getattr(self, "_hw_eq_handler_id", None)):
+                        self.hw_eq_switch.set_active(val)
 
             if "low_impedance" in changed and hasattr(self, "low_z_row"):
                 val = bool(changed["low_impedance"])
@@ -639,8 +771,31 @@ class UnifiedDeviceSettingsView(Gtk.Box):
         mode = "Off" if idx == 0 else ("80Hz" if idx == 1 else "120Hz")
         self.hardware_mgr.set_low_cut(mode)
 
+    def _on_voice_tune_toggled(self, row, *args):
+        if getattr(self, "_syncing_from_hw", False):
+            return
+        active = row.get_active()
+        if hasattr(self, "vt_slider"):
+            self.vt_slider.set_sensitive(active)
+        self.hardware_mgr.set_voice_tune(active)
+
+    def _on_voice_tune_strength_changed(self, scale):
+        if getattr(self, "_syncing_from_hw", False):
+            return
+        if hasattr(self, "vt_adj"):
+            val = int(round(self.vt_adj.get_value()))
+            self.hardware_mgr.set_voice_tune_strength(val)
+            if hasattr(self, "voice_tune_strength_row"):
+                self.voice_tune_strength_row.set_subtitle(f"{val}%")
+
+    def _on_open_hw_eq_dialog(self, _btn):
+        root = self.get_root()
+        win = root if isinstance(root, Gtk.Window) else None
+        dlg = WaveFxEqDialog(self.hardware_mgr, transient_for=win)
+        dlg.present()
+
     def _on_toggle_mic_listen(self, btn):
-        active = self.hardware_mgr.toggle_mic_monitoring()
+        active = self.hardware_mgr.toggle_mic_monitoring(self.device_key)
         if active:
             self.listen_btn.set_label("Stop Listening")
             self.listen_btn.add_css_class("suggested-action")
@@ -671,8 +826,11 @@ class UnifiedDeviceSettingsView(Gtk.Box):
 
     def _on_assigned_mix_changed(self, row, *args):
         idx = row.get_selected()
-        if self.pipewire_mgr and idx < len(self.pipewire_mgr.mixes):
-            mix = self.pipewire_mgr.mixes[idx]
+        mixes_list = getattr(self, "_output_mixes", None)
+        if mixes_list is None and self.pipewire_mgr:
+            mixes_list = self.pipewire_mgr.mixes
+        if self.pipewire_mgr and mixes_list and idx < len(mixes_list):
+            mix = mixes_list[idx]
             self.pipewire_mgr.update_mix(mix["id"], target_device=self.device_key)
             self.hardware_mgr.set_device_assigned_mix(self.device_key, mix["id"])
 
@@ -744,6 +902,12 @@ class UnifiedDeviceSettingsView(Gtk.Box):
             ("audio-card-symbolic", "Audio Interface / DAC"),
             ("computer-symbolic", "Computer / Built-in Audio"),
         ]
+        if self.is_elgato:
+            icons.extend([
+                ("elgato-xlr-dock-mk2-symbolic", "Elgato Wave XLR Dock MK.2"),
+                ("elgato-wave-xlr-mk2-symbolic", "Elgato Wave XLR MK.2"),
+                ("elgato-wave-xlr-symbolic", "Elgato Wave XLR"),
+            ])
 
         for idx, (icon_name, tooltip) in enumerate(icons):
             btn = Gtk.Button.new_from_icon_name(icon_name)
@@ -786,9 +950,18 @@ class UnifiedDeviceSettingsView(Gtk.Box):
     def _get_device_hero_image_path(self) -> str:
         title_text = self.title_lbl.get_text().lower()
         key_text = self.device_key.lower()
-        is_wave_3 = "wave:3" in title_text or "wave 3" in title_text or "wave_3" in key_text or "wave3" in key_text
-        is_wave_xlr_mk2 = "wave xlr mk2" in title_text or "wave_xlr_mk2" in key_text or "mk2" in title_text or "mk2" in key_text or "00b6" in key_text
-        if is_wave_3:
+        combined = f"{title_text} {key_text}"
+        is_xlr_dock_mk2 = any(tok in combined for tok in ("xlr dock mk.2", "xlr_dock_mk.2", "xlr dock mk2", "xlr_dock_mk2", "00c7", "xlr dock", "xlr_dock", "00a6"))
+        is_wave_3 = any(tok in combined for tok in ("wave:3", "wave 3", "wave_3", "wave3", "wave:1", "wave 1", "wave_1", "0070", "0088"))
+        is_wave_xlr_mk2 = any(tok in combined for tok in ("wave xlr mk.2", "wave_xlr_mk.2", "wave xlr mk2", "wave_xlr_mk2", "wave xlr pro", "wave_xlr_pro", "mk.2", "mk2", "00b6", "00b4"))
+        if is_xlr_dock_mk2:
+            candidates = [
+                os.path.join(os.path.dirname(__file__), "..", "..", "assets", "icons", "ElgatoXLRDockMK2_small.png"),
+                os.path.join(os.path.dirname(__file__), "..", "..", "assets", "icons", "ElgatoXLRDockMK2.png"),
+                os.path.expanduser("~/.local/share/wavecontroller/assets/icons/ElgatoXLRDockMK2_small.png"),
+                os.path.expanduser("~/.local/share/wavecontroller/assets/icons/ElgatoXLRDockMK2.png"),
+            ]
+        elif is_wave_3:
             candidates = [
                 os.path.join(os.path.dirname(__file__), "..", "..", "assets", "icons", "ElgatoWave3.png"),
                 os.path.expanduser("~/.local/share/wavecontroller/assets/icons/ElgatoWave3.png"),

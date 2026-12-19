@@ -56,6 +56,23 @@ class USBHardwareManager:
         self.monitor_mix = hw_settings.get("monitor_mix", 50)
         self.mic_pc_crossfade = self.monitor_mix
         self.low_impedance_mode = hw_settings.get("low_impedance", False)
+        self.expander_enabled = hw_settings.get("expander", False)
+        self.voice_tune_enabled = hw_settings.get("voice_tune", False)
+        self.voice_tune_strength = int(hw_settings.get("voice_tune_strength", 0))
+        self.compressor_enabled = hw_settings.get("compressor", False)
+        self.hw_eq_enabled = bool(hw_settings.get("hw_eq_enabled", False))
+        self.hw_eq_bands = list(hw_settings.get("hw_eq_bands") or [
+            {"index": 0, "enabled": True, "type": 0, "type_name": "High-Pass", "gain_db": 0.0, "freq_hz": 60, "q": 0.70},
+            {"index": 1, "enabled": True, "type": 1, "type_name": "Low Shelf", "gain_db": 0.0, "freq_hz": 200, "q": 1.00},
+            {"index": 2, "enabled": True, "type": 2, "type_name": "Bell", "gain_db": 0.0, "freq_hz": 1000, "q": 1.00},
+            {"index": 3, "enabled": True, "type": 4, "type_name": "High Shelf", "gain_db": 0.0, "freq_hz": 8000, "q": 0.70},
+        ])
+        self.hw_expander_params = dict(hw_settings.get("hw_expander_params") or {
+            "threshold_db": -44, "ratio": 2.0, "attack_ms": 10, "release_ms": 200, "range_db": 24,
+        })
+        self.hw_compressor_params = dict(hw_settings.get("hw_compressor_params") or {
+            "threshold_db": -12, "ratio": 4, "attack_ms": 10, "release_ms": 100, "makeup_db": 6,
+        })
         
         self.is_monitoring_mic = False
         self._loopback_proc = None
@@ -393,9 +410,9 @@ class USBHardwareManager:
 
             if active_mode == "gain":
                 # Mode 1 (LED 1): Mute / Unmute Microphone ONLY
-                target = self._resolve_source_target()
+                target_id = self._resolve_source_node_id()
                 try:
-                    subprocess.Popen(["wpctl", "set-mute", target, "1" if self.hardware_mute else "0"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    subprocess.Popen(["wpctl", "set-mute", target_id, "1" if self.hardware_mute else "0"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 except Exception:
                     pass
                 if getattr(self, "pipewire_mgr", None):
@@ -404,9 +421,9 @@ class USBHardwareManager:
 
             elif active_mode == "hp":
                 # Mode 2 (LED 2): Mute / Unmute Headphone Output Mix ONLY
-                target = self._resolve_sink_target()
+                target_id = self._resolve_sink_node_id()
                 try:
-                    subprocess.Popen(["wpctl", "set-mute", target, "1" if self.hardware_mute else "0"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    subprocess.Popen(["wpctl", "set-mute", target_id, "1" if self.hardware_mute else "0"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 except Exception:
                     pass
                 if getattr(self, "pipewire_mgr", None):
@@ -415,11 +432,11 @@ class USBHardwareManager:
 
             elif active_mode == "mix":
                 # Mode 3 (LED 3): Mutes BOTH Microphone AND Headphone Output
-                src_target = self._resolve_source_target()
-                sink_target = self._resolve_sink_target()
+                src_id = self._resolve_source_node_id()
+                sink_id = self._resolve_sink_node_id()
                 try:
-                    subprocess.Popen(["wpctl", "set-mute", src_target, "1" if self.hardware_mute else "0"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                    subprocess.Popen(["wpctl", "set-mute", sink_target, "1" if self.hardware_mute else "0"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    subprocess.Popen(["wpctl", "set-mute", src_id, "1" if self.hardware_mute else "0"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    subprocess.Popen(["wpctl", "set-mute", sink_id, "1" if self.hardware_mute else "0"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 except Exception:
                     pass
                 if getattr(self, "pipewire_mgr", None):
@@ -429,6 +446,24 @@ class USBHardwareManager:
                     self.pipewire_mgr.set_mix_master_mute(target_mix_id, self.hardware_mute)
 
             self.notify_hardware_listeners(curr, changed)
+
+        for key, attr in (
+            ("expander", "expander_enabled"),
+            ("voice_tune", "voice_tune_enabled"),
+            ("compressor", "compressor_enabled"),
+        ):
+            if key in changed:
+                setattr(self, attr, bool(changed[key]))
+        if "voice_tune_strength" in changed:
+            self.voice_tune_strength = int(round(float(changed["voice_tune_strength"])))
+        if "hw_eq_enabled" in changed:
+            self.hw_eq_enabled = bool(changed["hw_eq_enabled"])
+        if "hw_eq_bands" in changed and isinstance(changed["hw_eq_bands"], list) and changed["hw_eq_bands"]:
+            self.hw_eq_bands = [dict(b) for b in changed["hw_eq_bands"]]
+        if "hw_expander_params" in changed and isinstance(changed["hw_expander_params"], dict):
+            self.hw_expander_params.update(changed["hw_expander_params"])
+        if "hw_compressor_params" in changed and isinstance(changed["hw_compressor_params"], dict):
+            self.hw_compressor_params.update(changed["hw_compressor_params"])
 
         if "gain_db" in changed:
             recent_drag = (time.time() - getattr(self, "_last_gain_set_time", 0.0)) < 1.5
@@ -630,10 +665,11 @@ class USBHardwareManager:
             dev = elgato_manager.get_device()
             if dev and dev.is_connected():
                 if not self._elgato_initialized:
-                    self.apply_saved_hardware_settings(dev)
-                    self._elgato_initialized = True
-                    try:
-                        if not getattr(self, "_restoring_hardware", False):
+                    retains = bool(getattr(dev.profile, "retains_settings", False))
+                    if retains:
+                        # MK.2 / Wave FX hardware retains its own flash state; read authoritative live state
+                        # rather than stomping it with stale config from a previously attached Gen 1 unit.
+                        try:
                             init_st = dev.get_all_state()
                             if init_st.get("connected"):
                                 self.phantom_power_48v = bool(init_st.get("phantom_power", self.phantom_power_48v))
@@ -645,8 +681,61 @@ class USBHardwareManager:
                                 self.low_cut_filter = str(init_st.get("low_cut", self.low_cut_filter))
                                 self.low_impedance_mode = bool(init_st.get("low_impedance", self.low_impedance_mode))
                                 self.hardware_mute = bool(init_st.get("mute", self.hardware_mute))
-                    except Exception:
-                        pass
+                                self.expander_enabled = bool(init_st.get("expander", self.expander_enabled))
+                                self.voice_tune_enabled = bool(init_st.get("voice_tune", self.voice_tune_enabled))
+                                self.voice_tune_strength = int(round(init_st.get("voice_tune_strength", self.voice_tune_strength)))
+                                self.compressor_enabled = bool(init_st.get("compressor", self.compressor_enabled))
+                                self.hw_eq_enabled = bool(init_st.get("hw_eq_enabled", self.hw_eq_enabled))
+                                if init_st.get("hw_eq_bands"):
+                                    self.hw_eq_bands = [dict(b) for b in init_st["hw_eq_bands"]]
+                                if init_st.get("hw_expander_params"):
+                                    self.hw_expander_params = dict(init_st["hw_expander_params"])
+                                if init_st.get("hw_compressor_params"):
+                                    self.hw_compressor_params = dict(init_st["hw_compressor_params"])
+                                hw_cfg = dict(config_manager.get("hardware_settings", {}))
+                                hw_cfg.update({
+                                    "gain_db": self.hardware_gain_db,
+                                    "phantom_power": self.phantom_power_48v,
+                                    "headphone_volume": self.headphone_volume,
+                                    "monitor_mix": self.monitor_mix,
+                                    "clipguard": self.clipguard_enabled,
+                                    "low_cut": self.low_cut_filter,
+                                    "low_impedance": self.low_impedance_mode,
+                                    "expander": self.expander_enabled,
+                                    "voice_tune": self.voice_tune_enabled,
+                                    "voice_tune_strength": self.voice_tune_strength,
+                                    "compressor": self.compressor_enabled,
+                                    "hw_eq_enabled": self.hw_eq_enabled,
+                                    "hw_eq_bands": self.hw_eq_bands,
+                                    "hw_expander_params": self.hw_expander_params,
+                                    "hw_compressor_params": self.hw_compressor_params,
+                                    "last_elgato_serial": init_st.get("serial", ""),
+                                })
+                                config_manager.set("hardware_settings", hw_cfg, immediate=False)
+                                if hasattr(dev, "set_hardware_gain_lock") and self.exclusive_mic_lock:
+                                    dev.set_hardware_gain_lock(True)
+                                self.notify_hardware_listeners(init_st, init_st)
+                        except Exception as e:
+                            log.warning(f"[WaveController.Hardware] MK.2 initial state sync failed: {e}")
+                    else:
+                        self.apply_saved_hardware_settings(dev)
+                    self._elgato_initialized = True
+                    if not retains:
+                        try:
+                            if not getattr(self, "_restoring_hardware", False):
+                                init_st = dev.get_all_state()
+                                if init_st.get("connected"):
+                                    self.phantom_power_48v = bool(init_st.get("phantom_power", self.phantom_power_48v))
+                                    self.hardware_gain_db = int(round(init_st.get("gain_db", self.hardware_gain_db)))
+                                    self.headphone_volume = int(round(init_st.get("hp_volume_pct", self.headphone_volume)))
+                                    self.monitor_mix = int(round(init_st.get("monitor_mix_pct", self.monitor_mix)))
+                                    self.mic_pc_crossfade = self.monitor_mix
+                                    self.clipguard_enabled = bool(init_st.get("clipguard", self.clipguard_enabled))
+                                    self.low_cut_filter = str(init_st.get("low_cut", self.low_cut_filter))
+                                    self.low_impedance_mode = bool(init_st.get("low_impedance", self.low_impedance_mode))
+                                    self.hardware_mute = bool(init_st.get("mute", self.hardware_mute))
+                        except Exception:
+                            pass
         else:
             dev = elgato_manager.get_device()
             if not (dev and dev.is_connected()):
@@ -914,12 +1003,16 @@ class USBHardwareManager:
         form_factor = form_factor.lower()
         icon_name = icon_name.lower()
 
-        # 0a. Elgato Wave XLR Pro / MK2 / XLR Dock MK2
-        if any(token in name_low for token in ("wave xlr pro", "wave_xlr_pro", "00b4", "wave xlr mk2", "wave_xlr_mk2", "xlr dock mk2", "00c7", "mk2")) or "00b6" in name_low:
+        # 0a. Elgato Wave XLR Dock MK.2 / XLR Dock
+        if any(token in name_low for token in ("xlr dock mk.2", "xlr_dock_mk.2", "xlr dock mk2", "xlr_dock_mk2", "00c7", "xlr dock", "xlr_dock", "00a6")):
+            return "elgato-xlr-dock-mk2-symbolic"
+
+        # 0b. Elgato Wave XLR Pro / MK.2
+        if any(token in name_low for token in ("wave xlr pro", "wave_xlr_pro", "00b4", "wave xlr mk.2", "wave_xlr_mk.2", "wave xlr mk2", "wave_xlr_mk2", "00b6", "mk.2", "mk2")):
             return "elgato-wave-xlr-mk2-symbolic"
 
-        # 0b. Elgato Wave XLR / XLR Dock
-        if any(token in name_low for token in ("wave xlr", "wave_xlr", "xlr dock", "xlr_dock", "008f")) or "007d" in name_low:
+        # 0c. Elgato Wave XLR (Gen 1)
+        if any(token in name_low for token in ("wave xlr", "wave_xlr")) or "007d" in name_low:
             return "elgato-wave-xlr-symbolic"
 
         # 0c. Elgato Wave USB Microphones (Wave:3, Wave:1, Wave Neo)
@@ -958,9 +1051,11 @@ class USBHardwareManager:
         if not dev_key_or_name:
             if self.device_type == "elgato":
                 dev_name_low = str(getattr(self, "device_name", "")).lower()
+                if any(x in dev_name_low for x in ("xlr dock", "xlr_dock", "00c7", "00a6")):
+                    return "elgato-xlr-dock-mk2-symbolic"
                 if any(x in dev_name_low for x in ("wave:3", "wave 3", "wave_3", "wave:1", "wave 1", "wave neo", "0070", "006f", "009c")):
                     return "elgato-wave-3-symbolic"
-                elif any(x in dev_name_low for x in ("mk2", "00b6")):
+                elif any(x in dev_name_low for x in ("mk.2", "mk2", "00b6", "00b4")):
                     return "elgato-wave-xlr-mk2-symbolic"
                 return "elgato-wave-xlr-symbolic"
             return "audio-input-microphone-symbolic"
@@ -974,14 +1069,20 @@ class USBHardwareManager:
             if dev.get("name") == k_str or k_str.lower() in dev.get("name", "").lower():
                 return dev.get("icon", "audio-input-microphone-symbolic")
         k_lower = k_str.lower()
-        if any(w in k_lower for w in ("wave xlr pro", "wave_xlr_pro", "00b4", "wave xlr mk2", "wave_xlr_mk2", "xlr dock mk2", "00c7", "00b6", "mk2")):
+        if any(w in k_lower for w in ("xlr dock", "xlr_dock", "00c7", "00a6")):
+            return "elgato-xlr-dock-mk2-symbolic"
+        if any(w in k_lower for w in ("wave xlr pro", "wave_xlr_pro", "00b4", "wave xlr mk.2", "wave_xlr_mk.2", "wave xlr mk2", "wave_xlr_mk2", "00b6", "mk.2", "mk2")):
             return "elgato-wave-xlr-mk2-symbolic"
         if any(w in k_lower for w in ("wave:3", "wave 3", "wave_3", "wave:1", "wave 1", "wave_1", "wave neo", "wave_neo")) or any(pid in k_lower for pid in ("0070", "006f", "0088", "009c")):
             return "elgato-wave-3-symbolic"
-        if any(w in k_lower for w in ("wave xlr", "wave_xlr", "xlr dock", "xlr_dock", "008f")) or "007d" in k_lower or (k_str == self.device_name and self.device_type == "elgato"):
+        if any(w in k_lower for w in ("wave xlr", "wave_xlr")) or "007d" in k_lower or (k_str == self.device_name and self.device_type == "elgato"):
             dev_name_low = str(getattr(self, "device_name", "")).lower()
+            if any(x in dev_name_low for x in ("xlr dock", "xlr_dock", "00c7", "00a6")):
+                return "elgato-xlr-dock-mk2-symbolic"
             if any(x in dev_name_low for x in ("wave:3", "wave 3", "wave_3", "wave:1", "wave 1", "0070", "006f", "009c")):
                 return "elgato-wave-3-symbolic"
+            if any(x in dev_name_low for x in ("mk.2", "mk2", "00b6", "00b4")):
+                return "elgato-wave-xlr-mk2-symbolic"
             return "elgato-wave-xlr-symbolic"
         if any(m in k_str.lower() for m in ("mic", "fefine", "fifine", "capture", "input")):
             return "audio-input-microphone-symbolic"
@@ -1254,39 +1355,86 @@ class USBHardwareManager:
         return tracked
 
     # Volume & Mute Controls
-    def get_output_volume(self, sink_id_or_key: str = None) -> int:
-        target = self._resolve_sink_target(sink_id_or_key)
+    def _run_wpctl(self, args: list, pactl_fallback: list = None) -> tuple:
+        """Runs a wpctl command safely, logging errors and falling back to pactl when supplied."""
         try:
-            out = subprocess.check_output(["wpctl", "get-volume", target], text=True, stderr=subprocess.DEVNULL).strip()
+            res = subprocess.run(["wpctl", *args], capture_output=True, text=True, timeout=3.0)
+            if res.returncode == 0:
+                return True, res.stdout.strip()
+            log.debug(f"[WaveController.Hardware] wpctl {' '.join(args)} failed (rc={res.returncode}): {res.stderr.strip()}")
+        except Exception as e:
+            log.debug(f"[WaveController.Hardware] wpctl {' '.join(args)} exception: {e}")
+
+        if pactl_fallback:
+            try:
+                res2 = subprocess.run(["pactl", *pactl_fallback], capture_output=True, text=True, timeout=3.0)
+                if res2.returncode == 0:
+                    return True, res2.stdout.strip()
+                log.warning(f"[WaveController.Hardware] pactl {' '.join(pactl_fallback)} failed (rc={res2.returncode}): {res2.stderr.strip()}")
+            except Exception as e:
+                log.warning(f"[WaveController.Hardware] pactl {' '.join(pactl_fallback)} exception: {e}")
+        return False, ""
+
+    def get_input_volume(self, source_id_or_key: str = None) -> int:
+        target_id = self._resolve_source_node_id(source_id_or_key)
+        target_name = self._resolve_source_target(source_id_or_key)
+        ok, out = self._run_wpctl(
+            ["get-volume", target_id],
+            pactl_fallback=["get-source-volume", target_name] if target_name and target_name != "@DEFAULT_AUDIO_SOURCE@" else None,
+        )
+        if ok and out:
             m = re.search(r"Volume:\s*([\d\.]+)", out)
             if m:
-                return int(round(float(m.group(1)) * 100))
-        except Exception:
-            pass
-        return self.headphone_volume
+                return max(0, min(100, int(round(float(m.group(1)) * 100))))
+            m_pct = re.search(r"(\d+)%", out)
+            if m_pct:
+                return max(0, min(100, int(m_pct.group(1))))
+        return 100
+
+    def get_output_volume(self, sink_id_or_key: str = None) -> int:
+        is_elgato = self._is_target_elgato(sink_id_or_key)
+        target_id = self._resolve_sink_node_id(sink_id_or_key)
+        target_name = self._resolve_sink_target(sink_id_or_key)
+        ok, out = self._run_wpctl(
+            ["get-volume", target_id],
+            pactl_fallback=["get-sink-volume", target_name] if target_name and target_name != "@DEFAULT_AUDIO_SINK@" else None,
+        )
+        if ok and out:
+            m = re.search(r"Volume:\s*([\d\.]+)", out)
+            if m:
+                return max(0, min(100, int(round(float(m.group(1)) * 100))))
+            m_pct = re.search(r"(\d+)%", out)
+            if m_pct:
+                return max(0, min(100, int(m_pct.group(1))))
+        return self.headphone_volume if is_elgato else 100
 
     def set_output_volume(self, sink_id_or_key: str = None, volume_pct: int = 75, transient: bool = False):
-        self.headphone_volume = max(0, min(100, volume_pct))
-        hw = dict(config_manager.get("hardware_settings", {}))
-        hw["headphone_volume"] = self.headphone_volume
-        config_manager.set("hardware_settings", hw, immediate=False)
-        target = self._resolve_sink_target(sink_id_or_key)
-        vol_frac = max(0.0, min(1.5, self.headphone_volume / 100.0))
+        clamped_pct = max(0, min(100, int(round(volume_pct))))
         is_elgato = self._is_target_elgato(sink_id_or_key)
+        if is_elgato:
+            self.headphone_volume = clamped_pct
+            hw = dict(config_manager.get("hardware_settings", {}))
+            hw["headphone_volume"] = self.headphone_volume
+            config_manager.set("hardware_settings", hw, immediate=False)
+
+        target_name = self._resolve_sink_target(sink_id_or_key)
+        target_id = self._resolve_sink_node_id(sink_id_or_key)
+        vol_frac = max(0.0, min(1.5, clamped_pct / 100.0))
         if not is_elgato:
             # Never attenuate virtual WaveController mix sinks when changing output headphone volume!
-            # Only physical hardware sinks (e.g. Realtek ALSA) receive PipeWire volume.
-            is_virtual = "wavecontroller" in str(target).lower() or target == "@DEFAULT_AUDIO_SINK@"
+            # Only physical hardware sinks (e.g. Focusrite, Realtek ALSA) receive PipeWire volume.
+            is_virtual = "wavecontroller" in str(target_name).lower() or target_name == "@DEFAULT_AUDIO_SINK@"
             if not is_virtual:
-                try:
-                    subprocess.run(["wpctl", "set-volume", target, f"{vol_frac:.2f}"], stderr=subprocess.DEVNULL)
-                except Exception:
-                    pass
+                self._run_wpctl(
+                    ["set-volume", target_id, f"{vol_frac:.2f}"],
+                    pactl_fallback=["set-sink-volume", target_name, f"{clamped_pct}%"],
+                )
 
         # Sync to Elgato hardware if applicable
-        elgato_dev = elgato_manager.get_device()
-        if elgato_dev and is_elgato:
-            elgato_dev.set_headphone_volume_pct(self.headphone_volume, transient=transient)
+        if is_elgato:
+            elgato_dev = elgato_manager.get_device()
+            if elgato_dev:
+                elgato_dev.set_headphone_volume_pct(self.headphone_volume, transient=transient)
 
     def get_monitor_mix(self) -> int:
         elgato_dev = elgato_manager.get_device()
@@ -1341,6 +1489,9 @@ class USBHardwareManager:
         hw = dict(config_manager.get("hardware_settings", {}))
         hw["exclusive_mic_lock"] = self.exclusive_mic_lock
         config_manager.set("hardware_settings", hw, immediate=True)
+        elgato_dev = elgato_manager.get_device()
+        if elgato_dev and hasattr(elgato_dev, "set_hardware_gain_lock"):
+            elgato_dev.set_hardware_gain_lock(self.exclusive_mic_lock)
         if getattr(self, "pipewire_mgr", None) and hasattr(self.pipewire_mgr, "_enforce_exclusive_volume_guard"):
             self.pipewire_mgr._enforce_exclusive_volume_guard()
         self.notify_hardware_listeners({"exclusive_mic_lock": self.exclusive_mic_lock}, {"exclusive_mic_lock": self.exclusive_mic_lock})
@@ -1379,24 +1530,32 @@ class USBHardwareManager:
                 threading.Thread(target=_bg_refresh, daemon=True).start()
             return entry[0] if entry is not None else False
 
-        target = self._resolve_sink_target(sink_id_or_key)
-        try:
-            out = subprocess.check_output(["wpctl", "get-volume", target], text=True, stderr=subprocess.DEVNULL).strip()
-            muted = "[MUTED]" in out
+        target_id = self._resolve_sink_node_id(sink_id_or_key)
+        target_name = self._resolve_sink_target(sink_id_or_key)
+        ok, out = self._run_wpctl(
+            ["get-volume", target_id],
+            pactl_fallback=["get-sink-mute", target_name] if target_name and target_name != "@DEFAULT_AUDIO_SINK@" else None,
+        )
+        if ok:
+            muted = "[MUTED]" in out or "Mute: yes" in out
             self._output_mute_cache[cache_key] = (muted, time.monotonic())
             return muted
-        except Exception:
-            return False
+        return False
 
     def toggle_output_mute(self, sink_id_or_key: str = None, transient: bool = False) -> bool:
-        target = self._resolve_sink_target(sink_id_or_key)
-        try:
-            subprocess.run(["wpctl", "set-mute", target, "toggle"], stderr=subprocess.DEVNULL)
+        target_id = self._resolve_sink_node_id(sink_id_or_key)
+        target_name = self._resolve_sink_target(sink_id_or_key)
+        is_elgato = self._is_target_elgato(sink_id_or_key)
+        ok, _ = self._run_wpctl(
+            ["set-mute", target_id, "toggle"],
+            pactl_fallback=["set-sink-mute", target_name, "toggle"] if target_name and target_name != "@DEFAULT_AUDIO_SINK@" else None,
+        )
+        if ok:
             is_muted = self.get_output_mute(sink_id_or_key, cached=False)
-            self.set_mode_mute("hp", is_muted, transient=transient)
+            if is_elgato:
+                self.set_mode_mute("hp", is_muted, transient=transient)
             return is_muted
-        except Exception:
-            return False
+        return False
 
     def _get_elgato_output_mix_id(self) -> str:
         """Finds the mix bus mapped to the physical Elgato headphone DAC or configured assigned mix."""
@@ -1496,6 +1655,106 @@ class USBHardwareManager:
 
         return "@DEFAULT_AUDIO_SOURCE@"
 
+    def _resolve_sink_node_id(self, sink_id_or_key: str = None) -> str:
+        """Resolves a device_key, node.name, or numeric ID to a numeric PipeWire sink ID for wpctl."""
+        if not sink_id_or_key:
+            return "@DEFAULT_AUDIO_SINK@"
+        s_key = str(sink_id_or_key).strip()
+        if s_key.isdigit() or s_key.startswith("@DEFAULT_"):
+            return s_key
+
+        if s_key in self.discovered_devices:
+            dev = self.discovered_devices[s_key]
+            pid = dev.get("primary_sink_id")
+            if pid is not None:
+                return str(pid)
+            for s in dev.get("sinks", []):
+                if s.get("id") is not None:
+                    return str(s["id"])
+
+        for dev in self.discovered_devices.values():
+            for s in dev.get("sinks", []):
+                if s.get("name") == s_key and s.get("id") is not None:
+                    return str(s["id"])
+
+        self.detect_connected_hardware()
+        if s_key in self.discovered_devices:
+            dev = self.discovered_devices[s_key]
+            pid = dev.get("primary_sink_id")
+            if pid is not None:
+                return str(pid)
+            for s in dev.get("sinks", []):
+                if s.get("id") is not None:
+                    return str(s["id"])
+
+        clean_key = s_key.replace("alsa_card.", "").replace("alsa_output.", "").replace("usb-", "").lower().split("-00")[0]
+        try:
+            objs = safe_pw_dump()
+            for o in objs:
+                if o.get("type") == "PipeWire:Interface:Node":
+                    props = o.get("info", {}).get("props", {})
+                    if props.get("media.class") == "Audio/Sink":
+                        n_name = props.get("node.name", "")
+                        d_name = props.get("device.name", "")
+                        d_desc = props.get("device.description", "")
+                        n_desc = props.get("node.description", "")
+                        obj_id = str(o.get("id", ""))
+                        if s_key in (obj_id, n_name) or (clean_key and (clean_key in n_name.lower() or clean_key in d_name.lower() or clean_key in d_desc.lower() or clean_key in n_desc.lower())):
+                            return obj_id
+        except Exception:
+            pass
+        return "@DEFAULT_AUDIO_SINK@"
+
+    def _resolve_source_node_id(self, source_id_or_key: str = None) -> str:
+        """Resolves a device_key, node.name, or numeric ID to a numeric PipeWire source ID for wpctl."""
+        if not source_id_or_key:
+            return "@DEFAULT_AUDIO_SOURCE@"
+        s_key = str(source_id_or_key).strip()
+        if s_key.isdigit() or s_key.startswith("@DEFAULT_"):
+            return s_key
+
+        if s_key in self.discovered_devices:
+            dev = self.discovered_devices[s_key]
+            pid = dev.get("primary_source_id")
+            if pid is not None:
+                return str(pid)
+            for src in dev.get("sources", []):
+                if src.get("id") is not None:
+                    return str(src["id"])
+
+        for dev in self.discovered_devices.values():
+            for src in dev.get("sources", []):
+                if src.get("name") == s_key and src.get("id") is not None:
+                    return str(src["id"])
+
+        self.detect_connected_hardware()
+        if s_key in self.discovered_devices:
+            dev = self.discovered_devices[s_key]
+            pid = dev.get("primary_source_id")
+            if pid is not None:
+                return str(pid)
+            for src in dev.get("sources", []):
+                if src.get("id") is not None:
+                    return str(src["id"])
+
+        clean_key = s_key.replace("alsa_card.", "").replace("alsa_input.", "").replace("usb-", "").lower().split("-00")[0]
+        try:
+            objs = safe_pw_dump()
+            for o in objs:
+                if o.get("type") == "PipeWire:Interface:Node":
+                    props = o.get("info", {}).get("props", {})
+                    if props.get("media.class") == "Audio/Source":
+                        n_name = props.get("node.name", "")
+                        d_name = props.get("device.name", "")
+                        d_desc = props.get("device.description", "")
+                        n_desc = props.get("node.description", "")
+                        obj_id = str(o.get("id", ""))
+                        if s_key in (obj_id, n_name) or (clean_key and (clean_key in n_name.lower() or clean_key in d_name.lower() or clean_key in d_desc.lower() or clean_key in n_desc.lower())):
+                            return obj_id
+        except Exception:
+            pass
+        return "@DEFAULT_AUDIO_SOURCE@"
+
     def _is_target_elgato(self, key_or_id: str = None) -> bool:
         elgato_dev = elgato_manager.get_device()
         has_elgato = bool(elgato_dev and getattr(elgato_dev, "is_connected", False))
@@ -1507,7 +1766,7 @@ class USBHardwareManager:
         k_low = k.lower()
         return any(
             w in k_low
-            for w in ("elgato", "wave_xlr", "wave xlr", "xlr dock", "xlr_dock", "wave:3", "wave:1", "wave neo", "wave_neo", "0fd9", "00b4", "00b6", "008f", "00c7")
+            for w in ("elgato", "wave_xlr", "wave xlr", "xlr dock", "xlr_dock", "wave:3", "wave:1", "wave neo", "wave_neo", "0fd9", "00b4", "00b6", "00a6", "00c7")
         ) or k_low.startswith("elgato_wave") or k == self.device_name
 
     def get_elgato_capabilities(self, key_or_name: str = None) -> dict:
@@ -1518,11 +1777,11 @@ class USBHardwareManager:
                 return None
             if any(tok in hint for tok in ("wave xlr pro", "wave_xlr_pro", "00b4")):
                 return dict(PROFILE_WAVE_XLR_PRO.capabilities)
-            if any(tok in hint for tok in ("xlr dock mk2", "xlr_dock_mk2", "00c7")):
+            if any(tok in hint for tok in ("xlr dock mk.2", "xlr_dock_mk.2", "xlr dock mk2", "xlr_dock_mk2", "00c7")):
                 return dict(PROFILE_XLR_DOCK_MK2.capabilities)
-            if any(tok in hint for tok in ("xlr dock", "xlr_dock", "008f")):
+            if any(tok in hint for tok in ("xlr dock", "xlr_dock", "00a6")):
                 return dict(PROFILE_XLR_DOCK.capabilities)
-            if any(tok in hint for tok in ("wave xlr mk2", "wave_xlr_mk2", "00b6", "mk2")):
+            if any(tok in hint for tok in ("wave xlr mk.2", "wave_xlr_mk.2", "wave xlr mk2", "wave_xlr_mk2", "00b6", "mk.2", "mk2")):
                 return dict(PROFILE_WAVE_XLR_MK2.capabilities)
             if any(tok in hint for tok in ("wave:1", "wave 1", "wave_1", "0088")):
                 return dict(PROFILE_WAVE_1.capabilities)
@@ -1568,12 +1827,14 @@ class USBHardwareManager:
                 elgato_dev.set_gain_db(self.hardware_gain_db, transient=transient)
             self.notify_hardware_listeners({"gain_db": self.hardware_gain_db}, {"gain_db": self.hardware_gain_db})
         else:
-            vol_pct = max(0.0, min(1.5, float(gain_db) / 100.0))
-            target = self._resolve_source_target(source_id_or_key)
-            try:
-                subprocess.run(["wpctl", "set-volume", target, f"{vol_pct:.2f}"], stderr=subprocess.DEVNULL)
-            except Exception:
-                pass
+            clamped_pct = max(0, min(150, int(round(float(gain_db)))))
+            vol_pct = clamped_pct / 100.0
+            target_id = self._resolve_source_node_id(source_id_or_key)
+            target_name = self._resolve_source_target(source_id_or_key)
+            self._run_wpctl(
+                ["set-volume", target_id, f"{vol_pct:.2f}"],
+                pactl_fallback=["set-source-volume", target_name, f"{clamped_pct}%"] if target_name and target_name != "@DEFAULT_AUDIO_SOURCE@" else None,
+            )
 
     def set_phantom_power(self, enabled: bool) -> bool:
         self.phantom_power_48v = bool(enabled)
@@ -1621,15 +1882,118 @@ class USBHardwareManager:
         self.notify_hardware_listeners({"low_impedance": self.low_impedance_mode}, {"low_impedance": self.low_impedance_mode})
         return self.low_impedance_mode
 
+    # --- Wave FX Onboard DSP Controls (MK.2 / XLR Dock MK.2) ---
+    def set_expander(self, enabled: bool) -> bool:
+        self.expander_enabled = bool(enabled)
+        hw = dict(config_manager.get("hardware_settings", {}))
+        hw["expander"] = self.expander_enabled
+        config_manager.set("hardware_settings", hw)
+        elgato_dev = elgato_manager.get_device()
+        if elgato_dev and hasattr(elgato_dev, "set_expander"):
+            elgato_dev.set_expander(self.expander_enabled)
+        self.notify_hardware_listeners({"expander": self.expander_enabled}, {"expander": self.expander_enabled})
+        return self.expander_enabled
+
+    def set_voice_tune(self, enabled: bool) -> bool:
+        self.voice_tune_enabled = bool(enabled)
+        hw = dict(config_manager.get("hardware_settings", {}))
+        hw["voice_tune"] = self.voice_tune_enabled
+        config_manager.set("hardware_settings", hw)
+        elgato_dev = elgato_manager.get_device()
+        if elgato_dev and hasattr(elgato_dev, "set_voice_tune"):
+            elgato_dev.set_voice_tune(self.voice_tune_enabled)
+        self.notify_hardware_listeners({"voice_tune": self.voice_tune_enabled}, {"voice_tune": self.voice_tune_enabled})
+        return self.voice_tune_enabled
+
+    def set_voice_tune_strength(self, strength: int) -> int:
+        self.voice_tune_strength = max(0, min(100, int(round(float(strength)))))
+        hw = dict(config_manager.get("hardware_settings", {}))
+        hw["voice_tune_strength"] = self.voice_tune_strength
+        config_manager.set("hardware_settings", hw, immediate=False)
+        elgato_dev = elgato_manager.get_device()
+        if elgato_dev and hasattr(elgato_dev, "set_voice_tune_strength"):
+            elgato_dev.set_voice_tune_strength(self.voice_tune_strength)
+        self.notify_hardware_listeners({"voice_tune_strength": self.voice_tune_strength}, {"voice_tune_strength": self.voice_tune_strength})
+        return self.voice_tune_strength
+
+    def set_compressor(self, enabled: bool) -> bool:
+        self.compressor_enabled = bool(enabled)
+        hw = dict(config_manager.get("hardware_settings", {}))
+        hw["compressor"] = self.compressor_enabled
+        config_manager.set("hardware_settings", hw)
+        elgato_dev = elgato_manager.get_device()
+        if elgato_dev and hasattr(elgato_dev, "set_compressor"):
+            elgato_dev.set_compressor(self.compressor_enabled)
+        self.notify_hardware_listeners({"compressor": self.compressor_enabled}, {"compressor": self.compressor_enabled})
+        return self.compressor_enabled
+
+    def set_hw_eq(self, enabled: bool = None, bands: list = None):
+        if enabled is not None:
+            self.hw_eq_enabled = bool(enabled)
+        if bands is not None:
+            self.hw_eq_bands = [dict(b) for b in bands[:4]]
+        hw = dict(config_manager.get("hardware_settings", {}))
+        hw["hw_eq_enabled"] = self.hw_eq_enabled
+        hw["hw_eq_bands"] = self.hw_eq_bands
+        config_manager.set("hardware_settings", hw, immediate=False)
+        elgato_dev = elgato_manager.get_device()
+        if elgato_dev and hasattr(elgato_dev, "set_eq"):
+            elgato_dev.set_eq(enabled=enabled, bands=bands)
+        payload = {"hw_eq_enabled": self.hw_eq_enabled, "hw_eq_bands": self.hw_eq_bands}
+        self.notify_hardware_listeners(payload, payload)
+
+    def set_hw_expander_params(self, params: dict):
+        if not params:
+            return
+        self.hw_expander_params.update(params)
+        hw = dict(config_manager.get("hardware_settings", {}))
+        hw["hw_expander_params"] = dict(self.hw_expander_params)
+        config_manager.set("hardware_settings", hw, immediate=False)
+        elgato_dev = elgato_manager.get_device()
+        if elgato_dev and hasattr(elgato_dev, "set_expander_params"):
+            elgato_dev.set_expander_params(params)
+        self.notify_hardware_listeners({"hw_expander_params": dict(self.hw_expander_params)}, {"hw_expander_params": dict(self.hw_expander_params)})
+
+    def set_hw_compressor_params(self, params: dict):
+        if not params:
+            return
+        self.hw_compressor_params.update(params)
+        hw = dict(config_manager.get("hardware_settings", {}))
+        hw["hw_compressor_params"] = dict(self.hw_compressor_params)
+        config_manager.set("hardware_settings", hw, immediate=False)
+        elgato_dev = elgato_manager.get_device()
+        if elgato_dev and hasattr(elgato_dev, "set_compressor_params"):
+            elgato_dev.set_compressor_params(params)
+        self.notify_hardware_listeners({"hw_compressor_params": dict(self.hw_compressor_params)}, {"hw_compressor_params": dict(self.hw_compressor_params)})
+
+    def get_active_wave_fx_names(self) -> list:
+        """Returns list of currently active onboard Hardware Wave FX processor names."""
+        caps = self.get_elgato_capabilities()
+        if not caps.get("has_wave_fx_dsp", False):
+            return []
+        active = []
+        if str(self.low_cut_filter).strip().lower() not in ("off", "0", "false", ""):
+            active.append("Low-Cut")
+        if self.expander_enabled:
+            active.append("Expander")
+        if self.voice_tune_enabled:
+            active.append("Voice Tune")
+        if self.compressor_enabled:
+            active.append("Compressor")
+        if self.hw_eq_enabled:
+            active.append("4-Band EQ")
+        return active
+
     def toggle_mute(self, source_id_or_key: str = None, transient: bool = False) -> bool:
         self.hardware_mute = not self.hardware_mute
-        target = self._resolve_source_target(source_id_or_key)
-        try:
-            subprocess.run(["wpctl", "set-mute", target, "1" if self.hardware_mute else "0"], stderr=subprocess.DEVNULL)
-        except Exception:
-            pass
-        
-        self.set_mode_mute("gain", self.hardware_mute, transient=transient)
+        target_id = self._resolve_source_node_id(source_id_or_key)
+        target_name = self._resolve_source_target(source_id_or_key)
+        self._run_wpctl(
+            ["set-mute", target_id, "1" if self.hardware_mute else "0"],
+            pactl_fallback=["set-source-mute", target_name, "1" if self.hardware_mute else "0"] if target_name and target_name != "@DEFAULT_AUDIO_SOURCE@" else None,
+        )
+        if self._is_target_elgato(source_id_or_key):
+            self.set_mode_mute("gain", self.hardware_mute, transient=transient)
         return self.hardware_mute
 
     def get_elgato_device_info(self) -> dict:
@@ -1657,22 +2021,43 @@ class USBHardwareManager:
             elgato_dev = elgato_manager.get_device()
             hw_info = elgato_dev.get_all_state() if elgato_dev else {}
             caps = hw_info.get("capabilities") or self.get_elgato_capabilities(k)
-            fw_ver = hw_info.get("fw_version") or "Unknown"
-            serial = hw_info.get("serial") or "Unavailable"
+            fw_ver = hw_info.get("fw_version") or ""
+            serial = hw_info.get("serial") or ""
+            bus_path = dev.get("bus_path") or ""
+
+            # Enrich serial / bus_path from PipeWire Device metadata when USB transport is offline
+            if not serial or not bus_path:
+                try:
+                    for o in safe_pw_dump():
+                        if o.get("type") == "PipeWire:Interface:Device":
+                            props = o.get("info", {}).get("props", {})
+                            b_id = props.get("device.bus-id") or props.get("device.name") or ""
+                            d_name_prop = props.get("device.name") or ""
+                            if k in (b_id, d_name_prop) or b_id in k or d_name_prop in k:
+                                if not serial:
+                                    raw_ser = str(props.get("device.serial", "") or "")
+                                    # Extract hardware serial token after last '_' if PipeWire prepends product name
+                                    serial = raw_ser.rsplit("_", 1)[-1] if "_" in raw_ser else raw_ser
+                                if not bus_path:
+                                    bus_path = str(props.get("device.bus-path", "") or "")
+                                break
+                except Exception:
+                    pass
+
             dial_mode = str(hw_info.get("dial_mode", "gain")).capitalize()
             vid_pid = f"{caps.get('vid', '0x0FD9')}:{caps.get('pid', '0x007D')} (Elgato Systems GmbH)"
-            bus_path = dev.get("bus_path") or "USB 3.0 / 2.0 Host Port"
+            fw_display = f"v{fw_ver} (USB DFU 1.10)" if fw_ver and fw_ver != "Unknown" else "USB DFU 1.10 (Pending USB Sync)"
 
             return {
                 "category": "elgato",
                 "model_name": caps.get("display_name", dev_name),
                 "capabilities": caps,
                 "architecture": "Elgato Vendor Hardware Protocol (USB DFU 1.10)",
-                "firmware_version": f"v{fw_ver} (USB DFU 1.10)",
-                "serial": serial,
+                "firmware_version": fw_display,
+                "serial": serial or "Unavailable",
                 "vendor_info": vid_pid,
                 "dial_mode": dial_mode,
-                "bus_path": bus_path,
+                "bus_path": bus_path or "USB 3.0 / 2.0 Host Port",
                 "can_check_updates": True
             }
 
@@ -1741,8 +2126,8 @@ class USBHardwareManager:
             "can_check_updates": False
         }
 
-    def toggle_mic_monitoring(self) -> bool:
-        """Toggles live microphone loopback to headphones for instant testing."""
+    def toggle_mic_monitoring(self, device_key: str = None) -> bool:
+        """Toggles live microphone loopback to headphones for instant testing on the selected device."""
         if self.is_monitoring_mic:
             if self._loopback_proc:
                 try:
@@ -1753,18 +2138,35 @@ class USBHardwareManager:
             self.is_monitoring_mic = False
         else:
             try:
+                src_node = self._resolve_source_target(device_key)
+                sink_node = self._resolve_sink_target(device_key)
+                if not sink_node or sink_node == "@DEFAULT_AUDIO_SINK@":
+                    # Input-only microphone: route monitoring to the user's configured default output device
+                    default_out = config_manager.get("default_output_device", "") or config_manager.get("primary_device_key", "")
+                    if default_out:
+                        sink_node = self._resolve_sink_target(default_out)
+
+                cap_props = 'media.class=Stream/Input/Audio application.id=org.PulseAudio.pavucontrol media.role=volume-control'
+                if src_node and src_node != "@DEFAULT_AUDIO_SOURCE@":
+                    cap_props += f' target.object="{src_node}" node.dont-reconnect=true'
+
+                play_props = 'media.class=Stream/Output/Audio'
+                if sink_node and sink_node != "@DEFAULT_AUDIO_SINK@":
+                    play_props += f' target.object="{sink_node}" node.dont-reconnect=true'
+
                 self._loopback_proc = subprocess.Popen(
                     [
                         "pw-loopback",
                         "--latency=20ms",
-                        "--capture-props={ media.class=Stream/Input/Audio application.id=org.PulseAudio.pavucontrol media.role=volume-control }",
-                        "--playback-props={ media.class=Stream/Output/Audio }"
+                        f"--capture-props={{ {cap_props} }}",
+                        f"--playback-props={{ {play_props} }}",
                     ],
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL
                 )
                 self.is_monitoring_mic = True
-            except Exception:
+            except Exception as e:
+                log.warning(f"[WaveController.Hardware] toggle_mic_monitoring failed for {device_key}: {e}")
                 self.is_monitoring_mic = False
         return self.is_monitoring_mic
 
@@ -1792,19 +2194,29 @@ class USBHardwareManager:
 
         if target_node and target_node != "@DEFAULT_AUDIO_SINK@":
             try:
-                cmd = [
-                    "pw-play",
-                    f"--target={target_node}",
-                    "-P", f"{{ target.object={target_node} node.dont-reconnect=true node.autoconnect=true }}",
-                    target_sound
-                ]
-                res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                res = subprocess.run(
+                    ["pw-play", f"--target={target_node}", target_sound],
+                    capture_output=True, text=True, timeout=10.0
+                )
                 if res.returncode == 0:
                     return
-            except Exception:
-                pass
+                log.debug(f"[WaveController.Hardware] pw-play --target={target_node} failed: {res.stderr.strip()}")
+            except Exception as e:
+                log.debug(f"[WaveController.Hardware] pw-play exception: {e}")
+
+            try:
+                res2 = subprocess.run(
+                    ["paplay", f"--device={target_node}", target_sound],
+                    capture_output=True, text=True, timeout=10.0
+                )
+                if res2.returncode == 0:
+                    return
+                log.warning(f"[WaveController.Hardware] paplay --device={target_node} failed: {res2.stderr.strip()}")
+            except Exception as e:
+                log.warning(f"[WaveController.Hardware] paplay exception: {e}")
+            return
 
         try:
-            subprocess.run(["pw-play", target_sound], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            subprocess.run(["pw-play", target_sound], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10.0)
         except Exception:
             pass

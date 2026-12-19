@@ -191,3 +191,102 @@ def test_resolve_local_version_supports_fake_env(monkeypatch):
     assert updater.resolve_local_version() == __version__
     monkeypatch.setenv("WAVECONTROLLER_FAKE_VERSION", "0.0.1.0")
     assert updater.resolve_local_version() == "0.0.1.0"
+
+
+def test_list_and_remote_system_file_diff_detection(monkeypatch, tmp_path):
+    src = tmp_path / "src"
+    sys_dir = tmp_path / "etc"
+    (src / "data").mkdir(parents=True)
+    sys_dir.mkdir(parents=True)
+
+    src_rules = src / "data" / "99-elgato-wave.rules"
+    dst_rules = sys_dir / "99-elgato-wave.rules"
+    src_rules.write_text("# updated v2\n", encoding="utf-8")
+    dst_rules.write_text("# old v1\n", encoding="utf-8")
+
+    src_wp = src / "data" / "51-wavecontroller-wave-xlr.conf"
+    dst_wp = sys_dir / "51-wavecontroller-wave-xlr.conf"
+    src_wp.write_text("# identical\n", encoding="utf-8")
+    dst_wp.write_text("# identical\n", encoding="utf-8")
+
+    specs = (
+        updater.SystemFileSpec("data/99-elgato-wave.rules", dst_rules, 0o644, "udev", "udev reason"),
+        updater.SystemFileSpec("data/51-wavecontroller-wave-xlr.conf", dst_wp, 0o644, "wp", "wp reason"),
+    )
+
+    # Local diff detects only the changed file
+    assert updater.list_changed_system_files(src, specs=specs) == ("data/99-elgato-wave.rules",)
+
+    # Remote pre-download SHA-256 check matches the same changed file
+    class _FakeResp:
+        def __init__(self, body: bytes):
+            self._body = body
+        def read(self):
+            return self._body
+        def __enter__(self):
+            return self
+        def __exit__(self, *a):
+            return False
+
+    def _fake_urlopen(req, timeout=6.0):
+        url = req.full_url
+        if url.endswith("data/99-elgato-wave.rules"):
+            return _FakeResp(b"# updated v2\n")
+        return _FakeResp(b"# identical\n")
+
+    monkeypatch.setattr(updater.urllib.request, "urlopen", _fake_urlopen)
+    assert updater.check_remote_system_files_changed("oparada1988/WaveController", specs=specs) == (
+        "data/99-elgato-wave.rules",
+    )
+
+
+def test_apply_system_files_via_pkexec_strictly_gated_and_handles_cancel(monkeypatch, tmp_path):
+    install_dir = tmp_path / "inst"
+    (install_dir / "data").mkdir(parents=True)
+    src_rules = install_dir / "data" / "99-elgato-wave.rules"
+    src_rules.write_text("# new rules\n", encoding="utf-8")
+    dst_rules = tmp_path / "etc" / "99-elgato-wave.rules"
+
+    specs = (
+        updater.SystemFileSpec("data/99-elgato-wave.rules", dst_rules, 0o644, "udev", "udev reason"),
+    )
+
+    # Empty changed list must NEVER invoke pkexec
+    called = []
+    monkeypatch.setattr(updater.shutil, "which", lambda name: "/usr/bin/pkexec" if name == "pkexec" else None)
+    monkeypatch.setattr(updater.subprocess, "run", lambda *a, **kw: called.append(a))
+    ok, _msg = updater.apply_system_files_via_pkexec(install_dir, (), specs=specs)
+    assert ok is True
+    assert called == []
+
+    # Missing pkexec fails gracefully without raising
+    monkeypatch.setattr(updater.shutil, "which", lambda name: None)
+    ok, msg = updater.apply_system_files_via_pkexec(install_dir, ("data/99-elgato-wave.rules",), specs=specs)
+    assert ok is False
+    assert "pkexec" in msg
+
+    # User dismisses polkit prompt (rc=126) -> graceful cancellation message
+    class _FakeRes:
+        def __init__(self, rc, stderr=""):
+            self.returncode = rc
+            self.stderr = stderr
+            self.stdout = ""
+
+    monkeypatch.setattr(updater.shutil, "which", lambda name: "/usr/bin/pkexec" if name == "pkexec" else None)
+    monkeypatch.setattr(updater.subprocess, "run", lambda *a, **kw: _FakeRes(126))
+    ok, msg = updater.apply_system_files_via_pkexec(install_dir, ("data/99-elgato-wave.rules",), specs=specs)
+    assert ok is False
+    assert "cancelled" in msg.lower()
+
+    # Approved polkit run (rc=0) passes install + udevadm reload
+    captured_cmd = []
+    def _fake_ok(cmd, **kw):
+        captured_cmd.extend(cmd)
+        return _FakeRes(0)
+
+    monkeypatch.setattr(updater.subprocess, "run", _fake_ok)
+    ok, msg = updater.apply_system_files_via_pkexec(install_dir, ("data/99-elgato-wave.rules",), specs=specs)
+    assert ok is True
+    assert captured_cmd[0] == "/usr/bin/pkexec"
+    assert "install -D -m 0644" in captured_cmd[3]
+    assert "udevadm control --reload-rules" in captured_cmd[3]

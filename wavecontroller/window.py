@@ -21,9 +21,16 @@ log = get_logger("Window")
 
 class WaveMainWindow(Adw.ApplicationWindow):
     """
-    Main WaveController Desktop Window with unified Adw.HeaderBar, compact sidebar,
+    Main WaveController Desktop Window with unified Adw.HeaderBar, compact resizable sidebar,
     user-curated Audio Devices Hub (Duplex/Input/Output), and multi-mix matrix sub-mixing layout.
     """
+    SIDEBAR_MIN_WIDTH = 68
+    SIDEBAR_MAX_WIDTH = 295
+    SIDEBAR_DEFAULT_WIDTH = 295
+    SIDEBAR_COLLAPSE_ENTER = 115
+    SIDEBAR_COLLAPSE_EXIT = 130
+    SIDEBAR_BADGE_HIDE_WIDTH = 215
+
     def __init__(self, app, pipewire_mgr, peak_monitor, hardware_mgr, profile_mgr=None, ducking_engine=None, **kwargs):
         super().__init__(application=app, title="WaveController", **kwargs)
         self.pipewire_mgr = pipewire_mgr
@@ -40,7 +47,13 @@ class WaveMainWindow(Adw.ApplicationWindow):
         self.device_views = {}
         self.device_buttons = {}
         self._sidebar_text_widgets = []
-        self._sidebar_collapsed = config_manager.get("sidebar_collapsed", False)
+        self._sidebar_badge_widgets = []
+        self._sidebar_row_boxes = []
+        self._sidebar_collapsed = bool(config_manager.get("sidebar_collapsed", False))
+        saved_sb_w = int(config_manager.get("sidebar_width", self.SIDEBAR_DEFAULT_WIDTH) or self.SIDEBAR_DEFAULT_WIDTH)
+        self._sidebar_expanded_width = max(self.SIDEBAR_COLLAPSE_EXIT, min(self.SIDEBAR_MAX_WIDTH, saved_sb_w))
+        self._sidebar_current_width = self.SIDEBAR_MIN_WIDTH if self._sidebar_collapsed else self._sidebar_expanded_width
+        self._sidebar_icon_only = self._sidebar_collapsed
 
         # Restore saved window size & maximized state
         win_state = config_manager.get("window_state", {"width": 1280, "height": 780, "maximized": False})
@@ -85,13 +98,19 @@ class WaveMainWindow(Adw.ApplicationWindow):
 
         toolbar_view.add_top_bar(header_bar)
 
-        # Main Split Box (Sidebar + Content View)
+        # Main Split Box (Sidebar + Resize Handle + Content View)
         main_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
+        self._main_box = main_box
         
-        # 1. Left Compact Sidebar
+        # 1. Left Compact Resizable Sidebar
         sidebar = self._build_sidebar()
         self.sidebar = sidebar
         main_box.append(sidebar)
+
+        # Interactive Resize Sash (68px min collapsed <-> 295px max expanded)
+        resize_handle = self._build_sidebar_resize_handle(main_box, sidebar)
+        self._sidebar_resize_handle = resize_handle
+        main_box.append(resize_handle)
 
         sidebar_toggle = Gtk.Button.new_from_icon_name("sidebar-show-symbolic")
         sidebar_toggle.add_css_class("flat")
@@ -322,31 +341,42 @@ class WaveMainWindow(Adw.ApplicationWindow):
             self.compact_window = None
         return False
 
+    def _style_sidebar_label(self, lbl: Gtk.Label):
+        """Configures a sidebar label to ellipsize cleanly without blocking sidebar shrink."""
+        lbl.set_ellipsize(Pango.EllipsizeMode.END)
+        lbl.set_width_chars(0)
+        lbl.set_max_width_chars(1)
+        lbl.set_xalign(0.0)
+        lbl.set_halign(Gtk.Align.FILL)
+        lbl.set_hexpand(True)
+
     def _build_sidebar(self) -> Gtk.Box:
         sidebar = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
         sidebar.add_css_class("wave-sidebar")
-        sidebar.set_size_request(68 if self._sidebar_collapsed else 225, -1)
+        sidebar.set_overflow(Gtk.Overflow.HIDDEN)
+        sidebar.set_size_request(self._sidebar_current_width, -1)
         sidebar.set_hexpand(False)
 
         # Section 1: Mixes & Effects (Top / 1st Position)
         sec1_lbl = Gtk.Label(label="Mixes & Effects")
         sec1_lbl.add_css_class("wave-sidebar-section-title")
+        self._style_sidebar_label(sec1_lbl)
         self._register_sidebar_text(sec1_lbl)
-        sec1_lbl.set_halign(Gtk.Align.START)
         sidebar.append(sec1_lbl)
 
         self.mixes_btn = Gtk.Button()
         self.mixes_btn.add_css_class("flat")
         self.mixes_btn.add_css_class("wave-sidebar-row")
         self.mixes_btn.add_css_class("selected")
+        self.mixes_btn.set_tooltip_text("Mixes (Ctrl+1)")
         
         mix_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        self._sidebar_row_boxes.append(mix_box)
         mix_icon = Gtk.Image.new_from_icon_name("view-grid-symbolic")
         mix_icon.set_pixel_size(24)
         mix_lbl = Gtk.Label(label="Mixes")
+        self._style_sidebar_label(mix_lbl)
         self._register_sidebar_text(mix_lbl)
-        mix_lbl.set_halign(Gtk.Align.START)
-        mix_lbl.set_hexpand(True)
         mix_box.append(mix_icon)
         mix_box.append(mix_lbl)
         self.mixes_btn.set_child(mix_box)
@@ -356,14 +386,15 @@ class WaveMainWindow(Adw.ApplicationWindow):
         self.fx_btn = Gtk.Button()
         self.fx_btn.add_css_class("flat")
         self.fx_btn.add_css_class("wave-sidebar-row")
+        self.fx_btn.set_tooltip_text("Effects Manager (Ctrl+2)")
         
         fx_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        self._sidebar_row_boxes.append(fx_box)
         fx_icon = Gtk.Image.new_from_icon_name("system-run-symbolic")
         fx_icon.set_pixel_size(24)
         fx_lbl = Gtk.Label(label="Effects Manager")
+        self._style_sidebar_label(fx_lbl)
         self._register_sidebar_text(fx_lbl)
-        fx_lbl.set_halign(Gtk.Align.START)
-        fx_lbl.set_hexpand(True)
         fx_box.append(fx_icon)
         fx_box.append(fx_lbl)
         self.fx_btn.set_child(fx_box)
@@ -373,14 +404,15 @@ class WaveMainWindow(Adw.ApplicationWindow):
         self.audio_flow_btn = Gtk.Button()
         self.audio_flow_btn.add_css_class("flat")
         self.audio_flow_btn.add_css_class("wave-sidebar-row")
+        self.audio_flow_btn.set_tooltip_text("Audio Flow (Ctrl+3)")
 
         flow_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        self._sidebar_row_boxes.append(flow_box)
         flow_icon = Gtk.Image.new_from_icon_name("audio-flow-symbolic")
         flow_icon.set_pixel_size(24)
         flow_lbl = Gtk.Label(label="Audio Flow")
+        self._style_sidebar_label(flow_lbl)
         self._register_sidebar_text(flow_lbl)
-        flow_lbl.set_halign(Gtk.Align.START)
-        flow_lbl.set_hexpand(True)
         flow_box.append(flow_icon)
         flow_box.append(flow_lbl)
         self.audio_flow_btn.set_child(flow_box)
@@ -389,20 +421,21 @@ class WaveMainWindow(Adw.ApplicationWindow):
 
         # Section 2: Audio Hardware Devices Header with [+] button (2nd Position)
         sec2_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        sec2_box.add_css_class("wave-sidebar-devices-header")
         sec2_box.set_margin_start(16)
         sec2_box.set_margin_end(12)
         sec2_box.set_margin_top(14)
         sec2_box.set_margin_bottom(6)
+        self._sidebar_devices_header = sec2_box
 
         sec2_dev_lbl = Gtk.Label(label="Audio Devices")
         sec2_dev_lbl.add_css_class("wave-sidebar-section-title")
+        self._style_sidebar_label(sec2_dev_lbl)
         self._register_sidebar_text(sec2_dev_lbl)
         sec2_dev_lbl.set_margin_start(0)
         sec2_dev_lbl.set_margin_end(0)
         sec2_dev_lbl.set_margin_top(0)
         sec2_dev_lbl.set_margin_bottom(0)
-        sec2_dev_lbl.set_halign(Gtk.Align.START)
-        sec2_dev_lbl.set_hexpand(True)
         sec2_box.append(sec2_dev_lbl)
 
         add_header_btn = Gtk.Button.new_from_icon_name("list-add-symbolic")
@@ -410,6 +443,7 @@ class WaveMainWindow(Adw.ApplicationWindow):
         add_header_btn.add_css_class("wave-icon-btn")
         add_header_btn.set_tooltip_text("Add Audio Device")
         add_header_btn.connect("clicked", lambda b: self._open_add_device_dialog())
+        self._sidebar_add_dev_btn = add_header_btn
         sec2_box.append(add_header_btn)
         sidebar.append(sec2_box)
 
@@ -423,14 +457,15 @@ class WaveMainWindow(Adw.ApplicationWindow):
         self.settings_btn = Gtk.Button()
         self.settings_btn.add_css_class("flat")
         self.settings_btn.add_css_class("wave-sidebar-row")
+        self.settings_btn.set_tooltip_text("Settings (Ctrl+4)")
         
         set_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        self._sidebar_row_boxes.append(set_box)
         set_icon = Gtk.Image.new_from_icon_name("emblem-system-symbolic")
         set_icon.set_pixel_size(24)
         set_lbl = Gtk.Label(label="Settings")
+        self._style_sidebar_label(set_lbl)
         self._register_sidebar_text(set_lbl)
-        set_lbl.set_halign(Gtk.Align.START)
-        set_lbl.set_hexpand(True)
         set_box.append(set_icon)
         set_box.append(set_lbl)
         self.settings_btn.set_child(set_box)
@@ -440,64 +475,167 @@ class WaveMainWindow(Adw.ApplicationWindow):
         sidebar.set_margin_bottom(12)
         return sidebar
 
+    def _build_sidebar_resize_handle(self, main_box: Gtk.Box, sidebar: Gtk.Box) -> Gtk.Box:
+        """Builds a thin draggable vertical sash between the sidebar and main content."""
+        handle = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        handle.add_css_class("wave-sidebar-resize-handle")
+        handle.set_size_request(6, -1)
+        handle.set_hexpand(False)
+        handle.set_vexpand(True)
+        handle.set_tooltip_text("Drag to resize sidebar (double-click to toggle)")
+        try:
+            handle.set_cursor(Gdk.Cursor.new_from_name("col-resize", None))
+        except Exception:
+            pass
+
+        drag_state = {"active": False, "start_main_x": 0.0, "start_w": self._sidebar_current_width, "start_x": 0.0, "start_y": 0.0}
+        drag = Gtk.GestureDrag.new()
+
+        def on_drag_begin(_g, sx, sy):
+            if getattr(self, "_sidebar_animation", None):
+                self._sidebar_animation.pause()
+            res = handle.translate_coordinates(main_box, sx, sy)
+            main_x = float(res[0]) if res else float(sx)
+            drag_state["active"] = True
+            drag_state["start_main_x"] = main_x
+            drag_state["start_w"] = int(sidebar.get_width() or self._sidebar_current_width)
+            drag_state["start_x"] = float(sx)
+            drag_state["start_y"] = float(sy)
+            handle.add_css_class("dragging")
+
+        def on_drag_update(_g, dx, dy):
+            if not drag_state["active"]:
+                return
+            res = handle.translate_coordinates(main_box, drag_state["start_x"] + dx, drag_state["start_y"] + dy)
+            if not res:
+                return
+            delta_x = float(res[0]) - drag_state["start_main_x"]
+            new_w = max(self.SIDEBAR_MIN_WIDTH, min(self.SIDEBAR_MAX_WIDTH, int(round(drag_state["start_w"] + delta_x))))
+            self._apply_sidebar_width(sidebar, new_w, from_drag=True)
+
+        def on_drag_end(_g, _dx, _dy):
+            if not drag_state["active"]:
+                return
+            drag_state["active"] = False
+            handle.remove_css_class("dragging")
+            if self._sidebar_current_width <= self.SIDEBAR_COLLAPSE_ENTER:
+                self._sidebar_collapsed = True
+                config_manager.set("sidebar_collapsed", True, immediate=True)
+                self._animate_sidebar_to_width(sidebar, self.SIDEBAR_MIN_WIDTH, collapsed=True)
+            else:
+                self._sidebar_collapsed = False
+                self._sidebar_expanded_width = max(self.SIDEBAR_COLLAPSE_EXIT, min(self.SIDEBAR_MAX_WIDTH, self._sidebar_current_width))
+                config_manager.set("sidebar_collapsed", False, immediate=False)
+                config_manager.set("sidebar_width", self._sidebar_expanded_width, immediate=True)
+                self._apply_sidebar_width(sidebar, self._sidebar_expanded_width, from_drag=False)
+
+        drag.connect("drag-begin", on_drag_begin)
+        drag.connect("drag-update", on_drag_update)
+        drag.connect("drag-end", on_drag_end)
+        handle.add_controller(drag)
+
+        dbl = Gtk.GestureClick.new()
+        dbl.connect("pressed", lambda _g, n, _x, _y: self._toggle_sidebar(self._sidebar_toggle_btn, sidebar) if n == 2 else None)
+        handle.add_controller(dbl)
+        return handle
+
     def _register_sidebar_text(self, widget):
         self._sidebar_text_widgets.append(widget)
+
+    def _register_sidebar_badge(self, widget):
+        self._sidebar_badge_widgets.append(widget)
+
+    def _apply_sidebar_width(self, sidebar: Gtk.Box, width: int, from_drag: bool = False):
+        """Updates sidebar width and responsive icon/label/badge visibility cleanly."""
+        w = max(self.SIDEBAR_MIN_WIDTH, min(self.SIDEBAR_MAX_WIDTH, int(round(width))))
+        self._sidebar_current_width = w
+        sidebar.set_size_request(w, -1)
+
+        # Hysteresis prevents flicker when dragging across the icon-only threshold
+        if self._sidebar_icon_only:
+            icon_only = w < self.SIDEBAR_COLLAPSE_EXIT
+        else:
+            icon_only = w <= self.SIDEBAR_COLLAPSE_ENTER
+        self._sidebar_icon_only = icon_only
+
+        show_badges = (not icon_only) and (w >= self.SIDEBAR_BADGE_HIDE_WIDTH)
+
+        for widget in self._sidebar_text_widgets:
+            if widget.get_parent() is not None:
+                widget.set_visible(not icon_only)
+        for badge in self._sidebar_badge_widgets:
+            if badge.get_parent() is not None:
+                badge.set_visible(show_badges)
+        for rbox in self._sidebar_row_boxes:
+            if rbox.get_parent() is not None:
+                rbox.set_halign(Gtk.Align.CENTER if icon_only else Gtk.Align.FILL)
+                rbox.set_spacing(0 if icon_only else 10)
+
+        if hasattr(self, "_sidebar_devices_header") and hasattr(self, "_sidebar_add_dev_btn"):
+            if icon_only:
+                self._sidebar_devices_header.set_margin_start(0)
+                self._sidebar_devices_header.set_margin_end(0)
+                self._sidebar_devices_header.set_halign(Gtk.Align.CENTER)
+            else:
+                self._sidebar_devices_header.set_margin_start(16)
+                self._sidebar_devices_header.set_margin_end(12)
+                self._sidebar_devices_header.set_halign(Gtk.Align.FILL)
+
+        if icon_only:
+            sidebar.add_css_class("sidebar-collapsed")
+        else:
+            sidebar.remove_css_class("sidebar-collapsed")
+
+        self._update_sidebar_toggle_button(icon_only)
 
     def _toggle_sidebar(self, button, sidebar):
         self._sidebar_collapsed = not self._sidebar_collapsed
         config_manager.set("sidebar_collapsed", self._sidebar_collapsed, immediate=True)
-        self._animate_sidebar_state(sidebar)
+        target_w = self.SIDEBAR_MIN_WIDTH if self._sidebar_collapsed else self._sidebar_expanded_width
+        self._animate_sidebar_to_width(sidebar, target_w, collapsed=self._sidebar_collapsed)
 
     def _apply_sidebar_state(self, sidebar):
-        """Instantly apply the collapsed/expanded state (used on initial build, no animation)."""
-        collapsed = self._sidebar_collapsed
-        sidebar.set_size_request(68 if collapsed else 225, -1)
-        for widget in self._sidebar_text_widgets:
-            if widget.get_parent() is not None:
-                widget.set_visible(not collapsed)
-        self._update_sidebar_toggle_button(collapsed)
-        sidebar.remove_css_class("sidebar-collapsed")
-        if collapsed:
-            sidebar.add_css_class("sidebar-collapsed")
+        """Instantly apply the collapsed/expanded width & responsive state (used on initial build)."""
+        target_w = self.SIDEBAR_MIN_WIDTH if self._sidebar_collapsed else self._sidebar_expanded_width
+        self._sidebar_icon_only = self._sidebar_collapsed
+        self._apply_sidebar_width(sidebar, target_w, from_drag=False)
 
     def _update_sidebar_toggle_button(self, collapsed):
         if hasattr(self, "_sidebar_toggle_btn"):
             self._sidebar_toggle_btn.set_icon_name("sidebar-show-symbolic")
             self._sidebar_toggle_btn.set_tooltip_text(
-                "Expand Sidebar" if collapsed else "Collapse Sidebar"
+                "Expand Sidebar (Ctrl+B)" if collapsed else "Collapse Sidebar (Ctrl+B)"
             )
 
-    def _animate_sidebar_state(self, sidebar):
-        """Animates the sidebar width smoothly between collapsed/expanded states."""
-        collapsed = self._sidebar_collapsed
-        target_width = 68 if collapsed else 225
-        start_width = sidebar.get_width() or (225 if collapsed else 68)
+    def _animate_sidebar_to_width(self, sidebar: Gtk.Box, target_width: int, collapsed: bool):
+        """Animates the sidebar width smoothly between collapsed and custom expanded widths."""
+        target_width = max(self.SIDEBAR_MIN_WIDTH, min(self.SIDEBAR_MAX_WIDTH, int(round(target_width))))
+        start_width = sidebar.get_width() or self._sidebar_current_width
 
-        self._update_sidebar_toggle_button(collapsed)
-        sidebar.remove_css_class("sidebar-collapsed")
+        if abs(start_width - target_width) <= 1:
+            self._sidebar_icon_only = collapsed
+            self._apply_sidebar_width(sidebar, target_width, from_drag=False)
+            return
+
         if collapsed:
-            # Hide labels immediately so they don't wrap/overflow while shrinking
-            for widget in self._sidebar_text_widgets:
-                if widget.get_parent() is not None:
-                    widget.set_visible(False)
+            # Hide labels immediately so they don't flash while shrinking
+            self._sidebar_icon_only = True
+            self._apply_sidebar_width(sidebar, start_width, from_drag=False)
 
         def on_tick(value):
-            sidebar.set_size_request(int(value), -1)
+            w = int(round(value))
+            self._sidebar_current_width = w
+            sidebar.set_size_request(w, -1)
 
         def on_done(*_args):
-            sidebar.set_size_request(target_width, -1)
-            if collapsed:
-                sidebar.add_css_class("sidebar-collapsed")
-            else:
-                for widget in self._sidebar_text_widgets:
-                    if widget.get_parent() is not None:
-                        widget.set_visible(True)
+            self._sidebar_icon_only = collapsed
+            self._apply_sidebar_width(sidebar, target_width, from_drag=False)
 
         if getattr(self, "_sidebar_animation", None):
             self._sidebar_animation.pause()
 
         target = Adw.CallbackAnimationTarget.new(on_tick)
-        animation = Adw.TimedAnimation.new(sidebar, start_width, target_width, 220, target)
+        animation = Adw.TimedAnimation.new(sidebar, start_width, target_width, 200, target)
         animation.set_easing(Adw.Easing.EASE_OUT_CUBIC)
         animation.connect("done", on_done)
         self._sidebar_animation = animation
@@ -523,13 +661,16 @@ class WaveMainWindow(Adw.ApplicationWindow):
             if curr_visible:
                 target_view = curr_visible
 
-        # Clear previous dynamic buttons
+        # Clear previous dynamic buttons & prune detached sidebar text/badge refs
         while True:
             child = self.device_list_box.get_first_child()
             if not child:
                 break
             self.device_list_box.remove(child)
 
+        self._sidebar_text_widgets = [w for w in self._sidebar_text_widgets if w.get_parent() is not None]
+        self._sidebar_badge_widgets = [w for w in self._sidebar_badge_widgets if w.get_parent() is not None]
+        self._sidebar_row_boxes = [b for b in self._sidebar_row_boxes if b.get_parent() is not None]
         self.device_buttons.clear()
 
         tracked_devices = self.hardware_mgr.get_tracked_devices()
@@ -559,11 +700,15 @@ class WaveMainWindow(Adw.ApplicationWindow):
                 self.stack.add_named(view, view_name)
 
             # Create Sidebar Row Button
+            disp_name = dev.get("display_name", dev.get("name", "Device"))
             btn = Gtk.Button()
             btn.add_css_class("flat")
             btn.add_css_class("wave-sidebar-row")
+            btn.set_tooltip_text(disp_name)
 
-            row_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+            row_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0 if self._sidebar_icon_only else 10)
+            row_box.set_halign(Gtk.Align.CENTER if self._sidebar_icon_only else Gtk.Align.FILL)
+            self._sidebar_row_boxes.append(row_box)
 
             is_connected = dev.get("connected", True)
             icon_name = dev.get("icon", "audio-headset-symbolic")
@@ -573,12 +718,10 @@ class WaveMainWindow(Adw.ApplicationWindow):
                 icon_img.set_opacity(0.55)
             row_box.append(icon_img)
 
-            lbl = Gtk.Label(label=dev.get("display_name", dev.get("name", "Device")))
+            lbl = Gtk.Label(label=disp_name)
+            self._style_sidebar_label(lbl)
             self._register_sidebar_text(lbl)
-            lbl.set_visible(not self._sidebar_collapsed)
-            lbl.set_halign(Gtk.Align.START)
-            lbl.set_hexpand(True)
-            lbl.set_ellipsize(Pango.EllipsizeMode.END)
+            lbl.set_visible(not self._sidebar_icon_only)
             row_box.append(lbl)
 
             dtype = dev.get("type", "duplex")
@@ -593,8 +736,9 @@ class WaveMainWindow(Adw.ApplicationWindow):
 
             badge_lbl = Gtk.Label(label=badge_text)
             badge_lbl.add_css_class("device-badge")
-            self._register_sidebar_text(badge_lbl)
-            badge_lbl.set_visible(not self._sidebar_collapsed)
+            self._register_sidebar_badge(badge_lbl)
+            show_badges = (not self._sidebar_icon_only) and (self._sidebar_current_width >= self.SIDEBAR_BADGE_HIDE_WIDTH)
+            badge_lbl.set_visible(show_badges)
             
             if not is_connected:
                 badge_lbl.add_css_class("offline")

@@ -143,7 +143,7 @@ PROFILES = [
     {
         "name": "XLR Dock",
         "vid": 0x0FD9,
-        "pid": 0x008F,
+        "pid": 0x00A6,
         "wvalue_config": 0x0000,
         "windex": 0x3303,
         "config_len": 34,
@@ -157,14 +157,14 @@ PROFILES = [
         "off_hp_vol": 9,
         "hp_fmt": "<h",
         "hp_scale": 256.0,
-        "off_vol_select": 14,
+        "off_vol_select": None,
         "off_low_z": 33,
         "off_monitor_mix": 12,
         "off_rgb_mute": None,
         "off_rgb_ring": None,
     },
     {
-        "name": "XLR Dock MK2",
+        "name": "XLR Dock MK.2",
         "vid": 0x0FD9,
         "pid": 0x00C7,
         "wvalue_config": 0x0000,
@@ -180,7 +180,7 @@ PROFILES = [
         "off_hp_vol": 9,
         "hp_fmt": "<h",
         "hp_scale": 256.0,
-        "off_vol_select": 14,
+        "off_vol_select": None,
         "off_low_z": 33,
         "off_monitor_mix": 12,
         "off_rgb_mute": None,
@@ -255,7 +255,7 @@ ALSA_WAVE_USBIDS = {
     "0fd9:00b4": {"name": "Wave XLR Pro", "gain_max_db": 80.0},
     "0fd9:0070": {"name": "Wave:3", "gain_max_db": 40.0},
     "0fd9:0088": {"name": "Wave:1", "gain_max_db": 40.0},
-    "0fd9:008f": {"name": "XLR Dock", "gain_max_db": 75.0},
+    "0fd9:00a6": {"name": "XLR Dock", "gain_max_db": 75.0},
     "0fd9:00c7": {"name": "XLR Dock MK2", "gain_max_db": 80.0},
 }
 
