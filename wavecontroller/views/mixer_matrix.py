@@ -1,3 +1,4 @@
+import time
 import gi
 gi.require_version("Gtk", "4.0")
 from gi.repository import Gtk, GLib, Pango
@@ -1734,13 +1735,20 @@ class MixerMatrixView(Gtk.Box):
                 if sink_id and self.hardware_mgr:
                     self._update_out_mute_btn(is_muted)
 
-        # 3. Update Preamp Gain whenever hardware reports a gain change
+        # 3. Update Preamp Gain whenever hardware (or another UI view) reports a gain change
         if "gain_db" in changed:
             val = float(changed["gain_db"])
             max_gain = float(self.hardware_mgr.get_max_gain_db()) if (self.hardware_mgr and hasattr(self.hardware_mgr, "get_max_gain_db")) else 75.0
             vol_pct = max(0, min(100, int(round((val / max(1.0, max_gain)) * 100))))
+            is_ui_echo = changed.get("_source") == "ui"
+            now_mono = time.monotonic()
             for ch_id, card in list(self.channel_cards.items()):
                 if getattr(card, "is_wave_channel", False) or getattr(card, "is_mic_channel", False) or ch_id in ("mic", "elgato_wave_xlr"):
+                    # Do not echo back onto a card that is currently being dragged or just originated this gain write
+                    if getattr(card.slider, "is_dragging", False):
+                        continue
+                    if is_ui_echo and (now_mono - getattr(card, "_last_ui_gain_sent_ts", 0.0)) < 0.35:
+                        continue
                     is_muted = self.pipewire_mgr.get_channel_master_mute(ch_id)
                     card.slider.set_volume(vol_pct, is_muted)
                     self.pipewire_mgr.set_channel_master_volume(ch_id, vol_pct)

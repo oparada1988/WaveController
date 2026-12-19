@@ -2212,7 +2212,8 @@ class AudioFlowView(Gtk.Box):
                 gain_lbl.add_css_class("dim-label")
                 hw_box.append(gain_lbl)
 
-                gain_scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 75, 1)
+                max_gain = float(self.hardware_mgr.get_max_gain_db()) if hasattr(self.hardware_mgr, "get_max_gain_db") else 75.0
+                gain_scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, max_gain, 1)
                 gain_scale.set_value(gain_val)
                 gain_scale.set_size_request(80, -1)
                 gain_scale.set_draw_value(False)
@@ -2220,7 +2221,9 @@ class AudioFlowView(Gtk.Box):
                 def on_gain_changed(sc):
                     g = sc.get_value()
                     gain_lbl.set_text(f"Gain: {g:.0f}dB")
-                    if hasattr(self.hardware_mgr, "set_gain_db"):
+                    if hasattr(self.hardware_mgr, "set_gain"):
+                        self.hardware_mgr.set_gain(int(round(g)), transient=True)
+                    elif hasattr(self.hardware_mgr, "set_gain_db"):
                         self.hardware_mgr.set_gain_db(g)
 
                 gain_scale.connect("value-changed", on_gain_changed)

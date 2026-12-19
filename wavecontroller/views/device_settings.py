@@ -850,6 +850,21 @@ class UnifiedDeviceSettingsView(Gtk.Box):
         # 2. Query direct physical microphone capture for this specific device
         peak = self.peak_monitor.get_channel_peak(self.device_key)
 
+        # Check each non-loopback physical source node attached to this device
+        if peak <= 0.0:
+            dev_sources = self.device_info.get("sources", []) or []
+            for src in dev_sources:
+                src_name = str(src.get("name", "") or "")
+                src_desc = str(src.get("description", "") or "").lower()
+                src_low = src_name.lower()
+                if not src_name:
+                    continue
+                if "loopback" in src_low or "loopback" in src_desc or (".hifi__line" in src_low and "mic" not in src_desc):
+                    continue
+                p = self.peak_monitor.get_channel_peak(src_name)
+                if p > peak:
+                    peak = p
+
         # Fallback to checking any assigned channel for this device
         if peak <= 0.0 and self.pipewire_mgr:
             for ch in getattr(self.pipewire_mgr, "channels", []):

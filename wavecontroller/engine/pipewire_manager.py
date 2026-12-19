@@ -3650,6 +3650,103 @@ class PipeWireManager:
         )
         return is_fl, is_fr, is_pure_mono
 
+    @staticmethod
+    def _filter_ucm_capture_ports(matched_ports: list, port_meta: dict = None, explicit_tokens: set = None) -> list:
+        """
+        Prevents hardware loopback & raw multi-channel parent duplication when matching
+        capture ports on ALSA UCM split-PCM interfaces (such as Focusrite Scarlett 4th Gen,
+        which splits one USB card into HiFi__Mic1__source, HiFi__Mic2__source, HiFi__Line2__source
+        [hardware loopback], and a raw parent node).
+
+        Single-node microphones (Elgato Wave XLR/3, Fifine, pro-audio cards, etc.) pass through untouched.
+        """
+        if not matched_ports:
+            return []
+
+        meta_map = port_meta or {}
+        tokens = {str(t).strip().lower() for t in (explicit_tokens or set()) if t}
+        wants_loopback = any(
+            t in ("loopback", "line2", "hifi__line2__source", "snd_aloop") or "loopback" in t
+            for t in tokens
+        )
+        wants_instrument = any(
+            t in ("instrument", "mic1", "hifi__mic1__source", "line1") or "instrument" in t
+            for t in tokens
+        )
+
+        def _inspect(p: str):
+            p_str = str(p).strip()
+            pid = p_str.split()[0] if p_str and p_str.split()[0].isdigit() else None
+            p_clean = re.sub(r'^\s*\d+\s+', '', p_str).strip()
+            node = p_clean.rsplit(':', 1)[0]
+            node_low = node.lower()
+            meta = (meta_map.get(pid) if pid else None) or meta_map.get(p_clean) or meta_map.get(p_clean.lower()) or {}
+            desc = " ".join(
+                str(meta.get(k, "") or "")
+                for k in ("desc", "node_description", "description", "nick", "app_name")
+            ).lower()
+            stem = ""
+            if node_low.startswith("alsa_input."):
+                stem = node_low[len("alsa_input."):].split(".", 1)[0].strip()
+            is_loopback = (
+                "loopback" in node_low
+                or "loopback" in desc
+                or "snd_aloop" in node_low
+                or (".hifi__line" in node_low and "__source" in node_low and "mic" not in desc)
+            )
+            return node, node_low, desc, stem, is_loopback
+
+        inspected = [(p, *_inspect(p)) for p in matched_ports]
+
+        # Drop standalone kernel snd_aloop / explicit Loopback devices unless explicitly requested
+        if not wants_loopback:
+            non_aloop = [item for item in inspected if "snd_aloop" not in item[2] and not (item[4] == "" and item[5])]
+            if non_aloop:
+                inspected = non_aloop
+
+        # Group by ALSA card stem so multi-node UCM cards are disambiguated per card
+        by_stem = {}
+        passthrough = []
+        for item in inspected:
+            stem = item[4]
+            if stem:
+                by_stem.setdefault(stem, []).append(item)
+            else:
+                passthrough.append(item[0])
+
+        result = list(passthrough)
+        for stem, items in by_stem.items():
+            distinct_nodes = {it[1] for it in items}
+            if len(distinct_nodes) <= 1:
+                result.extend(it[0] for it in items)
+                continue
+
+            # 1. Exclude hardware loopback split nodes (e.g. HiFi__Line2__source) when real capture nodes exist
+            if not wants_loopback:
+                non_lb = [it for it in items if not it[5]]
+                if non_lb:
+                    items = non_lb
+
+            # 2. Exclude raw multi-channel parent node when UCM HiFi__Mic*__source split nodes exist
+            ucm_mics = [it for it in items if ".hifi__mic" in it[2]]
+            if ucm_mics:
+                items = ucm_mics
+
+                # 3. If both Instrument (Mic1) and Microphone (Mic2) UCM nodes exist on this card,
+                #    prefer the actual Microphone node unless Instrument was explicitly requested.
+                if not wants_instrument:
+                    explicit_mics = [it for it in items if "microphone" in it[3] and "instrument" not in it[3]]
+                    if explicit_mics:
+                        items = explicit_mics
+                    else:
+                        non_inst = [it for it in items if "instrument" not in it[3]]
+                        if non_inst:
+                            items = non_inst
+
+            result.extend(it[0] for it in items)
+
+        return result
+
     def _link_stereo_ports(self, src_ports: list, dst_ports: list, unlink: bool = False, links_map: dict = None):
         """Helper to establish or destroy stereo/mono PipeWire link connections accurately using port names or integer IDs."""
         if not src_ports or not dst_ports:
@@ -3823,7 +3920,7 @@ class PipeWireManager:
                         if ":capture_" in p_clean and any(k in p_clean.lower() for k in ("elgato", "wave", "0fd9", "0070", "007d", "00b6")):
                             matched_ports.append(p)
 
-                ch_out_ports = matched_ports
+                ch_out_ports = self._filter_ucm_capture_ports(matched_ports, port_meta, input_tokens)
             else:
                 # Direct Submix Ingestion: Find actual application output ports via exclusive ownership
                 app_out_ports = [

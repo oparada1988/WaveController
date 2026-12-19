@@ -4,6 +4,18 @@ All notable changes to WaveController are documented in this file.
 
 ## [Unreleased]
 
+## [0.1.1.3] - 2026-12-19
+
+### Fixed
+- **ALSA UCM Split-PCM USB Interfaces & Focusrite Scarlett 4th Gen Metering/Loopback (`peak_monitor.py`, `usb_hardware.py`, `pipewire_manager.py`, `device_settings.py`)**:
+  - Added deterministic SHA1-suffixed `wave_meter_*` node names (`build_meter_node_name()`) so multiple ALSA UCM split sources sharing a 28-character USB prefix (e.g. `HiFi__Mic1__source`, `HiFi__Mic2__source`, `HiFi__Line2__source`) no longer collide or get unlinked by the meter audit loop.
+  - Re-parented WirePlumber UCM split-PCM filter `Audio/Source` nodes back onto their parent `PipeWire:Interface:Device` by ALSA card stem, prioritized real `Microphone` nodes (`HiFi__Mic2__source`) over Instrument/raw-parent/Loopback sources, added `:capture_MONO` & `capture_AUX0`/`AUX1` port detection, and excluded hardware loopback split nodes from auto-matching into `WaveController_submix_mic_*`.
+  - Extended Device Settings VU meter lookups across attached non-loopback device sources and gated Elgato `"off"`-profile recovery strictly to ALSA `Audio/Device` cards (skipping `v4l2` `Video/Device` webcams).
+- **Smooth Microphone & Hardware Output Slider Control (`usb_hardware.py`, `channel_card.py`, `mixer_matrix.py`, `audio_flow_view.py`)**:
+  - Replaced hardcoded `75.0 dB` gain conversions with dynamic `get_max_gain_db()` parity (`80 dB` on Wave XLR Dock MK.2 / Wave XLR MK.2, `75 dB` on Wave XLR, `40 dB` on Wave 3) to eliminate 4–6% slider snapback and linked submix ping-pong.
+  - Moved Elgato USB `set_gain`, `set_output_volume`, and `set_monitor_mix` writes onto a single latest-value coalescing background worker thread (`_schedule_elgato_write()`) so GTK drags and Ballista IPC calls never stall on synchronous USB I/O.
+  - Added UI self-echo guards (`_source: "ui"`) and stale hardware-polled `gain_db` / `hp_volume_pct` / `monitor_mix_pct` suppression during active drags/adjustments while keeping physical hardware dial sync live.
+
 ## [0.1.1.2] - 2026-12-18
 
 ### Fixed

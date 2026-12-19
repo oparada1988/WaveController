@@ -1,3 +1,4 @@
+import hashlib
 import re
 import subprocess
 import threading
@@ -16,6 +17,87 @@ from wavecontroller.utils.pipewire_utils import (
 )
 
 log = get_logger("PeakMonitor")
+
+
+def build_meter_node_name(target_node: str) -> str:
+    """
+    Generates a deterministic, collision-free PipeWire meter node name (`wave_meter_*`).
+    Short targets preserve their legacy readable suffix; long hardware/UCM node names
+    (e.g. Focusrite Scarlett HiFi__Mic1/Mic2/Line2__source sharing a 28-char prefix)
+    append an 8-char SHA1 digest of the full target node so meters never collide.
+    """
+    raw = str(target_node or "")
+    clean_tag = re.sub(
+        r'[^a-zA-Z0-9_-]',
+        '_',
+        raw.replace("alsa_input.", "").replace("input.WaveController_submix_", ""),
+    ).strip('_')
+    if len(clean_tag) <= 28:
+        return f"wave_meter_{clean_tag}"
+    digest = hashlib.sha1(raw.encode("utf-8")).hexdigest()[:8]
+    return f"wave_meter_{clean_tag[:19]}_{digest}"
+
+
+def select_stereo_capture_ports(ports: list[str]) -> tuple[str | None, str | None]:
+    """
+    Selects (left, right) ports from a list of capture/source ports, handling:
+      - standard FL/FR and _L/_R naming
+      - 0-indexed pro-audio AUX0/AUX1 naming (never skipping AUX0)
+      - 1-indexed _1/_2 naming
+    """
+    if not ports:
+        return None, None
+    clean_pairs = [(p, re.sub(r'^\d+\s+', '', p).strip().lower()) for p in ports]
+
+    fl = next((p for p, c in clean_pairs if c.endswith("fl") or c.endswith("_l") or c.endswith(":capture_l")), None)
+    fr = next((p for p, c in clean_pairs if c.endswith("fr") or c.endswith("_r") or c.endswith(":capture_r")), None)
+    if fl or fr:
+        fl = fl or ports[0]
+        fr = fr or (next((p for p in ports if p != fl), fl))
+        return fl, fr
+
+    aux0 = next((p for p, c in clean_pairs if c.endswith("aux0") or c.endswith("_0")), None)
+    aux1 = next((p for p, c in clean_pairs if c.endswith("aux1") or c.endswith("_1")), None)
+    if aux0:
+        return aux0, aux1 or (next((p for p in ports if p != aux0), aux0))
+
+    p1 = next((p for p, c in clean_pairs if c.endswith("1")), None)
+    p2 = next((p for p, c in clean_pairs if c.endswith("2")), None)
+    if p1 or p2:
+        p1 = p1 or ports[0]
+        p2 = p2 or (next((p for p in ports if p != p1), p1))
+        return p1, p2
+
+    return ports[0], (ports[1] if len(ports) > 1 else ports[0])
+
+
+def _is_loopback_ucm_source(src_name: str, src_desc: str = "") -> bool:
+    """Identifies hardware loopback ALSA/UCM sources (e.g. Scarlett HiFi__Line2__source or snd-aloop)."""
+    n = str(src_name or "").lower()
+    d = str(src_desc or "").lower()
+    if "loopback" in n or "loopback" in d or "snd_aloop" in n:
+        return True
+    # Focusrite / multi-channel ALSA UCM loopback nodes commonly expose HiFi__Line2__source
+    if ".hifi__line" in n and "__source" in n and "mic" not in d:
+        return True
+    return False
+
+
+def _filter_mic_candidate_ports(ports: list[str]) -> list[str]:
+    """
+    Prefers real physical microphone ports over hardware loopback ports and raw multi-channel
+    parent nodes when ALSA UCM split HiFi__Mic*__source nodes exist on the same card.
+    """
+    if not ports:
+        return []
+    non_loopback = [p for p in ports if not _is_loopback_ucm_source(p.split(":", 1)[0])]
+    pool = non_loopback or ports
+    ucm_mic = [p for p in pool if ".hifi__mic" in p.lower()]
+    if ucm_mic:
+        # Prefer Mic2/Microphone over Instrument/Mic1 if both exist on a Scarlett Solo UCM card
+        mic2 = [p for p in ucm_mic if "hifi__mic2__source" in p.lower()]
+        return mic2 or ucm_mic
+    return pool
 
 class MultiChannelPeakMonitor:
     """
@@ -114,13 +196,14 @@ class MultiChannelPeakMonitor:
             usb_ports = [p for p in all_ports if 'usb' in p.lower() and p not in elgato_ports]
             other_ports = [p for p in all_ports if p not in elgato_ports and p not in usb_ports]
             
-            selected = def_ports or elgato_ports or usb_ports or other_ports
+            selected = _filter_mic_candidate_ports(def_ports) or _filter_mic_candidate_ports(elgato_ports) or _filter_mic_candidate_ports(usb_ports) or _filter_mic_candidate_ports(other_ports)
             if not selected:
                 return None, 1
             
             port = selected[0]
             node_name = port.split(':')[0]
-            is_mono = any(p.lower().endswith("mono") or "mono" in p.lower() for p in selected)
+            node_ports = [p for p in selected if p.split(':')[0] == node_name]
+            is_mono = bool(node_ports) and all(p.lower().endswith("mono") or "mono" in p.lower() for p in node_ports)
             channels = 1 if is_mono else 2
             return node_name, channels
         except Exception:
@@ -140,8 +223,20 @@ class MultiChannelPeakMonitor:
                 return personal_ports[0].split(':')[0]
 
             wc_ports = [p for p in all_ports if 'wavecontroller' in p.lower() and 'sink' in p.lower()]
-            elgato_ports = [p for p in all_ports if 'wave' in p.lower() or 'elgato' in p.lower() or '0fd9' in p.lower()]
-            other_ports = [p for p in all_ports if p not in wc_ports and p not in elgato_ports and 'source' not in p.lower()]
+            elgato_ports = [
+                p for p in all_ports
+                if ('wave' in p.lower() or 'elgato' in p.lower() or '0fd9' in p.lower())
+                and 'wavecontroller_submix_' not in p.lower()
+                and not p.lower().startswith(('wave_meter_', 'wave_mic_monitor:', 'wave_sink_monitor:'))
+            ]
+            other_ports = [
+                p for p in all_ports
+                if p not in wc_ports
+                and p not in elgato_ports
+                and 'source' not in p.lower()
+                and 'wavecontroller_submix_' not in p.lower()
+                and not p.lower().startswith(('wave_meter_', 'wave_mic_monitor:', 'wave_sink_monitor:'))
+            ]
             
             selected = personal_ports or wc_ports or elgato_ports or other_ports
             if selected:
@@ -189,11 +284,15 @@ class MultiChannelPeakMonitor:
             usb_ports = [p for p in all_ports if 'usb' in p.lower() and p not in elgato_ports]
             other_ports = [p for p in all_ports if p not in elgato_ports and p not in usb_ports]
 
-            selected_ports = def_ports or elgato_ports or usb_ports or other_ports
+            selected_ports = _filter_mic_candidate_ports(def_ports) or _filter_mic_candidate_ports(elgato_ports) or _filter_mic_candidate_ports(usb_ports) or _filter_mic_candidate_ports(other_ports)
             if not selected_ports:
                 return
 
-            # Check for MONO capture (e.g. Wave XLR capture_MONO)
+            # Restrict to a single primary physical capture node so ports from split UCM nodes never mix
+            primary_node = selected_ports[0].split(':', 1)[0]
+            selected_ports = [p for p in selected_ports if p.split(':', 1)[0] == primary_node]
+
+            # Check for MONO capture (e.g. Wave XLR or Scarlett HiFi__Mic2 capture_MONO)
             mono_port = next((p for p in selected_ports if p.lower().endswith("mono") or "mono" in p.lower()), None)
             if mono_port:
                 for dst_port in ('wave_mic_monitor:input_FL', 'wave_mic_monitor:input_FR', 'wave_mic_monitor:input_MONO'):
@@ -201,9 +300,8 @@ class MultiChannelPeakMonitor:
                         pw_link_ports(mono_port, dst_port)
                 return
 
-            # Stereo capture
-            fl_port = next((p for p in selected_ports if p.lower().endswith("fl") or p.endswith("1")), selected_ports[0])
-            fr_port = next((p for p in selected_ports if p.lower().endswith("fr") or p.endswith("2")), fl_port)
+            # Stereo capture (handles FL/FR, AUX0/AUX1, and _1/_2 cleanly)
+            fl_port, fr_port = select_stereo_capture_ports(selected_ports)
 
             if fl_port and (fl_port, 'wave_mic_monitor:input_FL') not in current_links:
                 pw_link_ports(fl_port, 'wave_mic_monitor:input_FL')
@@ -421,18 +519,37 @@ class MultiChannelPeakMonitor:
 
         # 3. Direct Physical Hardware Input Device Capture
         if hasattr(self, "hardware_mgr") and self.hardware_mgr:
+            clean_all_ports = [re.sub(r'^\d+\s+', '', p).strip() for p in all_ports]
             for dev_k, dev in getattr(self.hardware_mgr, "discovered_devices", {}).items():
                 if dev.get("connected", True):
-                    for src in dev.get("sources", []):
+                    dev_sources = [s for s in dev.get("sources", []) if s.get("name")]
+                    has_ucm_mic = any(".hifi__mic" in str(s.get("name", "")).lower() for s in dev_sources)
+                    has_non_loopback = any(
+                        not _is_loopback_ucm_source(s.get("name", ""), s.get("description", ""))
+                        for s in dev_sources
+                    )
+                    for src in dev_sources:
                         src_name = src.get("name")
-                        if src_name:
-                            is_mono = "mono" in src_name.lower()
-                            ch_cnt = 1 if is_mono else 2
-                            if src_name not in target_map:
-                                target_map[src_name] = {"channels": ch_cnt, "is_sink": False, "keys": set()}
-                            target_map[src_name]["keys"].add(dev_k)
-                            clean_k = dev_k.replace("alsa_card.", "").replace("usb-", "")
-                            target_map[src_name]["keys"].add(clean_k)
+                        src_desc = src.get("description", "")
+                        if not src_name:
+                            continue
+                        # Never let hardware loopback or raw multi-channel parent nodes pollute
+                        # a device's Vocal Input Signal meter when dedicated UCM Mic sources exist.
+                        if has_non_loopback and _is_loopback_ucm_source(src_name, src_desc):
+                            continue
+                        if has_ucm_mic and ".hifi__" not in src_name.lower():
+                            continue
+
+                        src_ports = [p.lower() for p in clean_all_ports if p.startswith(f"{src_name}:") and (":capture_" in p.lower() or ":output_" in p.lower())]
+                        is_mono = ("mono" in src_name.lower()) or (
+                            bool(src_ports) and all(p.endswith("_mono") or p.endswith(":capture_mono") for p in src_ports)
+                        )
+                        ch_cnt = 1 if is_mono else 2
+                        if src_name not in target_map:
+                            target_map[src_name] = {"channels": ch_cnt, "is_sink": False, "keys": set()}
+                        target_map[src_name]["keys"].add(dev_k)
+                        clean_k = dev_k.replace("alsa_card.", "").replace("usb-", "")
+                        target_map[src_name]["keys"].add(clean_k)
 
         # Prune processes for targets no longer active
         with self._lock:
@@ -475,8 +592,7 @@ class MultiChannelPeakMonitor:
             if is_running:
                 continue
 
-            clean_tag = re.sub(r'[^a-zA-Z0-9_-]', '_', target_node.replace("alsa_input.", "").replace("input.WaveController_submix_", "")).strip('_')
-            node_name = f"wave_meter_{clean_tag[:28]}"
+            node_name = build_meter_node_name(target_node)
             new_proc = self._open_pw_record(node_name, target=target_node, channels=info["channels"], is_sink=info["is_sink"])
             if new_proc:
                 new_nodes_spawned = True
@@ -502,8 +618,7 @@ class MultiChannelPeakMonitor:
             authorized_sources = {}
 
             for target_node, info in target_map.items():
-                clean_tag = re.sub(r'[^a-zA-Z0-9_-]', '_', target_node.replace("alsa_input.", "").replace("input.WaveController_submix_", "")).strip('_')
-                node_name = f"wave_meter_{clean_tag[:28]}"
+                node_name = build_meter_node_name(target_node)
                 target_to_meter[target_node] = node_name
 
                 src_ports = set(info.get("ports") or ())
@@ -566,8 +681,11 @@ class MultiChannelPeakMonitor:
                             pw_link_ports(src_target, f"{node_name}:input_FL")
                             pw_link_ports(src_target, f"{node_name}:input_FR")
                 else:
-                    fl_srcs = [p for p in src_ports if p.lower().endswith("fl") or p.endswith("1") or "_l" in p.lower()]
-                    fr_srcs = [p for p in src_ports if p.lower().endswith("fr") or p.endswith("2") or "_r" in p.lower()]
+                    fl_srcs = [p for p in src_ports if p.lower().endswith("fl") or p.lower().endswith("aux0") or p.lower().endswith("_l")]
+                    fr_srcs = [p for p in src_ports if p.lower().endswith("fr") or p.lower().endswith("aux1") or p.lower().endswith("_r")]
+                    if not fl_srcs and not fr_srcs:
+                        fl_srcs = [p for p in src_ports if p.endswith("1")]
+                        fr_srcs = [p for p in src_ports if p.endswith("2")]
 
                     for fl_src in fl_srcs:
                         dest_fl = f"{node_name}:input_FL"

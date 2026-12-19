@@ -90,6 +90,9 @@ class USBHardwareManager:
         self._profile_enforced_cards = set()
         self._output_mute_cache: dict[str, tuple[bool, float]] = {}
         self._output_mute_refreshing: set[str] = set()
+        self._elgato_write_lock = threading.Lock()
+        self._pending_elgato_writes: dict = {}
+        self._elgato_writer_active = False
 
     def _ensure_elgato_card_profile(self, card_id: int, objects: list = None):
         """Ensures the ALSA device profile is locked to an active native duplex profile (both playback and capture)."""
@@ -492,6 +495,7 @@ class USBHardwareManager:
         if "hw_compressor_params" in changed and isinstance(changed["hw_compressor_params"], dict):
             self.hw_compressor_params.update(changed["hw_compressor_params"])
 
+        notify_changed = dict(changed)
         if "gain_db" in changed:
             recent_drag = (time.time() - getattr(self, "_last_gain_set_time", 0.0)) < 1.5
             if not recent_drag:
@@ -499,20 +503,31 @@ class USBHardwareManager:
                 hw = dict(config_manager.get("hardware_settings", {}))
                 hw["gain_db"] = self.hardware_gain_db
                 config_manager.set("hardware_settings", hw, immediate=False)
+            else:
+                # Suppress stale hardware-polled gain echoes while a UI slider drag is active/settling
+                notify_changed.pop("gain_db", None)
 
         if "hp_volume_pct" in changed:
-            log.info(f"[WaveController.Hardware] Hardware HP Volume changed to {changed['hp_volume_pct']}%")
-            self.headphone_volume = int(round(changed["hp_volume_pct"]))
-            hw = dict(config_manager.get("hardware_settings", {}))
-            hw["headphone_volume"] = self.headphone_volume
-            config_manager.set("hardware_settings", hw, immediate=False)
+            recent_hp = (time.time() - getattr(self, "_last_hp_set_time", 0.0)) < 1.5
+            if not recent_hp:
+                log.info(f"[WaveController.Hardware] Hardware HP Volume changed to {changed['hp_volume_pct']}%")
+                self.headphone_volume = int(round(changed["hp_volume_pct"]))
+                hw = dict(config_manager.get("hardware_settings", {}))
+                hw["headphone_volume"] = self.headphone_volume
+                config_manager.set("hardware_settings", hw, immediate=False)
+            else:
+                notify_changed.pop("hp_volume_pct", None)
 
         if "monitor_mix_pct" in changed:
-            self.monitor_mix = int(round(changed["monitor_mix_pct"]))
-            self.mic_pc_crossfade = self.monitor_mix
-            hw = dict(config_manager.get("hardware_settings", {}))
-            hw["monitor_mix"] = self.monitor_mix
-            config_manager.set("hardware_settings", hw, immediate=False)
+            recent_mix = (time.time() - getattr(self, "_last_mix_set_time", 0.0)) < 1.5
+            if not recent_mix:
+                self.monitor_mix = int(round(changed["monitor_mix_pct"]))
+                self.mic_pc_crossfade = self.monitor_mix
+                hw = dict(config_manager.get("hardware_settings", {}))
+                hw["monitor_mix"] = self.monitor_mix
+                config_manager.set("hardware_settings", hw, immediate=False)
+            else:
+                notify_changed.pop("monitor_mix_pct", None)
 
         if "led_colors" in changed:
             self.led_colors.update(changed["led_colors"])
@@ -526,7 +541,61 @@ class USBHardwareManager:
         if "low_impedance" in changed:
             self.low_impedance_mode = bool(changed["low_impedance"])
 
-        self.notify_hardware_listeners(curr, changed)
+        if notify_changed:
+            self.notify_hardware_listeners(curr, notify_changed)
+
+    @staticmethod
+    def _extract_alsa_card_stem(name: str) -> str:
+        """
+        Extracts the shared ALSA card stem from a PipeWire device or node name, e.g.:
+          alsa_card.usb-Focusrite_Scarlett_Solo_4th_Gen_S1EJ0KK54ABDE5-00 -> usb-focusrite_scarlett_solo_4th_gen_s1ej0kk54abde5-00
+          alsa_input.usb-Focusrite_Scarlett_Solo_4th_Gen_S1EJ0KK54ABDE5-00.HiFi__Mic2__source -> usb-focusrite_scarlett_solo_4th_gen_s1ej0kk54abde5-00
+        """
+        raw = str(name or "").strip().lower()
+        for prefix in ("alsa_card.", "alsa_input.", "alsa_output."):
+            if raw.startswith(prefix):
+                raw = raw[len(prefix):]
+                break
+        else:
+            return ""
+        # Strip profile suffix (.HiFi__..., .analog-..., .pro-..., .iec958-..., etc.)
+        stem = raw.split(".", 1)[0].strip()
+        return stem
+
+    @staticmethod
+    def _source_priority_rank(src: dict) -> tuple:
+        """
+        Ranks capture sources on a multi-source ALSA UCM card so the real vocal microphone
+        (e.g. Scarlett Solo Microphone Line 2 / HiFi__Mic2__source) is chosen as primary over
+        instrument inputs, raw multi-channel parent nodes, and hardware loopback buses.
+        """
+        name = str(src.get("name", "")).lower()
+        desc = str(src.get("description", "") or src.get("nick", "")).lower()
+        is_loopback = (
+            "loopback" in name
+            or "loopback" in desc
+            or "snd_aloop" in name
+            or (".hifi__line" in name and "__source" in name and "mic" not in desc)
+        )
+        if is_loopback:
+            return (4, name)
+        if "microphone" in desc and "instrument" not in desc:
+            return (0, name)
+        if ".hifi__mic2__source" in name:
+            return (1, name)
+        if ".hifi__mic" in name and "instrument" not in desc:
+            return (1, name)
+        if ".hifi__mic" in name:
+            return (2, name)
+        return (3, name)
+
+    @staticmethod
+    def _is_elgato_device_props(name: str, device_key: str = "", device_name: str = "", description: str = "", vendor_id: str = "") -> bool:
+        haystack = " ".join(str(v or "") for v in (name, device_key, device_name, description, vendor_id)).lower()
+        return any(
+            tok in haystack
+            for tok in ("elgato", "0fd9", "wave", "xlr dock")
+        )
 
     def detect_connected_hardware(self):
         """
@@ -537,6 +606,7 @@ class USBHardwareManager:
         objects = safe_pw_dump()
 
         devices = {}
+        stem_to_dev_id = {}
         nodes = []
 
         for obj in objects:
@@ -549,9 +619,14 @@ class USBHardwareManager:
             
             if obj_type == "PipeWire:Interface:Device":
                 bus_id = props.get("device.bus-id") or props.get("device.name") or str(obj_id)
+                dev_name = props.get("device.name", "")
                 devices[obj_id] = {
                     "device_id": obj_id,
                     "device_key": bus_id,
+                    "device_name": dev_name,
+                    "device_api": str(props.get("device.api", "")),
+                    "media_class": str(props.get("media.class", "")),
+                    "vendor_id": str(props.get("device.vendor.id", "")),
                     "name": props.get("device.nick") or props.get("device.description") or props.get("device.name"),
                     "description": props.get("device.description", ""),
                     "bus": props.get("device.bus", ""),
@@ -560,6 +635,9 @@ class USBHardwareManager:
                     "sources": [],
                     "sinks": []
                 }
+                stem = self._extract_alsa_card_stem(dev_name)
+                if stem:
+                    stem_to_dev_id[stem] = obj_id
             elif obj_type == "PipeWire:Interface:Node":
                 media_class = props.get("media.class", "")
                 if media_class in ["Audio/Sink", "Audio/Source"]:
@@ -577,18 +655,55 @@ class USBHardwareManager:
                         "device_id": dev_id
                     })
 
+        # Also map stems discovered from directly attached nodes in case device.name differed
         for n in nodes:
             dev_id = n.get("device_id")
+            if dev_id in devices:
+                stem = self._extract_alsa_card_stem(n.get("name", ""))
+                if stem and stem not in stem_to_dev_id:
+                    stem_to_dev_id[stem] = dev_id
+
+        # Attach direct nodes and re-parent WirePlumber UCM split-PCM loopback filter nodes
+        # (e.g. Scarlett Solo HiFi__Mic1/Mic2/Line2__source) back to their parent ALSA device.
+        orphaned_nodes = []
+        for n in nodes:
+            dev_id = n.get("device_id")
+            if dev_id not in devices:
+                stem = self._extract_alsa_card_stem(n.get("name", ""))
+                if stem and stem in stem_to_dev_id:
+                    dev_id = stem_to_dev_id[stem]
+                    n["device_id"] = dev_id
+
             if dev_id in devices:
                 if n["media_class"] == "Audio/Source":
                     devices[dev_id]["sources"].append(n)
                 elif n["media_class"] == "Audio/Sink":
                     devices[dev_id]["sinks"].append(n)
+            else:
+                orphaned_nodes.append(n)
 
         # Build hardware device objects
         for dev_id, d in devices.items():
+            is_elgato_card = self._is_elgato_device_props(
+                d.get("name", ""),
+                d.get("device_key", ""),
+                d.get("device_name", ""),
+                d.get("description", ""),
+                d.get("vendor_id", ""),
+            )
             if not d["sources"] and not d["sinks"]:
+                is_audio_card = (
+                    d.get("media_class") == "Audio/Device"
+                    or d.get("device_api") == "alsa"
+                    or str(d.get("device_name", "")).startswith("alsa_card.")
+                )
+                if is_elgato_card and is_audio_card:
+                    self._ensure_elgato_card_profile(dev_id, objects=objects)
                 continue
+
+            if len(d["sources"]) > 1:
+                d["sources"].sort(key=self._source_priority_rank)
+
             num_in = len(d["sources"])
             num_out = len(d["sinks"])
             if num_in > 0 and num_out > 0:
@@ -611,41 +726,35 @@ class USBHardwareManager:
             d["primary_source_id"] = d["sources"][0]["id"] if d["sources"] else None
             d["primary_sink_id"] = d["sinks"][0]["id"] if d["sinks"] else None
             d["connected"] = True
-            
-            # Check Elgato hardware identity
-            name_low = d["name"].lower()
-            d["is_elgato"] = "wave" in name_low or "0fd9" in str(d["device_key"]).lower() or "elgato" in name_low
+            d["is_elgato"] = is_elgato_card
             hw_map[d["device_key"]] = d
 
-        # Check any orphaned nodes without a parent device
-        for n in nodes:
-            dev_id = n.get("device_id")
-            if not dev_id or dev_id not in devices:
-                key = n["name"]
-                dtype = "input" if n["media_class"] == "Audio/Source" else "output"
-                smart_icon = self._detect_smart_icon(
-                    name=n["description"] or n["name"],
-                    dev_type=dtype
-                )
-                name_low = (n["description"] or n["name"]).lower()
-                is_el = "wave" in name_low or "elgato" in name_low
-                hw_map[key] = {
-                    "device_id": n["id"],
-                    "device_key": key,
-                    "name": n["description"] or n["name"],
-                    "description": n["description"] or n["name"],
-                    "bus": "",
-                    "form_factor": "",
-                    "type": dtype,
-                    "badge": "In" if dtype == "input" else "Out",
-                    "icon": smart_icon,
-                    "sources": [n] if dtype == "input" else [],
-                    "sinks": [n] if dtype == "output" else [],
-                    "primary_source_id": n["id"] if dtype == "input" else None,
-                    "primary_sink_id": n["id"] if dtype == "output" else None,
-                    "connected": True,
-                    "is_elgato": is_el
-                }
+        # Check any truly orphaned nodes without a parent device
+        for n in orphaned_nodes:
+            key = n["name"]
+            dtype = "input" if n["media_class"] == "Audio/Source" else "output"
+            smart_icon = self._detect_smart_icon(
+                name=n["description"] or n["name"],
+                dev_type=dtype
+            )
+            is_el = self._is_elgato_device_props(n["description"] or n["name"], key)
+            hw_map[key] = {
+                "device_id": n["id"],
+                "device_key": key,
+                "name": n["description"] or n["name"],
+                "description": n["description"] or n["name"],
+                "bus": "",
+                "form_factor": "",
+                "type": dtype,
+                "badge": "In" if dtype == "input" else "Out",
+                "icon": smart_icon,
+                "sources": [n] if dtype == "input" else [],
+                "sinks": [n] if dtype == "output" else [],
+                "primary_source_id": n["id"] if dtype == "input" else None,
+                "primary_sink_id": n["id"] if dtype == "output" else None,
+                "connected": True,
+                "is_elgato": is_el
+            }
 
         self.discovered_devices = hw_map
 
@@ -1440,28 +1549,30 @@ class USBHardwareManager:
         is_elgato = self._is_target_elgato(sink_id_or_key)
         if is_elgato:
             self.headphone_volume = clamped_pct
+            self._last_hp_set_time = time.time()
             hw = dict(config_manager.get("hardware_settings", {}))
             hw["headphone_volume"] = self.headphone_volume
             config_manager.set("hardware_settings", hw, immediate=False)
+            elgato_dev = elgato_manager.get_device()
+            if elgato_dev:
+                vol_to_send = self.headphone_volume
+                self._schedule_elgato_write(
+                    "hp",
+                    lambda d=elgato_dev, v=vol_to_send, tr=transient: d.set_headphone_volume_pct(v, transient=tr),
+                )
+            return
 
         target_name = self._resolve_sink_target(sink_id_or_key)
         target_id = self._resolve_sink_node_id(sink_id_or_key)
         vol_frac = max(0.0, min(1.5, clamped_pct / 100.0))
-        if not is_elgato:
-            # Never attenuate virtual WaveController mix sinks when changing output headphone volume!
-            # Only physical hardware sinks (e.g. Focusrite, Realtek ALSA) receive PipeWire volume.
-            is_virtual = "wavecontroller" in str(target_name).lower() or target_name == "@DEFAULT_AUDIO_SINK@"
-            if not is_virtual:
-                self._run_wpctl(
-                    ["set-volume", target_id, f"{vol_frac:.2f}"],
-                    pactl_fallback=["set-sink-volume", target_name, f"{clamped_pct}%"],
-                )
-
-        # Sync to Elgato hardware if applicable
-        if is_elgato:
-            elgato_dev = elgato_manager.get_device()
-            if elgato_dev:
-                elgato_dev.set_headphone_volume_pct(self.headphone_volume, transient=transient)
+        # Never attenuate virtual WaveController mix sinks when changing output headphone volume!
+        # Only physical hardware sinks (e.g. Focusrite, Realtek ALSA) receive PipeWire volume.
+        is_virtual = "wavecontroller" in str(target_name).lower() or target_name == "@DEFAULT_AUDIO_SINK@"
+        if not is_virtual:
+            self._run_wpctl(
+                ["set-volume", target_id, f"{vol_frac:.2f}"],
+                pactl_fallback=["set-sink-volume", target_name, f"{clamped_pct}%"],
+            )
 
     def get_monitor_mix(self) -> int:
         elgato_dev = elgato_manager.get_device()
@@ -1472,13 +1583,19 @@ class USBHardwareManager:
     def set_monitor_mix(self, pct: int, transient: bool = False):
         self.monitor_mix = max(0, min(100, int(pct)))
         self.mic_pc_crossfade = self.monitor_mix
+        self._last_mix_set_time = time.time()
         hw = dict(config_manager.get("hardware_settings", {}))
         hw["monitor_mix"] = self.monitor_mix
         config_manager.set("hardware_settings", hw, immediate=False)
         elgato_dev = elgato_manager.get_device()
         if elgato_dev:
-            elgato_dev.set_monitor_mix(self.monitor_mix, transient=transient)
-        self.notify_hardware_listeners({"monitor_mix_pct": self.monitor_mix}, {"monitor_mix_pct": self.monitor_mix})
+            mix_to_send = self.monitor_mix
+            self._schedule_elgato_write(
+                "mix",
+                lambda d=elgato_dev, v=mix_to_send, tr=transient: d.set_monitor_mix(v, transient=tr),
+            )
+        payload = {"monitor_mix_pct": self.monitor_mix, "_source": "ui"}
+        self.notify_hardware_listeners(payload, payload)
 
     def get_led_color(self, mode: str) -> str:
         return self.led_colors.get(mode, "#FFFFFF")
@@ -1837,6 +1954,44 @@ class USBHardwareManager:
         caps = self.get_elgato_capabilities(key_or_name)
         return int(round(float(caps.get("gain_max_db", 75.0))))
 
+    def _schedule_elgato_write(self, kind: str, writer_fn):
+        """
+        Coalesces rapid UI/IPC hardware writes (`gain`, `hp`, `mix`) onto a single
+        background worker thread so GTK and the IPC socket never stall on synchronous USB I/O.
+        """
+        if not hasattr(self, "_elgato_write_lock") or self._elgato_write_lock is None:
+            self._elgato_write_lock = threading.Lock()
+        if not hasattr(self, "_pending_elgato_writes") or self._pending_elgato_writes is None:
+            self._pending_elgato_writes = {}
+        with self._elgato_write_lock:
+            self._pending_elgato_writes[kind] = writer_fn
+            if getattr(self, "_elgato_writer_active", False):
+                return
+            self._elgato_writer_active = True
+
+        def _worker():
+            while True:
+                with self._elgato_write_lock:
+                    if not self._pending_elgato_writes:
+                        self._elgato_writer_active = False
+                        return
+                    k, fn = next(iter(self._pending_elgato_writes.items()))
+                    self._pending_elgato_writes.pop(k, None)
+                try:
+                    fn()
+                except Exception as e:
+                    log.warning(f"Async Elgato '{k}' write failed: {e}")
+
+        threading.Thread(target=_worker, daemon=True, name="ElgatoAsyncWriter").start()
+
+    def _schedule_elgato_gain_write(self, elgato_dev, gain_db: int, transient: bool = False):
+        val = int(gain_db)
+        is_trans = bool(transient)
+        self._schedule_elgato_write(
+            "gain",
+            lambda d=elgato_dev, v=val, tr=is_trans: d.set_gain_db(v, transient=tr),
+        )
+
     # Input Gain & Hardware DSP Controls
     def set_gain(self, gain_db: int, source_id_or_key: str = None, transient: bool = False):
         elgato_dev = elgato_manager.get_device()
@@ -1848,11 +2003,12 @@ class USBHardwareManager:
             self._last_gain_set_time = time.time()
             hw = dict(config_manager.get("hardware_settings", {}))
             hw["gain_db"] = self.hardware_gain_db
-            config_manager.set("hardware_settings", hw)
+            config_manager.set("hardware_settings", hw, immediate=False)
 
             if elgato_dev:
-                elgato_dev.set_gain_db(self.hardware_gain_db, transient=transient)
-            self.notify_hardware_listeners({"gain_db": self.hardware_gain_db}, {"gain_db": self.hardware_gain_db})
+                self._schedule_elgato_gain_write(elgato_dev, self.hardware_gain_db, transient=transient)
+            payload = {"gain_db": self.hardware_gain_db, "_source": "ui"}
+            self.notify_hardware_listeners(payload, payload)
         else:
             clamped_pct = max(0, min(150, int(round(float(gain_db)))))
             vol_pct = clamped_pct / 100.0

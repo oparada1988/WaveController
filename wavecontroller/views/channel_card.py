@@ -1,4 +1,5 @@
 import os
+import time
 import gi
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
@@ -240,9 +241,11 @@ class ChannelCard(Gtk.Box):
         self.right_controls_box.append(self.mute_btn)
 
         # 7. Stereo Split Volume Slider & VU Meter (Master Channel Gain)
+        self._last_ui_gain_sent_ts = 0.0
         vol = self.pipewire_mgr.get_channel_master_volume(self.channel_info["id"])
         if self.is_wave_channel and self.hardware_mgr:
-            vol = max(0, min(100, int(round((self.hardware_mgr.hardware_gain_db / 75.0) * 100))))
+            max_gain = self._get_max_gain_db()
+            vol = max(0, min(100, int(round((self.hardware_mgr.hardware_gain_db / max_gain) * 100))))
         muted = self.pipewire_mgr.get_channel_master_mute(self.channel_info["id"])
         is_synced = self.pipewire_mgr.get_channel_sync_meter(self.channel_info["id"])
         if muted:
@@ -1250,12 +1253,22 @@ class ChannelCard(Gtk.Box):
         dialog.connect("response", _on_response)
         dialog.present()
 
+    def _get_max_gain_db(self) -> float:
+        if self.hardware_mgr and hasattr(self.hardware_mgr, "get_max_gain_db"):
+            try:
+                return max(1.0, float(self.hardware_mgr.get_max_gain_db()))
+            except Exception:
+                pass
+        return 75.0
+
     def _on_slider_volume_changed(self, new_vol):
         ch_id = self.channel_info["id"]
         self.pipewire_mgr.set_channel_master_volume(ch_id, new_vol)
         if self.is_wave_channel and self.hardware_mgr and getattr(self.hardware_mgr, "is_elgato", False):
-            gain_db = int(round((new_vol / 100.0) * 75.0))
-            self.hardware_mgr.set_gain(gain_db, transient=False)
+            max_gain = self._get_max_gain_db()
+            gain_db = int(round((new_vol / 100.0) * max_gain))
+            self._last_ui_gain_sent_ts = time.monotonic()
+            self.hardware_mgr.set_gain(gain_db, transient=bool(getattr(self.slider, "is_dragging", False)))
         if self.pipewire_mgr.is_channel_linked(ch_id) and self.on_link_toggle_callback:
             self.on_link_toggle_callback(ch_id, True)
 
@@ -1354,11 +1367,18 @@ class ChannelCard(Gtk.Box):
         if "mute" in changed and "dial_mode" not in changed and dial_mode == "gain":
             self.set_muted(bool(changed["mute"]))
         if "gain_db" in changed and self.hardware_mgr and dial_mode == "gain":
-            gain_db = changed["gain_db"]
-            vol_pct = max(0, min(100, int(round((gain_db / 75.0) * 100))))
-            is_muted = self.pipewire_mgr.get_channel_master_mute(self.channel_info["id"])
-            if self.slider.volume != vol_pct or self.slider.is_muted != is_muted:
-                self.slider.set_volume(vol_pct, is_muted)
+            # Never bounce our own slider drag back onto this card (prevents quantization jitter/snapback)
+            if getattr(self.slider, "is_dragging", False):
+                pass
+            elif changed.get("_source") == "ui" and (time.monotonic() - getattr(self, "_last_ui_gain_sent_ts", 0.0)) < 0.35:
+                pass
+            else:
+                gain_db = float(changed["gain_db"])
+                max_gain = self._get_max_gain_db()
+                vol_pct = max(0, min(100, int(round((gain_db / max_gain) * 100))))
+                is_muted = self.pipewire_mgr.get_channel_master_mute(self.channel_info["id"])
+                if self.slider.volume != vol_pct or self.slider.is_muted != is_muted:
+                    self.slider.set_volume(vol_pct, is_muted)
         if "phantom_power" in changed and hasattr(self, "phantom_btn"):
             self.update_phantom_state(bool(changed["phantom_power"]))
 
