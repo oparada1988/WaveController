@@ -22,6 +22,9 @@ jobs:
           REPO_NAME="${GITHUB_REPOSITORY#*/}"
           git archive --format=zip --prefix="${REPO_NAME}-main/" --output=output/source.zip HEAD
           sha256sum output/source.zip | cut -d " " -f 1 > output/source.zip.sha256
+          if [ -f version ]; then
+            cp version output/version
+          fi
 
       - name: Publish to dist branch
         uses: peaceiris/actions-gh-pages@v4

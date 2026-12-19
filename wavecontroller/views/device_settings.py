@@ -83,7 +83,7 @@ class UnifiedDeviceSettingsView(Gtk.Box):
             hero_path = self._get_device_hero_image_path()
             if hero_path and os.path.exists(hero_path):
                 self.hero_pic = Gtk.Image.new_from_file(hero_path)
-                self.hero_pic.set_pixel_size(88)
+                self.hero_pic.set_pixel_size(132)
                 self.hero_pic.set_halign(Gtk.Align.CENTER)
                 self.hero_pic.set_valign(Gtk.Align.CENTER)
                 self.hero_pic.set_margin_top(4)
@@ -956,10 +956,10 @@ class UnifiedDeviceSettingsView(Gtk.Box):
         is_wave_xlr_mk2 = any(tok in combined for tok in ("wave xlr mk.2", "wave_xlr_mk.2", "wave xlr mk2", "wave_xlr_mk2", "wave xlr pro", "wave_xlr_pro", "mk.2", "mk2", "00b6", "00b4"))
         if is_xlr_dock_mk2:
             candidates = [
-                os.path.join(os.path.dirname(__file__), "..", "..", "assets", "icons", "ElgatoXLRDockMK2_small.png"),
                 os.path.join(os.path.dirname(__file__), "..", "..", "assets", "icons", "ElgatoXLRDockMK2.png"),
-                os.path.expanduser("~/.local/share/wavecontroller/assets/icons/ElgatoXLRDockMK2_small.png"),
+                os.path.join(os.path.dirname(__file__), "..", "..", "assets", "icons", "ElgatoXLRDockMK2_small.png"),
                 os.path.expanduser("~/.local/share/wavecontroller/assets/icons/ElgatoXLRDockMK2.png"),
+                os.path.expanduser("~/.local/share/wavecontroller/assets/icons/ElgatoXLRDockMK2_small.png"),
             ]
         elif is_wave_3:
             candidates = [
@@ -969,19 +969,19 @@ class UnifiedDeviceSettingsView(Gtk.Box):
             ]
         elif is_wave_xlr_mk2:
             candidates = [
-                os.path.join(os.path.dirname(__file__), "..", "..", "assets", "icons", "ElgatoWaveXLRMK2_small.png"),
                 os.path.join(os.path.dirname(__file__), "..", "..", "assets", "icons", "ElgatoWaveXLRMK2.png"),
+                os.path.join(os.path.dirname(__file__), "..", "..", "assets", "icons", "ElgatoWaveXLRMK2_small.png"),
                 os.path.join(os.path.dirname(__file__), "..", "..", "assets", "icons", "elgato-wave-xlr-mk2.png"),
-                os.path.expanduser("~/.local/share/wavecontroller/assets/icons/ElgatoWaveXLRMK2_small.png"),
                 os.path.expanduser("~/.local/share/wavecontroller/assets/icons/ElgatoWaveXLRMK2.png"),
+                os.path.expanduser("~/.local/share/wavecontroller/assets/icons/ElgatoWaveXLRMK2_small.png"),
             ]
         else:
             candidates = [
-                os.path.join(os.path.dirname(__file__), "..", "..", "assets", "icons", "ElgatoWaveXLR_small.png"),
                 os.path.join(os.path.dirname(__file__), "..", "..", "assets", "icons", "ElgatoWaveXLR.png"),
+                os.path.join(os.path.dirname(__file__), "..", "..", "assets", "icons", "ElgatoWaveXLR_small.png"),
                 os.path.join(os.path.dirname(__file__), "..", "..", "assets", "icons", "elgato-wave-xlr.png"),
-                os.path.expanduser("~/.local/share/wavecontroller/assets/icons/ElgatoWaveXLR_small.png"),
                 os.path.expanduser("~/.local/share/wavecontroller/assets/icons/ElgatoWaveXLR.png"),
+                os.path.expanduser("~/.local/share/wavecontroller/assets/icons/ElgatoWaveXLR_small.png"),
                 os.path.expanduser("~/Documents/WaveController real time test/ElgatoWaveXLR.png"),
             ]
         for c in candidates:

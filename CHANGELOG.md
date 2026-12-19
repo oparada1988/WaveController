@@ -4,6 +4,18 @@ All notable changes to WaveController are documented in this file.
 
 ## [Unreleased]
 
+## [0.1.1.1] - 2026-12-18
+
+### Fixed
+- **In-App Updater Race Condition & Infinite Update Loop (`updater.py`, `build-zip.yml`)**:
+  - Updated `.github/workflows/build-zip.yml` to publish `version` atomically alongside `source.zip` and `source.zip.sha256` on the `dist` branch, and updated `fetch_remote_version()` to read `refs/heads/dist/version` first (falling back to `main/version` on 404) so updates are never advertised before the matching `dist/source.zip` is live.
+  - Added `?v=<remote_version>` cache-busting and `Cache-Control: no-cache` headers when fetching `dist/source.zip` and `dist/source.zip.sha256`.
+  - Added post-extraction version verification (`read_extracted_version()`) to abort cleanly if the downloaded archive is stale, and ensured `install_user_artifacts()` always writes the verified extracted version to `~/.local/share/wavecontroller/version`.
+
+### Changed
+- **Device Settings Hero Artwork (`device_settings.py`)**:
+  - Enlarged the Elgato device hero image in Device Settings by 1.5x (`88 px` → `132 px`) and prioritized full-resolution `920×920` artwork ahead of `_small.png` assets for crisp HiDPI rendering.
+
 ## [0.1.0.2] - 2026-12-18
 
 ### Added

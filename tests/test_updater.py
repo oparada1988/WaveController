@@ -290,3 +290,84 @@ def test_apply_system_files_via_pkexec_strictly_gated_and_handles_cancel(monkeyp
     assert captured_cmd[0] == "/usr/bin/pkexec"
     assert "install -D -m 0644" in captured_cmd[3]
     assert "udevadm control --reload-rules" in captured_cmd[3]
+
+
+def test_fetch_remote_version_prefers_dist_branch_and_falls_back_on_404(monkeypatch):
+    class _FakeResp:
+        def __init__(self, body: bytes):
+            self._body = body
+        def read(self):
+            return self._body
+        def __enter__(self):
+            return self
+        def __exit__(self, *a):
+            return False
+
+    seen_urls: list[str] = []
+
+    def _dist_present(req, timeout=12.0):
+        seen_urls.append(req.full_url)
+        if "/refs/heads/dist/version" in req.full_url:
+            return _FakeResp(b"0.1.1.1\n")
+        return _FakeResp(b"0.9.9.9\n")
+
+    monkeypatch.setattr(updater.urllib.request, "urlopen", _dist_present)
+    assert updater.fetch_remote_version("oparada1988/WaveController") == "0.1.1.1"
+    assert seen_urls == ["https://raw.githubusercontent.com/oparada1988/WaveController/refs/heads/dist/version"]
+
+    # When dist/version is 404, cleanly fall back to main/version
+    seen_urls.clear()
+
+    def _dist_missing(req, timeout=12.0):
+        seen_urls.append(req.full_url)
+        if "/refs/heads/dist/version" in req.full_url:
+            raise updater.urllib.error.HTTPError(req.full_url, 404, "Not Found", {}, None)
+        return _FakeResp(b"0.1.0.2\n")
+
+    monkeypatch.setattr(updater.urllib.request, "urlopen", _dist_missing)
+    assert updater.fetch_remote_version("oparada1988/WaveController") == "0.1.0.2"
+    assert len(seen_urls) == 2
+    assert seen_urls[0].endswith("/refs/heads/dist/version")
+    assert seen_urls[1].endswith("/refs/heads/main/version")
+
+
+def test_update_pipeline_rejects_stale_archive_version(monkeypatch, tmp_path):
+    # Build a valid signed zip that still contains the OLD version 0.1.0.1
+    stale_zip = tmp_path / "stale.zip"
+    with zipfile.ZipFile(stale_zip, "w") as zf:
+        zf.writestr("WaveController-main/main.py", "print('ok')\n")
+        zf.writestr("WaveController-main/version", "0.1.0.1\n")
+        zf.writestr("WaveController-main/wavecontroller/__init__.py", '__version__ = "0.1.0.1"\n')
+    stale_bytes = stale_zip.read_bytes()
+    stale_sha = hashlib.sha256(stale_bytes).hexdigest()
+
+    def _fake_download(url, dest, on_progress, ulog, timeout=300.0):
+        assert "?v=0.1.0.2" in url
+        dest.write_bytes(stale_bytes)
+        on_progress(0.88)
+        return len(stale_bytes)
+
+    monkeypatch.setattr(updater, "_download_with_progress", _fake_download)
+    monkeypatch.setattr(updater, "_fetch_remote_sha256", lambda url, timeout=20.0: stale_sha)
+
+    events: list[tuple[str, object]] = []
+    ulog = updater.UpdaterLogger(tmp_path / "updater.log")
+    try:
+        with pytest.raises(RuntimeError, match="still publishing"):
+            updater._run_update_pipeline_inner(
+                repo="oparada1988/WaveController",
+                local_version="0.1.0.1",
+                remote_version="0.1.0.2",
+                on_event=lambda k, v: events.append((k, v)),
+                ulog=ulog,
+            )
+    finally:
+        ulog.close()
+
+
+def test_read_extracted_version_prefers_init_py(tmp_path):
+    src = tmp_path / "src"
+    (src / "wavecontroller").mkdir(parents=True)
+    (src / "version").write_text("0.1.0.2\n", encoding="utf-8")
+    (src / "wavecontroller" / "__init__.py").write_text('__version__ = "0.1.1.1"\n', encoding="utf-8")
+    assert updater.read_extracted_version(src) == "0.1.1.1"

@@ -1,5 +1,5 @@
 Name:           wavecontroller
-Version:        0.1.0.2
+Version:        0.1.1.1
 Release:        1%{?dist}
 Summary:        Elgato Wave Link & Advanced Multi-Track Virtual Mixer for Linux
 License:        GPL-3.0-or-later

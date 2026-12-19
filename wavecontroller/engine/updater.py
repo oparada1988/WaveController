@@ -29,6 +29,7 @@ import tempfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import zipfile
 from dataclasses import dataclass
@@ -316,27 +317,35 @@ def releases_web_url(repo: str) -> str:
 
 def fetch_remote_version(repo: str, timeout: float = 12.0) -> str:
     """
-    Fetches the latest version from `raw.githubusercontent.com/{repo}/refs/heads/main/version`.
-    Falls back cleanly to parsing `__version__` in `wavecontroller/__init__.py` if `version`
-    has not been published on `main` yet.
-    """
-    version_url = f"https://raw.githubusercontent.com/{repo}/refs/heads/main/version"
-    try:
-        req = urllib.request.Request(version_url, headers={"User-Agent": USER_AGENT})
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            ver = resp.read().decode("utf-8", errors="replace").strip()
-            if ver and parse_version_parts(ver) is not None:
-                return ver
-    except urllib.error.HTTPError as e:
-        if e.code != 404:
-            raise RuntimeError("Unable to reach GitHub update server.") from e
-    except Exception as e:
-        raise RuntimeError("Unable to reach GitHub update server.") from e
+    Fetches the latest published updater version atomically from
+    `raw.githubusercontent.com/{repo}/refs/heads/dist/version` so clients never
+    advertise a version before `dist/source.zip` + `.sha256` have finished publishing.
 
-    # Graceful fallback for repositories before root `version` file exists on main
+    Falls back cleanly on HTTP 404 to `refs/heads/main/version` and then
+    `refs/heads/main/wavecontroller/__init__.py` for repositories that have not
+    published `dist/version` yet.
+    """
+    headers = {"User-Agent": USER_AGENT, "Cache-Control": "no-cache"}
+    for version_url in (
+        f"https://raw.githubusercontent.com/{repo}/refs/heads/dist/version",
+        f"https://raw.githubusercontent.com/{repo}/refs/heads/main/version",
+    ):
+        try:
+            req = urllib.request.Request(version_url, headers=headers)
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                ver = resp.read().decode("utf-8", errors="replace").strip()
+                if ver and parse_version_parts(ver) is not None:
+                    return ver
+        except urllib.error.HTTPError as e:
+            if e.code != 404:
+                raise RuntimeError("Unable to reach GitHub update server.") from e
+        except Exception as e:
+            raise RuntimeError("Unable to reach GitHub update server.") from e
+
+    # Graceful fallback for repositories before `version` file exists on dist/main
     init_url = f"https://raw.githubusercontent.com/{repo}/refs/heads/main/wavecontroller/__init__.py"
     try:
-        req = urllib.request.Request(init_url, headers={"User-Agent": USER_AGENT})
+        req = urllib.request.Request(init_url, headers=headers)
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             text = resp.read().decode("utf-8", errors="replace")
     except Exception as e:
@@ -349,6 +358,36 @@ def fetch_remote_version(repo: str, timeout: float = 12.0) -> str:
     if parse_version_parts(ver) is None:
         raise RuntimeError("Update server returned an invalid version.")
     return ver
+
+
+def read_extracted_version(content_root: Path) -> Optional[str]:
+    """
+    Reads the actual WaveController version contained inside an extracted source tree.
+    Prefers `wavecontroller/__init__.py` (`__version__`, which is what the app reports
+    at runtime via `resolve_local_version()`) and falls back to root `version`.
+    """
+    init_py = content_root / "wavecontroller" / "__init__.py"
+    if init_py.is_file():
+        try:
+            text = init_py.read_text(encoding="utf-8", errors="replace")
+            match = re.search(r'__version__\s*=\s*["\']([^"\']+)["\']', text)
+            if match:
+                ver = match.group(1).strip()
+                if parse_version_parts(ver) is not None:
+                    return ver
+        except OSError:
+            pass
+
+    ver_file = content_root / "version"
+    if ver_file.is_file():
+        try:
+            ver = ver_file.read_text(encoding="utf-8", errors="replace").strip()
+            if ver and parse_version_parts(ver) is not None:
+                return ver
+        except OSError:
+            pass
+
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -538,7 +577,10 @@ def _download_with_progress(
     ulog: UpdaterLogger,
     timeout: float = 300.0,
 ) -> int:
-    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    req = urllib.request.Request(
+        url,
+        headers={"User-Agent": USER_AGENT, "Cache-Control": "no-cache"},
+    )
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             content_length_hdr = resp.headers.get("Content-Length")
@@ -572,7 +614,10 @@ def _download_with_progress(
 
 
 def _fetch_remote_sha256(url: str, timeout: float = 20.0) -> str:
-    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    req = urllib.request.Request(
+        url,
+        headers={"User-Agent": USER_AGENT, "Cache-Control": "no-cache"},
+    )
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             raw = resp.read().decode("utf-8", errors="replace")
@@ -1084,7 +1129,8 @@ def install_user_artifacts(
         if src_file.is_file():
             _atomic_copy_file(src_file, install_dir / filename)
 
-    _atomic_write_text(install_dir / "version", f"{remote_version}\n", mode=0o644)
+    installed_version = read_extracted_version(source_root) or remote_version
+    _atomic_write_text(install_dir / "version", f"{installed_version}\n", mode=0o644)
     on_install_progress(0.84)
 
     # 2. Install bundled LADSPA .so plugins (non-destructive)
@@ -1222,7 +1268,7 @@ def install_user_artifacts(
     on_install_progress(1.0)
     return UpdateResult(
         installed_bin=dest_bin,
-        remote_version=remote_version,
+        remote_version=installed_version,
         wireplumber_changed=wireplumber_changed,
         system_files_changed=system_files_changed,
         changed_system_files=changed_system_files,
@@ -1253,13 +1299,14 @@ def run_update_pipeline(
     )
 
     try:
-        result = _run_update_pipeline_inner(repo, remote_version, on_event, ulog)
+        result = _run_update_pipeline_inner(repo, local_version, remote_version, on_event, ulog)
         ulog.line(
-            f"[WaveController Updater] Update complete! Installed launcher: {result.installed_bin}"
+            f"[WaveController Updater] Update complete! Installed v{result.remote_version} "
+            f"(launcher: {result.installed_bin})"
         )
         log.info(
             "WaveController in-app update to %s succeeded (%s)",
-            remote_version,
+            result.remote_version,
             result.installed_bin,
         )
         on_event("complete", result)
@@ -1274,14 +1321,16 @@ def run_update_pipeline(
 
 def _run_update_pipeline_inner(
     repo: str,
+    local_version: str,
     remote_version: str,
     on_event: Callable[[str, object], None],
     ulog: UpdaterLogger,
 ) -> UpdateResult:
     on_event("stage_downloading", None)
 
-    zip_url = f"https://raw.githubusercontent.com/{repo}/refs/heads/dist/source.zip"
-    sha_url = f"https://raw.githubusercontent.com/{repo}/refs/heads/dist/source.zip.sha256"
+    cache_bust = urllib.parse.quote(remote_version.strip(), safe="")
+    zip_url = f"https://raw.githubusercontent.com/{repo}/refs/heads/dist/source.zip?v={cache_bust}"
+    sha_url = f"https://raw.githubusercontent.com/{repo}/refs/heads/dist/source.zip.sha256?v={cache_bust}"
 
     with tempfile.TemporaryDirectory(prefix=f"wavecontroller-update-{os.getpid()}-") as tmp_str:
         tmp_dir = Path(tmp_str)
@@ -1325,6 +1374,21 @@ def _run_update_pipeline_inner(
             content_root / "wavecontroller" / "__init__.py"
         ).is_file():
             raise RuntimeError("Update package is missing WaveController source files.")
+
+        extracted_version = read_extracted_version(content_root)
+        if not extracted_version:
+            raise RuntimeError("Update package does not contain a valid WaveController version.")
+        ulog.line(
+            f"[WaveController Updater] Extracted archive version: {extracted_version} "
+            f"(local={local_version}, expected={remote_version})"
+        )
+        if not is_newer_version(extracted_version, local_version) or is_newer_version(
+            remote_version, extracted_version
+        ):
+            raise RuntimeError(
+                f"Update package on GitHub is still publishing (archive is v{extracted_version}, "
+                f"expected v{remote_version}). Please wait a minute and try again."
+            )
         on_event("install_progress", 0.16)
 
         # 4. Optional native Rust sidecar builds in persistent cache dir
@@ -1375,7 +1439,7 @@ def _run_update_pipeline_inner(
         if missing_sidecars:
             prebuilt = download_prebuilt_sidecars(
                 repo=repo,
-                remote_version=remote_version,
+                remote_version=extracted_version,
                 dest_dir=tmp_dir / "prebuilt-sidecars",
                 needed_binaries=missing_sidecars,
                 on_install_progress=lambda p: on_event("install_progress", p),
@@ -1393,7 +1457,7 @@ def _run_update_pipeline_inner(
         return install_user_artifacts(
             source_root=content_root,
             built_sidecars=built_sidecars,
-            remote_version=remote_version,
+            remote_version=extracted_version,
             on_install_progress=lambda p: on_event("install_progress", p),
             ulog=ulog,
         )
