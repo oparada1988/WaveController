@@ -333,3 +333,166 @@ def test_prebuilt_sidecar_urls_and_safe_tar_extraction(tmp_path):
 
     with pytest.raises(RuntimeError, match="unsafe file paths"):
         updater.extract_tar_safely(evil_tar, tmp_path / "evil_out")
+
+
+# ---------------------------------------------------------------------------
+# Phase 5: Elgato Native Duplex Profile & Pro-Audio AUX Playback Port Routing
+# ---------------------------------------------------------------------------
+
+def test_resolve_physical_device_ports_handles_aux_and_stereo():
+    from wavecontroller.engine.graph.stream_resolver import resolve_physical_device_ports
+
+    # 1. Pro-Audio 0-indexed AUX0/AUX1 on XLR Dock MK.2
+    pro_ports = [
+        "101 alsa_output.usb-Elgato_Elgato_Wave_XLR_Dock_MK.2_AB2JI628122729-00.pro-output-0:playback_AUX0",
+        "102 alsa_output.usb-Elgato_Elgato_Wave_XLR_Dock_MK.2_AB2JI628122729-00.pro-output-0:playback_AUX1",
+    ]
+    fl, fr = resolve_physical_device_ports("Elgato Wave XLR Dock MK.2", pro_ports)
+    assert fl == {"alsa_output.usb-Elgato_Elgato_Wave_XLR_Dock_MK.2_AB2JI628122729-00.pro-output-0:playback_AUX0"}
+    assert fr == {"alsa_output.usb-Elgato_Elgato_Wave_XLR_Dock_MK.2_AB2JI628122729-00.pro-output-0:playback_AUX1"}
+
+    # 2. 1-indexed multi-channel AUX1..AUX4 (e.g., Focusrite Scarlett) -> picks AUX1/AUX2 only
+    scarlett_ports = [
+        "201 alsa_output.usb-Focusrite_Scarlett_4i4-00.pro-output-0:playback_AUX1",
+        "202 alsa_output.usb-Focusrite_Scarlett_4i4-00.pro-output-0:playback_AUX2",
+        "203 alsa_output.usb-Focusrite_Scarlett_4i4-00.pro-output-0:playback_AUX3",
+        "204 alsa_output.usb-Focusrite_Scarlett_4i4-00.pro-output-0:playback_AUX4",
+    ]
+    fl, fr = resolve_physical_device_ports("Focusrite Scarlett 4i4", scarlett_ports)
+    assert fl == {"alsa_output.usb-Focusrite_Scarlett_4i4-00.pro-output-0:playback_AUX1"}
+    assert fr == {"alsa_output.usb-Focusrite_Scarlett_4i4-00.pro-output-0:playback_AUX2"}
+
+    # 3. Standard Analog Stereo FL/FR
+    analog_ports = [
+        "301 alsa_output.usb-Elgato_Elgato_Wave_XLR_Dock_MK.2_AB2JI628122729-00.analog-stereo:playback_FL",
+        "302 alsa_output.usb-Elgato_Elgato_Wave_XLR_Dock_MK.2_AB2JI628122729-00.analog-stereo:playback_FR",
+    ]
+    fl, fr = resolve_physical_device_ports("Elgato Wave XLR Dock MK.2", analog_ports)
+    assert fl == {"alsa_output.usb-Elgato_Elgato_Wave_XLR_Dock_MK.2_AB2JI628122729-00.analog-stereo:playback_FL"}
+    assert fr == {"alsa_output.usb-Elgato_Elgato_Wave_XLR_Dock_MK.2_AB2JI628122729-00.analog-stereo:playback_FR"}
+
+
+def test_sink_manager_personal_mix_fallback_links_pro_audio_aux_ports():
+    from wavecontroller.engine.routing import sink_manager as sm_mod
+
+    sm = sm_mod.SubmixSinkManager()
+    linked = []
+
+    out_ports = [
+        "10 WaveController_personal_mix_Sink:monitor_FL",
+        "11 WaveController_personal_mix_Sink:monitor_FR",
+    ]
+    in_ports = [
+        "20 alsa_output.usb-Elgato_Elgato_Wave_XLR_Dock_MK.2_AB2JI628122729-00.pro-output-0:playback_AUX0",
+        "21 alsa_output.usb-Elgato_Elgato_Wave_XLR_Dock_MK.2_AB2JI628122729-00.pro-output-0:playback_AUX1",
+    ]
+    mixes = [{"id": "personal_mix", "type": "sink", "target_device": "NonExistentOldDevice"}]
+
+    with (
+        mock.patch.object(sm_mod, "pw_link_ports", side_effect=lambda s, d: linked.append((s, d))),
+        mock.patch.object(sm_mod, "pw_unlink_ports"),
+    ):
+        sm.sync_physical_output_routing(
+            mixes,
+            out_ports=out_ports,
+            in_ports=in_ports,
+            get_mix_mute_fn=lambda _: False,
+            links_map={},
+        )
+
+    assert (
+        "WaveController_personal_mix_Sink:monitor_FL",
+        "alsa_output.usb-Elgato_Elgato_Wave_XLR_Dock_MK.2_AB2JI628122729-00.pro-output-0:playback_AUX0",
+    ) in linked
+    assert (
+        "WaveController_personal_mix_Sink:monitor_FR",
+        "alsa_output.usb-Elgato_Elgato_Wave_XLR_Dock_MK.2_AB2JI628122729-00.pro-output-0:playback_AUX1",
+    ) in linked
+
+
+def test_ensure_elgato_card_profile_prefers_analog_duplex_over_pro_audio():
+    # 1. XLR Dock MK.2 stuck on pro-audio -> switches to output:analog-stereo+input:analog-stereo (index 1)
+    hw = USBHardwareManager.__new__(USBHardwareManager)
+    hw._profile_enforced_cards = set()
+    mk2_objs = [{
+        "id": 317,
+        "info": {
+            "params": {
+                "Profile": [{"index": 9, "name": "pro-audio"}],
+                "EnumProfile": [
+                    {"index": 0, "name": "off"},
+                    {"index": 1, "name": "output:analog-stereo+input:analog-stereo"},
+                    {"index": 4, "name": "output:iec958-stereo+input:analog-stereo"},
+                    {"index": 9, "name": "pro-audio"},
+                ],
+            }
+        },
+    }]
+    ok_res = mock.MagicMock(returncode=0, stderr="")
+    with mock.patch("wavecontroller.engine.usb_hardware.subprocess.run", return_value=ok_res) as mock_run:
+        hw._ensure_elgato_card_profile(317, objects=mk2_objs)
+    mock_run.assert_called_once()
+    assert mock_run.call_args[0][0] == ["wpctl", "set-profile", "317", "1"]
+    assert 317 in hw._profile_enforced_cards
+
+    # 2. Wave XLR Gen 1 already on output:iec958-stereo+input:mono-fallback -> untouched
+    hw_gen1 = USBHardwareManager.__new__(USBHardwareManager)
+    hw_gen1._profile_enforced_cards = set()
+    gen1_ok_objs = [{
+        "id": 401,
+        "info": {
+            "params": {
+                "Profile": [{"index": 2, "name": "output:iec958-stereo+input:mono-fallback"}],
+                "EnumProfile": [
+                    {"index": 1, "name": "output:analog-stereo+input:mono-fallback"},
+                    {"index": 2, "name": "output:iec958-stereo+input:mono-fallback"},
+                    {"index": 5, "name": "pro-audio"},
+                ],
+            }
+        },
+    }]
+    with mock.patch("wavecontroller.engine.usb_hardware.subprocess.run", return_value=ok_res) as mock_run:
+        hw_gen1._ensure_elgato_card_profile(401, objects=gen1_ok_objs)
+    mock_run.assert_not_called()
+    assert 401 in hw_gen1._profile_enforced_cards
+
+    # 3. Wave XLR Gen 1 stuck on pro-audio -> switches to output:analog-stereo+input:mono-fallback (index 1)
+    hw_gen1_pro = USBHardwareManager.__new__(USBHardwareManager)
+    hw_gen1_pro._profile_enforced_cards = set()
+    gen1_pro_objs = [{
+        "id": 402,
+        "info": {
+            "params": {
+                "Profile": [{"index": 5, "name": "pro-audio"}],
+                "EnumProfile": [
+                    {"index": 1, "name": "output:analog-stereo+input:mono-fallback"},
+                    {"index": 2, "name": "output:iec958-stereo+input:mono-fallback"},
+                    {"index": 5, "name": "pro-audio"},
+                ],
+            }
+        },
+    }]
+    with mock.patch("wavecontroller.engine.usb_hardware.subprocess.run", return_value=ok_res) as mock_run:
+        hw_gen1_pro._ensure_elgato_card_profile(402, objects=gen1_pro_objs)
+    mock_run.assert_called_once()
+    assert mock_run.call_args[0][0] == ["wpctl", "set-profile", "402", "1"]
+
+    # 4. Card exposing ONLY pro-audio -> left cleanly on pro-audio
+    hw_only_pro = USBHardwareManager.__new__(USBHardwareManager)
+    hw_only_pro._profile_enforced_cards = set()
+    only_pro_objs = [{
+        "id": 403,
+        "info": {
+            "params": {
+                "Profile": [{"index": 1, "name": "pro-audio"}],
+                "EnumProfile": [
+                    {"index": 0, "name": "off"},
+                    {"index": 1, "name": "pro-audio"},
+                ],
+            }
+        },
+    }]
+    with mock.patch("wavecontroller.engine.usb_hardware.subprocess.run", return_value=ok_res) as mock_run:
+        hw_only_pro._ensure_elgato_card_profile(403, objects=only_pro_objs)
+    mock_run.assert_not_called()
+    assert 403 in hw_only_pro._profile_enforced_cards

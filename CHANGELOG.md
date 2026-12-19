@@ -4,6 +4,14 @@ All notable changes to WaveController are documented in this file.
 
 ## [Unreleased]
 
+## [0.1.1.2] - 2026-12-18
+
+### Fixed
+- **Elgato Wave Native Duplex Profile Enforcement (`usb_hardware.py`)**:
+  - Added `"output:analog-stereo+input:analog-stereo"` as the top preferred duplex profile in `_ensure_elgato_card_profile()` and demoted `"pro-audio"` to a last-resort fallback so XLR Dock MK.2 / Wave XLR MK.2 cards never remain stuck on `pro-audio` (eliminating silent monitor routing and PipeWire `follower delay` resyncs), while keeping Wave XLR Gen 1 (`mono-fallback` / `iec958`) and other Wave devices untouched.
+- **Pro-Audio & Multi-Channel `AUX` Playback Port Support (`stream_resolver.py`, `sink_manager.py`)**:
+  - Added `classify_stereo_playback_ports()` handling `playback_AUX0`/`playback_AUX1` (0-indexed `pro-audio`) and `playback_AUX1`/`playback_AUX2` (1-indexed multi-channel USB interfaces) in both `resolve_physical_device_ports()` and the Personal Mix physical output fallback.
+
 ## [0.1.1.1] - 2026-12-18
 
 ### Fixed

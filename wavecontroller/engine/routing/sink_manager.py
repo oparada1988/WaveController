@@ -7,7 +7,10 @@ Completely isolated from application discovery heuristics and microphone capture
 """
 
 import re
-from wavecontroller.engine.graph.stream_resolver import resolve_physical_device_ports
+from wavecontroller.engine.graph.stream_resolver import (
+    classify_stereo_playback_ports,
+    resolve_physical_device_ports,
+)
 from wavecontroller.engine.config_manager import config_manager
 from wavecontroller.utils.logger import get_logger
 from wavecontroller.utils.pipewire_utils import (
@@ -81,12 +84,14 @@ class SubmixSinkManager:
                     alsa_playback_ports = [p for p in clean_in_ports if p.startswith("alsa_output.") and ":playback_" in p]
                     wave_ports = [p for p in alsa_playback_ports if "wave" in p.lower() or "elgato" in p.lower()]
                     candidate_ports = wave_ports or alsa_playback_ports
-                    for p in candidate_ports:
-                        suffix = p.split(":")[-1].lower()
-                        if ("_fl" in suffix or suffix.endswith("_1") or suffix.endswith("_l") or suffix == "playback_0") and not desired_fl:
-                            desired_fl.add(p)
-                        elif ("_fr" in suffix or suffix.endswith("_2") or suffix.endswith("_r") or suffix == "playback_1") and not desired_fr:
-                            desired_fr.add(p)
+                    if candidate_ports:
+                        first_node = candidate_ports[0].split(":")[0]
+                        node_ports = [p for p in candidate_ports if p.startswith(f"{first_node}:")]
+                        fb_fl, fb_fr = classify_stereo_playback_ports(node_ports)
+                        if not desired_fl:
+                            desired_fl.update(fb_fl)
+                        if not desired_fr:
+                            desired_fr.update(fb_fr)
 
             # Reconcile FL links
             raw_fl_links = links_map.get(mon_fl, set())

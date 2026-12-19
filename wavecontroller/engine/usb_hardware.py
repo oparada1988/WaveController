@@ -92,7 +92,7 @@ class USBHardwareManager:
         self._output_mute_refreshing: set[str] = set()
 
     def _ensure_elgato_card_profile(self, card_id: int, objects: list = None):
-        """Ensures the ALSA device profile is locked to an active duplex profile (both playback and capture)."""
+        """Ensures the ALSA device profile is locked to an active native duplex profile (both playback and capture)."""
         if card_id in self._profile_enforced_cards:
             return
         try:
@@ -103,35 +103,61 @@ class USBHardwareManager:
             params = card.get("info", {}).get("params", {})
             active_list = params.get("Profile", [])
             active_name = active_list[0].get("name", "") if active_list else ""
+            enum_profs = params.get("EnumProfile", [])
 
-            valid_duplex_names = (
+            preferred_duplex_names = (
+                "output:analog-stereo+input:analog-stereo",
                 "output:analog-stereo+input:mono-fallback",
                 "output:analog-stereo+input:stereo-fallback",
-                "output:iec958-stereo+input:mono-fallback",
-                "pro-audio",
                 "analog-stereo-duplex",
+                "output:iec958-stereo+input:analog-stereo",
+                "output:iec958-stereo+input:mono-fallback",
+                "output:iec958-stereo+input:stereo-fallback",
             )
-            if active_name in valid_duplex_names:
+
+            # Already on a preferred native stereo/mono duplex profile -> leave untouched
+            if active_name in preferred_duplex_names:
                 self._profile_enforced_cards.add(card_id)
                 return
 
-            if active_list:
+            # Any other non-pro-audio duplex profile (both Audio/Source and Audio/Sink) -> leave untouched
+            if active_list and active_name not in ("", "off", "pro-audio"):
                 classes = str(active_list[0].get("classes", []))
-                if "Audio/Source" in classes and "Audio/Sink" in classes and active_name != "off":
+                if "Audio/Source" in classes and "Audio/Sink" in classes:
                     self._profile_enforced_cards.add(card_id)
                     return
 
-            enum_profs = params.get("EnumProfile", [])
+            # Select the highest-priority explicit duplex profile advertised by this card
             chosen_idx = None
-            for target_name in valid_duplex_names:
+            chosen_name = None
+            for target_name in preferred_duplex_names:
                 for p in enum_profs:
                     if p.get("name") == target_name:
                         chosen_idx = p.get("index")
+                        chosen_name = target_name
                         break
                 if chosen_idx is not None:
                     break
 
+            # Only fall back to pro-audio if the card exposes NO explicit duplex profile at all
+            if chosen_idx is None:
+                if active_name == "pro-audio":
+                    self._profile_enforced_cards.add(card_id)
+                    return
+                for p in enum_profs:
+                    if p.get("name") == "pro-audio":
+                        chosen_idx = p.get("index")
+                        chosen_name = "pro-audio"
+                        break
+
             if chosen_idx is not None:
+                log.info(
+                    "[WaveController.Hardware] Switching Elgato card %s profile '%s' -> '%s' (index=%s)",
+                    card_id,
+                    active_name or "unknown",
+                    chosen_name,
+                    chosen_idx,
+                )
                 result = subprocess.run(
                     ["wpctl", "set-profile", str(card_id), str(chosen_idx)],
                     stdout=subprocess.DEVNULL,
@@ -140,8 +166,9 @@ class USBHardwareManager:
                 )
                 if result.returncode != 0:
                     log.warning(
-                        "[WaveController.Hardware] Failed to set Elgato duplex profile %s: %s",
+                        "[WaveController.Hardware] Failed to set Elgato duplex profile %s (%s): %s",
                         chosen_idx,
+                        chosen_name,
                         result.stderr.strip(),
                     )
                     return

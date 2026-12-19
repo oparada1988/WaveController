@@ -10,6 +10,55 @@ import re
 from wavecontroller.engine.graph.process_classifier import get_match_tokens, port_matches_tokens
 from wavecontroller.utils.pipewire_utils import pw_list_ports
 
+def classify_stereo_playback_ports(ports: list) -> tuple:
+    """
+    Classifies a list of physical playback ports into `(desired_fl, desired_fr)` sets.
+    Supports standard stereo (`playback_FL`/`playback_FR`, `_L`/`_R`),
+    Pro Audio / multi-channel AUX (`playback_AUX0`/`playback_AUX1` or 1-indexed `AUX1`/`AUX2`),
+    and numeric playback indices (`playback_0`/`playback_1` or `playback_1`/`playback_2`).
+    """
+    desired_fl = set()
+    desired_fr = set()
+    if not ports:
+        return desired_fl, desired_fr
+
+    # Detect 0-indexed vs 1-indexed numbering per node prefix so multi-device lists stay accurate
+    by_node: dict[str, list[str]] = {}
+    for p in ports:
+        node_key = p.split(":")[0] if ":" in p else ""
+        by_node.setdefault(node_key, []).append(p)
+
+    for node_ports in by_node.values():
+        suffixes = [p.split(":")[-1].lower() if ":" in p else p.lower() for p in node_ports]
+        has_aux0 = any(s.endswith("_aux0") or s == "aux0" for s in suffixes)
+        has_zero_num = any(s == "playback_0" or s.endswith("_0") for s in suffixes)
+
+        for p, suffix in zip(node_ports, suffixes):
+            if "_fl" in suffix or suffix.endswith("_l"):
+                desired_fl.add(p)
+            elif "_fr" in suffix or suffix.endswith("_r"):
+                desired_fr.add(p)
+            elif suffix.endswith("_aux0") or suffix == "aux0":
+                desired_fl.add(p)
+            elif suffix.endswith("_aux1") or suffix == "aux1":
+                if has_aux0:
+                    desired_fr.add(p)
+                else:
+                    desired_fl.add(p)
+            elif (suffix.endswith("_aux2") or suffix == "aux2") and not has_aux0:
+                desired_fr.add(p)
+            elif has_zero_num and (suffix == "playback_0" or suffix.endswith("_0")):
+                desired_fl.add(p)
+            elif has_zero_num and (suffix == "playback_1" or suffix.endswith("_1")):
+                desired_fr.add(p)
+            elif not has_zero_num and suffix.endswith("_1"):
+                desired_fl.add(p)
+            elif not has_zero_num and suffix.endswith("_2"):
+                desired_fr.add(p)
+
+    return desired_fl, desired_fr
+
+
 def resolve_physical_device_ports(target_device: str, in_ports: list = None) -> tuple:
     """
     Resolves human-readable device names (e.g. 'Elgato Wave XLR Analog Stereo')
@@ -20,11 +69,8 @@ def resolve_physical_device_ports(target_device: str, in_ports: list = None) -> 
         in_ports = pw_list_ports("in", with_ids=True)
 
     clean_in_ports = [re.sub(r"^\d+\s+", "", p).strip() for p in in_ports]
-    desired_fl = set()
-    desired_fr = set()
-
     if not target_device or target_device == "none":
-        return desired_fl, desired_fr
+        return set(), set()
 
     clean_target = str(target_device).replace("alsa_card.", "").replace("alsa_output.", "").replace("alsa_input.", "").strip().lower()
     if clean_target in ("default", "none") or "wavecontroller" in clean_target:
@@ -38,6 +84,7 @@ def resolve_physical_device_ports(target_device: str, in_ports: list = None) -> 
 
     dev_tokens = get_match_tokens(clean_target) if clean_target else set()
 
+    matched_ports = []
     for p in clean_in_ports:
         if p.startswith("WaveController_") or p.startswith("output.WaveController_") or p.startswith("input.WaveController_"):
             continue
@@ -57,10 +104,6 @@ def resolve_physical_device_ports(target_device: str, in_ports: list = None) -> 
                 matched = True
 
         if matched:
-            suffix = p.split(":")[-1].lower()
-            if "_fl" in suffix or suffix.endswith("_1") or suffix.endswith("_l") or suffix == "playback_0":
-                desired_fl.add(p)
-            elif "_fr" in suffix or suffix.endswith("_2") or suffix.endswith("_r") or suffix == "playback_1":
-                desired_fr.add(p)
+            matched_ports.append(p)
 
-    return desired_fl, desired_fr
+    return classify_stereo_playback_ports(matched_ports)
