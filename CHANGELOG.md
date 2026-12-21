@@ -4,6 +4,19 @@ All notable changes to WaveController are documented in this file.
 
 ## [Unreleased]
 
+## [0.1.1.4] - 2026-12-21
+
+### Added
+- **Elgato XLR Dock (MK.1, `0fd9:00a6`) Full Hardware Support (`elgato_wave.py`, `device_settings.py`, `assets/icons/`)**:
+  - Completed `PROFILE_XLR_DOCK` (`0fd9:00a6`) with full MK.1 34-byte control block capabilities: 0–75 dB preamp gain, mute, 48V phantom power, Clipguard (`off_clipguard=7`), Low-Cut filter (`off_low_cut=8`), headphone volume, Mic/PC monitor mix (`off_monitor_mix=12`), and Low-Impedance mode (`off_low_z=33`).
+  - Added dedicated **XLR Dock MK.1** sidebar symbolic icon (`elgato-xlr-dock-symbolic.svg`) and transparent product hero images (`ElgatoXLRDock.png`, `ElgatoXLRDock_small.png`), plus added `Elgato XLR Dock` to the Device Settings icon picker.
+
+### Fixed
+- **Canonical Conflict-Free Elgato & Generic USB Device Identification (`elgato_wave.py`, `usb_hardware.py`, `device_settings.py`, `channel_card.py`, `pipewire_manager.py`, `peak_monitor.py`)**:
+  - Replaced duplicated substring matchers across 5 modules with a single canonical `identify_elgato_profile()` / `is_elgato_audio_hint()` classifier enforcing vendor-scoped PID checks (`0fd9` / `elgato`) and strict most-specific → least-specific Elgato model matching so all 7 Elgato models (`00a6`, `00c7`, `007d`, `00b6`, `00b4`, `0070`, `0088`) and generic USB audio interfaces (e.g., Focusrite MK2, GoXLR, FIFINE XLR, Shure, Rode) never collide.
+- **WirePlumber Soft-Mixer Protection for XLR Dock Hardware (`51-wavecontroller-wave-xlr.conf`)**:
+  - Added `{ device.name = "~alsa_card.*Elgato.*XLR_Dock.*" }` to the WirePlumber ALSA soft-mixer rule so both XLR Dock MK.1 and MK.2 cards disable ALSA hardware mixer hijacking cleanly on boot and hotplug.
+
 ## [0.1.1.3] - 2026-12-19
 
 ### Fixed

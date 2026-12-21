@@ -13,6 +13,7 @@ interrupting audio capture or playback.
 import ctypes
 import ctypes.util
 import math
+import re
 import struct
 import threading
 import time
@@ -301,6 +302,7 @@ class ElgatoProfile:
     off_rgb_ring: Optional[int] = None
     claim_interface: Optional[int] = None
     icon_name: str = "ElgatoWaveXLR.png"
+    symbolic_icon: str = "elgato-wave-xlr-symbolic"
     windex_candidates: Tuple[int, ...] = (0x3303,)
     input_channels: int = 1
     supports_hw_dsp: bool = False
@@ -315,6 +317,8 @@ class ElgatoProfile:
             "display_name": self.display_name,
             "vid": f"0x{self.vid:04X}",
             "pid": f"0x{self.pid:04X}",
+            "icon_name": self.icon_name,
+            "symbolic_icon": self.symbolic_icon,
             "gain_max_db": float(self.gain_max_db),
             "has_phantom": self.off_phantom is not None,
             "has_clipguard": self.off_clipguard is not None,
@@ -369,6 +373,7 @@ PROFILE_WAVE_XLR = ElgatoProfile(
     off_rgb_ring=18,
     claim_interface=3,
     icon_name="ElgatoWaveXLR.png",
+    symbolic_icon="elgato-wave-xlr-symbolic",
     windex_candidates=(0x3303, 0x0000),
     input_channels=1,
     supports_hw_dsp=False,
@@ -409,6 +414,7 @@ PROFILE_WAVE_XLR_MK2 = ElgatoProfile(
     off_rgb_ring=None,
     claim_interface=3,
     icon_name="ElgatoWaveXLRMK2.png",
+    symbolic_icon="elgato-wave-xlr-mk2-symbolic",
     windex_candidates=(0x0203, 0x0103),
     input_channels=1,
     supports_hw_dsp=True,
@@ -451,6 +457,7 @@ PROFILE_WAVE_XLR_PRO = ElgatoProfile(
     off_rgb_ring=18,
     claim_interface=3,
     icon_name="ElgatoWaveXLRMK2.png",
+    symbolic_icon="elgato-wave-xlr-mk2-symbolic",
     windex_candidates=(0x3303, 0x0003, 0x0002, 0x0000),
     input_channels=2,
     supports_hw_dsp=True,
@@ -491,6 +498,7 @@ PROFILE_WAVE_3 = ElgatoProfile(
     off_rgb_ring=None,
     claim_interface=None,
     icon_name="ElgatoWave3.png",
+    symbolic_icon="elgato-wave-3-symbolic",
     windex_candidates=(0x3303, 0x0003, 0x0002, 0x0000, 0x0200),
     input_channels=1,
     supports_hw_dsp=False,
@@ -531,6 +539,7 @@ PROFILE_WAVE_1 = ElgatoProfile(
     off_rgb_ring=None,
     claim_interface=None,
     icon_name="ElgatoWave3.png",
+    symbolic_icon="elgato-wave-3-symbolic",
     windex_candidates=(0x3303, 0x0003, 0x0002, 0x0000, 0x0200),
     input_channels=1,
     supports_hw_dsp=False,
@@ -550,27 +559,28 @@ PROFILE_XLR_DOCK = ElgatoProfile(
     devinfo_len=51,
     devinfo_api=(0, 1),
     devinfo_fw=(6, 7, 8),
-    devinfo_serial=(35, 51),
+    devinfo_serial=(27, 47),
     off_gain=0,
     gain_max_db=75.0,
     gain_raw_max=0x4B00,
     gain_scale=256.0,
     off_mute=4,
     off_phantom=6,
-    off_clipguard=None,
-    off_low_cut=None,
+    off_clipguard=7,
+    off_low_cut=8,
     off_hp_vol=9,
     hp_fmt="<h",
     hp_scale=256.0,
     off_vol_select=None,
     vol_select_map={},
     off_low_z=33,
-    off_monitor_mix=None,
+    off_monitor_mix=12,
     mix_max=0x6400,
     off_rgb_mute=None,
     off_rgb_ring=None,
     claim_interface=3,
-    icon_name="ElgatoXLRDockMK2.png",
+    icon_name="ElgatoXLRDock.png",
+    symbolic_icon="elgato-xlr-dock-symbolic",
     windex_candidates=(0x3303, 0x0003, 0x0002, 0x0000),
     input_channels=1,
     supports_hw_dsp=False,
@@ -611,6 +621,7 @@ PROFILE_XLR_DOCK_MK2 = ElgatoProfile(
     off_rgb_ring=None,
     claim_interface=3,
     icon_name="ElgatoXLRDockMK2.png",
+    symbolic_icon="elgato-xlr-dock-mk2-symbolic",
     windex_candidates=(0x0203, 0x0103),
     input_channels=1,
     supports_hw_dsp=True,
@@ -630,6 +641,75 @@ ELGATO_PROFILES = [
 
 ELGATO_PROFILES_BY_PID = {p.pid: p for p in ELGATO_PROFILES}
 ELGATO_PROFILES_BY_KEY = {p.key: p for p in ELGATO_PROFILES}
+ELGATO_SYMBOLIC_ICONS = (
+    "elgato-wave-xlr-symbolic",
+    "elgato-wave-xlr-mk2-symbolic",
+    "elgato-xlr-dock-symbolic",
+    "elgato-xlr-dock-mk2-symbolic",
+    "elgato-wave-3-symbolic",
+)
+
+
+def identify_elgato_profile(hint: str = "", pid: Optional[int] = None) -> Optional[ElgatoProfile]:
+    """
+    Canonical, conflict-free classifier for all supported Elgato Wave / XLR Dock models.
+    Priority:
+      1. Exact integer USB PID (`pid`)
+      2. Vendor-scoped hex PID in `hint` (requires `0fd9` or `elgato` context)
+      3. Strict model-name phrases ordered most-specific -> least-specific
+         (never matches bare `xlr`, bare `mk2`, or non-Elgato USB hardware).
+    """
+    if pid is not None:
+        prof = ELGATO_PROFILES_BY_PID.get(int(pid))
+        if prof is not None:
+            return prof
+
+    h = str(hint or "").lower().strip()
+    if not h:
+        return None
+
+    # Normalize separators for reliable phrase checks while keeping raw `h` for hex PIDs
+    norm = re.sub(r"[^a-z0-9]+", " ", h).strip()
+    has_elgato_vendor = ("0fd9" in h) or ("elgato" in norm)
+
+    if has_elgato_vendor:
+        for prof in (
+            PROFILE_XLR_DOCK_MK2,
+            PROFILE_XLR_DOCK,
+            PROFILE_WAVE_XLR_PRO,
+            PROFILE_WAVE_XLR_MK2,
+            PROFILE_WAVE_XLR,
+            PROFILE_WAVE_1,
+            PROFILE_WAVE_3,
+        ):
+            pid_hex = f"{prof.pid:04x}"
+            if re.search(rf"(?<![0-9a-f]){pid_hex}(?![0-9a-f])", h):
+                return prof
+
+    # Strict most-specific -> least-specific Elgato model phrases
+    if "xlr dock mk 2" in norm or "xlr dock mk2" in norm:
+        return PROFILE_XLR_DOCK_MK2
+    if "xlr dock" in norm:
+        return PROFILE_XLR_DOCK
+    if "wave xlr pro" in norm:
+        return PROFILE_WAVE_XLR_PRO
+    if "wave xlr mk 2" in norm or "wave xlr mk2" in norm:
+        return PROFILE_WAVE_XLR_MK2
+    if "wave xlr" in norm:
+        return PROFILE_WAVE_XLR
+    if re.search(r"\bwave\s*1\b", norm) or "wave1" in norm:
+        return PROFILE_WAVE_1
+    if re.search(r"\bwave\s*3\b", norm) or "wave3" in norm or "wave neo" in norm:
+        return PROFILE_WAVE_3
+    return None
+
+
+def is_elgato_audio_hint(text: str) -> bool:
+    """Returns True strictly for Elgato Wave / XLR Dock hardware strings (never generic USB audio)."""
+    if identify_elgato_profile(text) is not None:
+        return True
+    h = str(text or "").lower()
+    return ("0fd9" in h) or ("elgato" in h)
 
 
 class ElgatoWaveDevice:

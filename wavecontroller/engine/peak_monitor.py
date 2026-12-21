@@ -493,8 +493,9 @@ class MultiChannelPeakMonitor:
                         clean_p = re.sub(r'^\d+\s+', '', p).strip()
                         if ":capture_" in clean_p and clean_p.startswith("alsa_input."):
                             p_low = clean_p.lower()
-                            if ch_id in ("mic", "elgato_wave_xlr", "microphone") or "wave" in ch_id_low or "elgato" in ch_id_low or "wave" in ch_name_low:
-                                if "wave" in p_low or "elgato" in p_low or "0fd9" in p_low or "0070" in p_low or "007d" in p_low or "00b6" in p_low:
+                            if ch_id in ("mic", "elgato_wave_xlr", "microphone") or "wave" in ch_id_low or "elgato" in ch_id_low or "xlr dock" in ch_name_low or "wave" in ch_name_low:
+                                from .elgato_wave import is_elgato_audio_hint
+                                if is_elgato_audio_hint(clean_p):
                                     matched_node = clean_p.rsplit(":", 1)[0]
                                     is_mono = "mono" in p_low
                                     break

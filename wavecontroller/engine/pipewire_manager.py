@@ -3917,8 +3917,10 @@ class PipeWireManager:
                         p_clean = re.sub(r'^\s*\d+\s+', '', p).strip()
                         if p_clean.startswith(("output.WaveController_", "WaveController_", "v4l2_", "libcamera_")) or ":monitor_" in p_clean:
                             continue
-                        if ":capture_" in p_clean and any(k in p_clean.lower() for k in ("elgato", "wave", "0fd9", "0070", "007d", "00b6")):
-                            matched_ports.append(p)
+                        if ":capture_" in p_clean:
+                            from .elgato_wave import is_elgato_audio_hint
+                            if is_elgato_audio_hint(p_clean):
+                                matched_ports.append(p)
 
                 ch_out_ports = self._filter_ucm_capture_ports(matched_ports, port_meta, input_tokens)
             else:
@@ -5087,16 +5089,15 @@ class PipeWireManager:
             res = "slack"
         elif "teams" in app_low:
             res = "teams"
-        elif any(token in app_low for token in ("xlr dock mk.2", "xlr_dock_mk.2", "xlr dock mk2", "xlr_dock_mk2", "xlr dock", "xlr_dock", "00c7", "00a6")):
-            res = "elgato-xlr-dock-mk2-symbolic"
-        elif any(token in app_low for token in ("wave:3", "wave 3", "wave_3", "wave:1", "wave 1", "wave neo")) or any(pid in app_low for pid in ("0070", "006f", "009c")):
-            res = "elgato-wave-3-symbolic"
-        elif any(token in app_low for token in ("wave xlr mk.2", "wave_xlr_mk.2", "wave xlr mk2", "wave_xlr_mk2", "wave xlr pro", "wave_xlr_pro", "mk.2", "mk2")) or any(pid in app_low for pid in ("00b6", "00b4")):
-            res = "elgato-wave-xlr-mk2-symbolic"
-        elif app_low in ("elgato wave xlr", "wave xlr") or "007d" in app_low or app_low.startswith("elgato wave"):
-            res = "elgato-wave-xlr-symbolic"
         elif app_low in ("mic", "microphone", "input"):
             res = "audio-input-microphone-symbolic"
+        else:
+            from .elgato_wave import identify_elgato_profile
+            elg_prof = identify_elgato_profile(app_low)
+            if elg_prof is not None:
+                res = elg_prof.symbolic_icon
+            elif app_low.startswith("elgato wave"):
+                res = "elgato-wave-xlr-symbolic"
 
         if res:
             PipeWireManager._ICON_RESOLUTION_CACHE[app_low] = res

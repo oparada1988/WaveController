@@ -572,18 +572,13 @@ class ChannelCard(Gtk.Box):
         return False
 
     def _resolve_icon(self) -> str:
+        from ..engine.elgato_wave import identify_elgato_profile, ELGATO_SYMBOLIC_ICONS
         if self.is_wave_channel and self.hardware_mgr:
             dev_icon = self.hardware_mgr.get_device_icon(self.hardware_mgr.device_name)
             if dev_icon and dev_icon not in ("audio-input-microphone-symbolic", "network-offline-symbolic"):
                 return dev_icon
-            dev_name_low = str(getattr(self.hardware_mgr, "device_name", "")).lower()
-            if any(x in dev_name_low for x in ("xlr dock", "xlr_dock", "00c7", "00a6")):
-                return "elgato-xlr-dock-mk2-symbolic"
-            if any(x in dev_name_low for x in ("wave:3", "wave 3", "wave_3", "wave:1", "wave 1", "0070", "006f")):
-                return "elgato-wave-3-symbolic"
-            if any(x in dev_name_low for x in ("mk.2", "mk2", "00b6", "00b4")):
-                return "elgato-wave-xlr-mk2-symbolic"
-            return "elgato-wave-xlr-symbolic"
+            prof = identify_elgato_profile(str(getattr(self.hardware_mgr, "device_name", "")))
+            return prof.symbolic_icon if prof is not None else "elgato-wave-xlr-symbolic"
 
         if str(self.channel_info.get("type", "")).lower() == "virtual":
             is_system_default = bool(
@@ -596,10 +591,7 @@ class ChannelCard(Gtk.Box):
         ch_icon = self.channel_info.get("icon")
         generic_fallbacks = (
             "network-offline-symbolic",
-            "elgato-wave-xlr-symbolic",
-            "elgato-wave-xlr-mk2-symbolic",
-            "elgato-xlr-dock-mk2-symbolic",
-            "elgato-wave-3-symbolic",
+            *ELGATO_SYMBOLIC_ICONS,
             "audio-x-generic-symbolic",
             "audio-x-generic",
             "applications-multimedia-symbolic",
@@ -607,7 +599,7 @@ class ChannelCard(Gtk.Box):
             "application-default-icon",
             "audio-card-symbolic",
         )
-        elgato_icons = ("elgato-wave-xlr-symbolic", "elgato-wave-xlr-mk2-symbolic", "elgato-xlr-dock-mk2-symbolic", "elgato-wave-3-symbolic")
+        elgato_icons = ELGATO_SYMBOLIC_ICONS
         if ch_icon and ch_icon not in generic_fallbacks:
             return ch_icon
         elif ch_icon in elgato_icons and self.is_wave_channel:

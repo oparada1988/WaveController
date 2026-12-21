@@ -27,13 +27,14 @@ class UnifiedDeviceSettingsView(Gtk.Box):
         self.on_device_removed = on_device_removed
         self.on_make_default = on_make_default
 
+        from ..engine.elgato_wave import identify_elgato_profile, is_elgato_audio_hint
         self.device_key = device_info.get("device_key", "")
         self.device_type = device_info.get("type", "duplex")
-        dev_name_low = str(device_info.get("name", "")).lower()
+        dev_name_raw = str(device_info.get("name", ""))
         self.is_elgato = (
-            device_info.get("is_elgato", False)
-            or any(w in dev_name_low for w in ("elgato", "wave xlr", "wave xlr mk.2", "wave xlr mk2", "wave xlr pro", "xlr dock", "wave:3", "wave:1", "wave neo"))
-            or any(tok in self.device_key.lower() for tok in ("0fd9", "00b6", "00b4", "00a6", "00c7"))
+            bool(device_info.get("is_elgato", False))
+            or is_elgato_audio_hint(dev_name_raw)
+            or is_elgato_audio_hint(self.device_key)
         )
         self.elgato_caps = (
             self.hardware_mgr.get_elgato_capabilities(self.device_key)
@@ -919,9 +920,11 @@ class UnifiedDeviceSettingsView(Gtk.Box):
         ]
         if self.is_elgato:
             icons.extend([
+                ("elgato-xlr-dock-symbolic", "Elgato XLR Dock"),
                 ("elgato-xlr-dock-mk2-symbolic", "Elgato Wave XLR Dock MK.2"),
                 ("elgato-wave-xlr-mk2-symbolic", "Elgato Wave XLR MK.2"),
                 ("elgato-wave-xlr-symbolic", "Elgato Wave XLR"),
+                ("elgato-wave-3-symbolic", "Elgato Wave:3 / Wave:1"),
             ])
 
         for idx, (icon_name, tooltip) in enumerate(icons):
@@ -963,26 +966,32 @@ class UnifiedDeviceSettingsView(Gtk.Box):
             self.on_device_renamed()
 
     def _get_device_hero_image_path(self) -> str:
-        title_text = self.title_lbl.get_text().lower()
-        key_text = self.device_key.lower()
-        combined = f"{title_text} {key_text}"
-        is_xlr_dock_mk2 = any(tok in combined for tok in ("xlr dock mk.2", "xlr_dock_mk.2", "xlr dock mk2", "xlr_dock_mk2", "00c7", "xlr dock", "xlr_dock", "00a6"))
-        is_wave_3 = any(tok in combined for tok in ("wave:3", "wave 3", "wave_3", "wave3", "wave:1", "wave 1", "wave_1", "0070", "0088"))
-        is_wave_xlr_mk2 = any(tok in combined for tok in ("wave xlr mk.2", "wave_xlr_mk.2", "wave xlr mk2", "wave_xlr_mk2", "wave xlr pro", "wave_xlr_pro", "mk.2", "mk2", "00b6", "00b4"))
-        if is_xlr_dock_mk2:
+        from ..engine.elgato_wave import identify_elgato_profile
+        title_text = self.title_lbl.get_text()
+        key_text = self.device_key
+        prof = identify_elgato_profile(key_text) or identify_elgato_profile(title_text)
+        profile_key = prof.key if prof is not None else str(self.elgato_caps.get("profile_key", ""))
+        if profile_key == "xlr_dock_mk2":
             candidates = [
                 os.path.join(os.path.dirname(__file__), "..", "..", "assets", "icons", "ElgatoXLRDockMK2.png"),
                 os.path.join(os.path.dirname(__file__), "..", "..", "assets", "icons", "ElgatoXLRDockMK2_small.png"),
                 os.path.expanduser("~/.local/share/wavecontroller/assets/icons/ElgatoXLRDockMK2.png"),
                 os.path.expanduser("~/.local/share/wavecontroller/assets/icons/ElgatoXLRDockMK2_small.png"),
             ]
-        elif is_wave_3:
+        elif profile_key == "xlr_dock":
+            candidates = [
+                os.path.join(os.path.dirname(__file__), "..", "..", "assets", "icons", "ElgatoXLRDock.png"),
+                os.path.join(os.path.dirname(__file__), "..", "..", "assets", "icons", "ElgatoXLRDock_small.png"),
+                os.path.expanduser("~/.local/share/wavecontroller/assets/icons/ElgatoXLRDock.png"),
+                os.path.expanduser("~/.local/share/wavecontroller/assets/icons/ElgatoXLRDock_small.png"),
+            ]
+        elif profile_key in ("wave3", "wave1"):
             candidates = [
                 os.path.join(os.path.dirname(__file__), "..", "..", "assets", "icons", "ElgatoWave3.png"),
                 os.path.expanduser("~/.local/share/wavecontroller/assets/icons/ElgatoWave3.png"),
                 os.path.expanduser("~/Project stuf/Elgato.WaveLink_3.2.10.4073_x64/Assets/ElgatoWave3.png"),
             ]
-        elif is_wave_xlr_mk2:
+        elif profile_key in ("wave_xlr_mk2", "wave_xlr_pro"):
             candidates = [
                 os.path.join(os.path.dirname(__file__), "..", "..", "assets", "icons", "ElgatoWaveXLRMK2.png"),
                 os.path.join(os.path.dirname(__file__), "..", "..", "assets", "icons", "ElgatoWaveXLRMK2_small.png"),

@@ -9,6 +9,8 @@ import select
 from .config_manager import config_manager
 from .elgato_wave import (
     elgato_manager,
+    identify_elgato_profile,
+    is_elgato_audio_hint,
     PROFILE_WAVE_XLR,
     PROFILE_WAVE_XLR_MK2,
     PROFILE_WAVE_XLR_PRO,
@@ -1139,20 +1141,11 @@ class USBHardwareManager:
         form_factor = form_factor.lower()
         icon_name = icon_name.lower()
 
-        # 0a. Elgato Wave XLR Dock MK.2 / XLR Dock
-        if any(token in name_low for token in ("xlr dock mk.2", "xlr_dock_mk.2", "xlr dock mk2", "xlr_dock_mk2", "00c7", "xlr dock", "xlr_dock", "00a6")):
-            return "elgato-xlr-dock-mk2-symbolic"
-
-        # 0b. Elgato Wave XLR Pro / MK.2
-        if any(token in name_low for token in ("wave xlr pro", "wave_xlr_pro", "00b4", "wave xlr mk.2", "wave_xlr_mk.2", "wave xlr mk2", "wave_xlr_mk2", "00b6", "mk.2", "mk2")):
-            return "elgato-wave-xlr-mk2-symbolic"
-
-        # 0c. Elgato Wave XLR (Gen 1)
-        if any(token in name_low for token in ("wave xlr", "wave_xlr")) or "007d" in name_low:
-            return "elgato-wave-xlr-symbolic"
-
-        # 0c. Elgato Wave USB Microphones (Wave:3, Wave:1, Wave Neo)
-        if any(token in name_low for token in ("wave:3", "wave 3", "wave_3", "wave:1", "wave 1", "wave_1", "wave neo", "wave_neo", "elgato wave")) or any(pid in name_low for pid in ("0070", "006f", "0088", "009c")):
+        # 0. Elgato Wave / XLR Dock devices (canonical, vendor-scoped, conflict-free)
+        elg_prof = identify_elgato_profile(name_low)
+        if elg_prof is not None:
+            return elg_prof.symbolic_icon
+        if "elgato" in name_low and "wave" in name_low:
             return "elgato-wave-3-symbolic"
 
         # 1. Desktop Standalone Microphones (Fifine, Blue Yeti, Rode, Shure, QuadCast, etc.)
@@ -1186,14 +1179,11 @@ class USBHardwareManager:
         """Returns the custom icon if set by user, else the smart detected icon."""
         if not dev_key_or_name:
             if self.device_type == "elgato":
-                dev_name_low = str(getattr(self, "device_name", "")).lower()
-                if any(x in dev_name_low for x in ("xlr dock", "xlr_dock", "00c7", "00a6")):
-                    return "elgato-xlr-dock-mk2-symbolic"
-                if any(x in dev_name_low for x in ("wave:3", "wave 3", "wave_3", "wave:1", "wave 1", "wave neo", "0070", "006f", "009c")):
-                    return "elgato-wave-3-symbolic"
-                elif any(x in dev_name_low for x in ("mk.2", "mk2", "00b6", "00b4")):
-                    return "elgato-wave-xlr-mk2-symbolic"
-                return "elgato-wave-xlr-symbolic"
+                elgato_dev = elgato_manager.get_device()
+                if elgato_dev and elgato_dev.is_connected():
+                    return elgato_dev.profile.symbolic_icon
+                prof = identify_elgato_profile(str(getattr(self, "device_name", "")))
+                return prof.symbolic_icon if prof is not None else "elgato-wave-xlr-symbolic"
             return "audio-input-microphone-symbolic"
         k_str = str(dev_key_or_name)
         custom_icons = config_manager.get("device_icons", {})
@@ -1204,22 +1194,15 @@ class USBHardwareManager:
         for k, dev in self.discovered_devices.items():
             if dev.get("name") == k_str or k_str.lower() in dev.get("name", "").lower():
                 return dev.get("icon", "audio-input-microphone-symbolic")
-        k_lower = k_str.lower()
-        if any(w in k_lower for w in ("xlr dock", "xlr_dock", "00c7", "00a6")):
-            return "elgato-xlr-dock-mk2-symbolic"
-        if any(w in k_lower for w in ("wave xlr pro", "wave_xlr_pro", "00b4", "wave xlr mk.2", "wave_xlr_mk.2", "wave xlr mk2", "wave_xlr_mk2", "00b6", "mk.2", "mk2")):
-            return "elgato-wave-xlr-mk2-symbolic"
-        if any(w in k_lower for w in ("wave:3", "wave 3", "wave_3", "wave:1", "wave 1", "wave_1", "wave neo", "wave_neo")) or any(pid in k_lower for pid in ("0070", "006f", "0088", "009c")):
-            return "elgato-wave-3-symbolic"
-        if any(w in k_lower for w in ("wave xlr", "wave_xlr")) or "007d" in k_lower or (k_str == self.device_name and self.device_type == "elgato"):
-            dev_name_low = str(getattr(self, "device_name", "")).lower()
-            if any(x in dev_name_low for x in ("xlr dock", "xlr_dock", "00c7", "00a6")):
-                return "elgato-xlr-dock-mk2-symbolic"
-            if any(x in dev_name_low for x in ("wave:3", "wave 3", "wave_3", "wave:1", "wave 1", "0070", "006f", "009c")):
-                return "elgato-wave-3-symbolic"
-            if any(x in dev_name_low for x in ("mk.2", "mk2", "00b6", "00b4")):
-                return "elgato-wave-xlr-mk2-symbolic"
-            return "elgato-wave-xlr-symbolic"
+        prof = identify_elgato_profile(k_str)
+        if prof is not None:
+            return prof.symbolic_icon
+        if k_str == self.device_name and self.device_type == "elgato":
+            elgato_dev = elgato_manager.get_device()
+            if elgato_dev and elgato_dev.is_connected():
+                return elgato_dev.profile.symbolic_icon
+            dev_prof = identify_elgato_profile(str(getattr(self, "device_name", "")))
+            return dev_prof.symbolic_icon if dev_prof is not None else "elgato-wave-xlr-symbolic"
         if any(m in k_str.lower() for m in ("mic", "fefine", "fifine", "capture", "input")):
             return "audio-input-microphone-symbolic"
         if any(h in k_str.lower() for h in ("headphone", "headset", "earphone", "hp")):
@@ -1908,45 +1891,30 @@ class USBHardwareManager:
         if k in self.discovered_devices:
             return self.discovered_devices[k].get("is_elgato", False)
         k_low = k.lower()
-        return any(
-            w in k_low
-            for w in ("elgato", "wave_xlr", "wave xlr", "xlr dock", "xlr_dock", "wave:3", "wave:1", "wave neo", "wave_neo", "0fd9", "00b4", "00b6", "00a6", "00c7")
-        ) or k_low.startswith("elgato_wave") or k == self.device_name
+        return is_elgato_audio_hint(k) or k_low.startswith("elgato_wave") or (k == self.device_name and self.device_type == "elgato")
 
     def get_elgato_capabilities(self, key_or_name: str = None) -> dict:
         """Returns hardware capability metadata for the connected or identified Elgato Wave model."""
-        def _match_hint(text: str):
-            hint = str(text or "").lower().strip()
-            if not hint:
-                return None
-            if any(tok in hint for tok in ("wave xlr pro", "wave_xlr_pro", "00b4")):
-                return dict(PROFILE_WAVE_XLR_PRO.capabilities)
-            if any(tok in hint for tok in ("xlr dock mk.2", "xlr_dock_mk.2", "xlr dock mk2", "xlr_dock_mk2", "00c7")):
-                return dict(PROFILE_XLR_DOCK_MK2.capabilities)
-            if any(tok in hint for tok in ("xlr dock", "xlr_dock", "00a6")):
-                return dict(PROFILE_XLR_DOCK.capabilities)
-            if any(tok in hint for tok in ("wave xlr mk.2", "wave_xlr_mk.2", "wave xlr mk2", "wave_xlr_mk2", "00b6", "mk.2", "mk2")):
-                return dict(PROFILE_WAVE_XLR_MK2.capabilities)
-            if any(tok in hint for tok in ("wave:1", "wave 1", "wave_1", "0088")):
-                return dict(PROFILE_WAVE_1.capabilities)
-            if any(tok in hint for tok in ("wave:3", "wave 3", "wave_3", "wave3", "0070")):
-                return dict(PROFILE_WAVE_3.capabilities)
-            if any(tok in hint for tok in ("wave xlr", "wave_xlr", "007d")):
-                return dict(PROFILE_WAVE_XLR.capabilities)
-            return None
-
         if key_or_name:
-            matched = _match_hint(key_or_name)
-            if matched is not None:
-                return matched
+            k_str = str(key_or_name)
+            # First inspect discovered PipeWire metadata (survives user nicknames/renames!)
+            if k_str in self.discovered_devices:
+                dev = self.discovered_devices[k_str]
+                meta_hint = f"{k_str} {dev.get('name', '')} {dev.get('card_name', '')}"
+                prof = identify_elgato_profile(meta_hint)
+                if prof is not None:
+                    return dict(prof.capabilities)
+            prof = identify_elgato_profile(k_str)
+            if prof is not None:
+                return dict(prof.capabilities)
 
         elgato_dev = elgato_manager.get_device()
         if elgato_dev and elgato_dev.is_connected():
             return dict(elgato_dev.profile.capabilities)
 
-        matched = _match_hint(self.device_name)
-        if matched is not None:
-            return matched
+        prof = identify_elgato_profile(self.device_name)
+        if prof is not None:
+            return dict(prof.capabilities)
         return dict(PROFILE_WAVE_XLR.capabilities)
 
     def get_max_gain_db(self, key_or_name: str = None) -> int:
