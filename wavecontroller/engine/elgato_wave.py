@@ -348,6 +348,7 @@ class ElgatoProfile:
     def capabilities(self) -> Dict[str, Any]:
         is_mk2_fx = bool(self.supports_hw_dsp and self.protocol == "mk2_wavefx")
         return {
+            "is_elgato": True,
             "profile_key": self.key,
             "display_name": self.display_name,
             "vid": f"0x{self.vid:04X}",
@@ -884,11 +885,47 @@ def identify_elgato_symbolic_icon(hint: str = "", pid: Optional[int] = None) -> 
     return None
 
 
+NON_ELGATO_CAPABILITIES: Dict[str, Any] = {
+    "is_elgato": False,
+    "profile_key": "",
+    "display_name": "",
+    "vid": "",
+    "pid": "",
+    "icon_name": "",
+    "symbolic_icon": "",
+    "gain_max_db": 0.0,
+    "has_phantom": False,
+    "has_clipguard": False,
+    "has_low_cut": False,
+    "has_low_z": False,
+    "has_monitor_mix": False,
+    "has_rgb_led": False,
+    "has_dial_modes": False,
+    "input_channels": 1,
+    "output_channels": 1,
+    "input_bus_labels": [],
+    "output_bus_labels": [],
+    "sample_rate_spec": "",
+    "dynamic_range_spec": "",
+    "supports_hw_dsp": False,
+    "has_wave_fx_dsp": False,
+    "has_expander": False,
+    "has_voice_tune": False,
+    "has_compressor": False,
+    "has_hw_gain_lock": False,
+    "retains_settings": False,
+}
+
+
 def is_elgato_audio_hint(text: str) -> bool:
-    """Returns True strictly for Elgato Wave / XLR Dock hardware strings (never generic USB audio)."""
+    """Returns True strictly for USB-protocol Elgato Wave / XLR Dock hardware strings
+    (never generic USB audio, Corsair Voxara, or UAC-only Wave Go)."""
     if identify_elgato_profile(text) is not None:
         return True
     h = str(text or "").lower()
+    norm = re.sub(r"[^a-z0-9]+", " ", h).strip()
+    if "wave go" in norm or "wavego" in norm or "voxara" in norm:
+        return False
     return ("0fd9" in h) or ("elgato" in h)
 
 

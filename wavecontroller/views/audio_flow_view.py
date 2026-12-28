@@ -2230,34 +2230,77 @@ class AudioFlowView(Gtk.Box):
             badge.append(lbl)
             self.signal_strip.append(badge)
 
-            # Hardware Pre-Amp Controls (ONLY for hardware mic / Wave device)
-            if is_mic and self.hardware_mgr and getattr(self.hardware_mgr, "is_connected", False):
+            # Hardware Pre-Amp Controls (strictly gated on this specific channel's Elgato capabilities)
+            ch_caps = {}
+            ch_in_idx = None
+            if is_mic and self.hardware_mgr:
+                assigned = (
+                    self.pipewire_mgr.get_assigned_apps(ch_id)
+                    if (self.pipewire_mgr and hasattr(self.pipewire_mgr, "get_assigned_apps"))
+                    else []
+                )
+                get_caps = getattr(self.hardware_mgr, "get_device_capabilities", None)
+                if callable(get_caps):
+                    if assigned:
+                        for tok in assigned:
+                            c = get_caps(str(tok))
+                            if c.get("is_elgato"):
+                                ch_caps = c
+                                break
+                    else:
+                        c = get_caps(str(ch.get("name", "")))
+                        if c.get("is_elgato"):
+                            ch_caps = c
+                        elif ch_id.lower() in ("mic", "elgato_wave_xlr"):
+                            active_c = get_caps(None)
+                            if active_c.get("is_elgato"):
+                                ch_caps = active_c
+                if ch_caps.get("is_elgato"):
+                    if hasattr(self.hardware_mgr, "resolve_elgato_input_index"):
+                        ch_in_idx = self.hardware_mgr.resolve_elgato_input_index(
+                            hint=str(ch.get("name", "")),
+                            subtitle=str(ch.get("subtitle", "") or ""),
+                            assigned_apps=assigned,
+                        )
+                    else:
+                        ch_in_idx = 0
+
+            if ch_caps.get("is_elgato") and ch_in_idx is not None:
                 hw_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-                gain_val = self.hardware_mgr.get_gain_db() if hasattr(self.hardware_mgr, "get_gain_db") else 46.0
+                if hasattr(self.hardware_mgr, "get_gain_db"):
+                    try:
+                        gain_val = self.hardware_mgr.get_gain_db(ch_in_idx)
+                    except TypeError:
+                        gain_val = self.hardware_mgr.get_gain_db()
+                else:
+                    gain_val = 46.0
                 gain_lbl = Gtk.Label(label=f"Gain: {gain_val:.0f}dB")
                 gain_lbl.add_css_class("dim-label")
                 hw_box.append(gain_lbl)
 
-                max_gain = float(self.hardware_mgr.get_max_gain_db()) if hasattr(self.hardware_mgr, "get_max_gain_db") else 75.0
+                max_gain = float(ch_caps.get("gain_max_db") or 75.0)
                 gain_scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, max_gain, 1)
                 gain_scale.set_value(gain_val)
                 gain_scale.set_size_request(80, -1)
                 gain_scale.set_draw_value(False)
 
-                def on_gain_changed(sc):
+                def on_gain_changed(sc, _idx=ch_in_idx):
                     g = sc.get_value()
                     gain_lbl.set_text(f"Gain: {g:.0f}dB")
                     if hasattr(self.hardware_mgr, "set_gain"):
-                        self.hardware_mgr.set_gain(int(round(g)), transient=True)
+                        self.hardware_mgr.set_gain(int(round(g)), transient=True, input_idx=_idx)
                     elif hasattr(self.hardware_mgr, "set_gain_db"):
                         self.hardware_mgr.set_gain_db(g)
 
                 gain_scale.connect("value-changed", on_gain_changed)
                 hw_box.append(gain_scale)
 
-                if hasattr(self.hardware_mgr, "get_phantom_power") and hasattr(self.hardware_mgr, "set_phantom_power"):
+                if ch_caps.get("has_phantom") and hasattr(self.hardware_mgr, "get_phantom_power") and hasattr(self.hardware_mgr, "set_phantom_power"):
                     btn_48v = Gtk.ToggleButton(label="48V")
-                    is_48v = bool(self.hardware_mgr.get_phantom_power())
+                    try:
+                        is_48v = bool(self.hardware_mgr.get_phantom_power(ch_in_idx))
+                    except TypeError:
+                        is_48v = bool(self.hardware_mgr.get_phantom_power())
                     btn_48v.set_active(is_48v)
                     btn_48v.add_css_class("flat")
                     btn_48v.add_css_class("wave-48v-badge")
@@ -2267,7 +2310,8 @@ class AudioFlowView(Gtk.Box):
                     else:
                         btn_48v.add_css_class("dimmed-48v")
                     btn_48v.set_tooltip_text("48V Phantom Power")
-                    def on_48v_toggled(b):
+
+                    def on_48v_toggled(b, _idx=ch_in_idx):
                         act = b.get_active()
                         if act:
                             b.add_css_class("active-48v")
@@ -2275,17 +2319,31 @@ class AudioFlowView(Gtk.Box):
                         else:
                             b.add_css_class("dimmed-48v")
                             b.remove_css_class("active-48v")
-                        self.hardware_mgr.set_phantom_power(act)
+                        try:
+                            self.hardware_mgr.set_phantom_power(act, input_idx=_idx)
+                        except TypeError:
+                            self.hardware_mgr.set_phantom_power(act)
+
                     btn_48v.connect("toggled", on_48v_toggled)
                     hw_box.append(btn_48v)
 
-                if hasattr(self.hardware_mgr, "get_clipguard") and hasattr(self.hardware_mgr, "set_clipguard"):
+                if ch_caps.get("has_clipguard") and hasattr(self.hardware_mgr, "get_clipguard") and hasattr(self.hardware_mgr, "set_clipguard"):
                     btn_clip = Gtk.ToggleButton(label="Clipguard")
-                    btn_clip.set_active(self.hardware_mgr.get_clipguard())
+                    try:
+                        btn_clip.set_active(bool(self.hardware_mgr.get_clipguard(ch_in_idx)))
+                    except TypeError:
+                        btn_clip.set_active(bool(self.hardware_mgr.get_clipguard()))
                     btn_clip.add_css_class("flat")
                     btn_clip.set_valign(Gtk.Align.CENTER)
-                    btn_clip.set_tooltip_text("Elgato Clipguard")
-                    btn_clip.connect("toggled", lambda b: self.hardware_mgr.set_clipguard(b.get_active()))
+                    btn_clip.set_tooltip_text("Elgato Clipguard 2.0" if ch_caps.get("has_wave_fx_dsp") else "Elgato Clipguard")
+
+                    def on_clip_toggled(b, _idx=ch_in_idx):
+                        try:
+                            self.hardware_mgr.set_clipguard(b.get_active(), input_idx=_idx)
+                        except TypeError:
+                            self.hardware_mgr.set_clipguard(b.get_active())
+
+                    btn_clip.connect("toggled", on_clip_toggled)
                     hw_box.append(btn_clip)
 
                 self.signal_strip.append(hw_box)

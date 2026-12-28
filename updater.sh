@@ -442,7 +442,7 @@ if [[ -n "$SIDECARS_INSTALLED" ]]; then
 fi
 
 if [[ -n "$SYS_CHANGED" ]]; then
-    warn "Root-owned system files also changed ($SYS_CHANGED). Run './install.sh --upgrade' if you want to update /etc & boot rules."
+    warn "System udev & systemd files also changed ($SYS_CHANGED). Run './install.sh --upgrade' if you want to update /etc & boot rules."
 fi
 
 # 6. Restart WirePlumber (only if user WP configs changed) and active WaveController services

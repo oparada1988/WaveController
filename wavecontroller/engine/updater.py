@@ -1002,6 +1002,47 @@ def _atomic_swap_dir(src: Path, dst: Path, exclude_names: set[str]) -> None:
         shutil.rmtree(old_dir, ignore_errors=True)
 
 
+_IMMUTABLE_HW_INIT_REWRITE_FILES = frozenset({
+    "data/99-elgato-wave.rules",
+    "data/wavecontroller-boot.service",
+})
+
+
+def is_immutable_os() -> bool:
+    """
+    Detects immutable Linux distributions (Bazzite, Fedora Silverblue/Kinoite/Aurora/Bluefin,
+    openSUSE Aeon/Kalpa/MicroOS, SteamOS, NixOS, or any system with a read-only /usr mount).
+    """
+    if Path("/run/ostree-booted").exists() or Path("/etc/NIXOS").exists():
+        return True
+    for marker_bin in ("rpm-ostree", "transactional-update", "steamos-readonly"):
+        if shutil.which(marker_bin):
+            return True
+    try:
+        mounts = Path("/proc/mounts").read_text(encoding="utf-8", errors="replace")
+        for line in mounts.splitlines():
+            parts = line.split()
+            if len(parts) >= 4 and parts[1] == "/usr":
+                if "ro" in parts[3].split(","):
+                    return True
+    except OSError:
+        pass
+    return False
+
+
+def _compute_comparable_system_file_sha256(path: Path, rel_path: str, immutable: bool) -> str:
+    """
+    Computes a SHA-256 digest of a locally installed root-owned system file.
+    On immutable OSes where udev/boot files point to `/usr/local/bin/wavecontroller-hw-init`,
+    normalizes that path back to `/usr/bin/wavecontroller-hw-init` in memory so hashes
+    match `dist/system-files.sha256` with zero false positives.
+    """
+    raw = path.read_bytes()
+    if immutable and rel_path in _IMMUTABLE_HW_INIT_REWRITE_FILES:
+        raw = raw.replace(b"/usr/local/bin/wavecontroller-hw-init", b"/usr/bin/wavecontroller-hw-init")
+    return hashlib.sha256(raw).hexdigest().lower()
+
+
 def list_changed_system_files(
     source_root: Path, specs: tuple[SystemFileSpec, ...] = SYSTEM_FILE_SPECS
 ) -> tuple[str, ...]:
@@ -1009,13 +1050,16 @@ def list_changed_system_files(
     Read-only check returning relative paths of root-owned system files that
     exist locally and differ from `source_root`, without ever invoking sudo.
     """
+    immutable = is_immutable_os()
     changed: list[str] = []
     for spec in specs:
         src = source_root / spec.rel_path
         dst = spec.system_dest
         if src.is_file() and dst.is_file():
             try:
-                if not filecmp.cmp(str(src), str(dst), shallow=False):
+                src_sha = compute_file_sha256(src)
+                dst_sha = _compute_comparable_system_file_sha256(dst, spec.rel_path, immutable)
+                if src_sha != dst_sha:
                     changed.append(spec.rel_path)
             except OSError:
                 pass
@@ -1052,12 +1096,15 @@ def check_remote_system_files_changed(
     present root-owned system file against `main`. Fails open cleanly on network errors.
     """
     headers = {"User-Agent": USER_AGENT, "Cache-Control": "no-cache"}
+    immutable = is_immutable_os()
     local_hashes: dict[str, str] = {}
     for spec in specs:
         if not spec.system_dest.is_file():
             continue
         try:
-            local_hashes[spec.rel_path] = compute_file_sha256(spec.system_dest)
+            local_hashes[spec.rel_path] = _compute_comparable_system_file_sha256(
+                spec.system_dest, spec.rel_path, immutable
+            )
         except OSError:
             continue
 
@@ -1131,6 +1178,7 @@ def apply_system_files_via_pkexec(
         return False, "PolicyKit (pkexec) is not available — run ./install.sh --upgrade in a terminal."
 
     by_rel = {s.rel_path: s for s in specs}
+    immutable = is_immutable_os()
     steps: list[str] = []
     reload_udev = False
     reload_systemd = False
@@ -1145,8 +1193,14 @@ def apply_system_files_via_pkexec(
         mode_str = f"{spec.mode:04o}"
         q_src = shlex.quote(str(src))
         q_dst = shlex.quote(str(spec.system_dest))
-        steps.append(f"install -D -m {mode_str} {q_src} {q_dst}")
-        if spec.rel_path == "scripts/wavecontroller_hw_init.py":
+        if immutable and spec.rel_path in _IMMUTABLE_HW_INIT_REWRITE_FILES:
+            steps.append(
+                f"tmpf=$(mktemp) && sed 's|/usr/bin/wavecontroller-hw-init|/usr/local/bin/wavecontroller-hw-init|g' "
+                f"{q_src} > \"$tmpf\" && install -D -m {mode_str} \"$tmpf\" {q_dst} && rm -f \"$tmpf\""
+            )
+        else:
+            steps.append(f"install -D -m {mode_str} {q_src} {q_dst}")
+        if spec.rel_path == "scripts/wavecontroller_hw_init.py" and not immutable:
             steps.append(
                 f"if [ -w /usr/bin ]; then ln -sf {q_dst} /usr/bin/wavecontroller-hw-init; fi"
             )
@@ -1372,12 +1426,14 @@ def install_user_artifacts(
                 installed_sidecars.append(name)
     on_install_progress(0.89)
 
-    # 4. Refresh CLI wrapper in ~/.local/bin/wavecontroller
+    # 4. Refresh CLI wrapper in ~/.local/bin/wavecontroller (portable across standard distros & NixOS)
     dest_bin = bin_dir / "wavecontroller"
     wrapper_content = (
         "#!/usr/bin/env bash\n"
         'export PATH="${HOME}/.local/bin:${PATH}"\n'
-        'exec /usr/bin/python3 "${HOME}/.local/share/wavecontroller/main.py" "$@"\n'
+        'PY_BIN="/usr/bin/python3"\n'
+        '[ -x "${PY_BIN}" ] || PY_BIN="$(command -v python3)"\n'
+        'exec "${PY_BIN}" "${HOME}/.local/share/wavecontroller/main.py" "$@"\n'
     )
     _atomic_write_text(dest_bin, wrapper_content, mode=0o755)
 

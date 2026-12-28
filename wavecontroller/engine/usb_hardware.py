@@ -12,7 +12,7 @@ from .elgato_wave import (
     identify_elgato_profile,
     identify_elgato_symbolic_icon,
     is_elgato_audio_hint,
-    PROFILE_WAVE_XLR,
+    NON_ELGATO_CAPABILITIES,
 )
 from wavecontroller.utils.logger import get_logger
 from wavecontroller.utils.pipewire_utils import invalidate_pw_dump_cache, safe_pw_dump
@@ -2917,35 +2917,88 @@ class USBHardwareManager:
         k_low = k.lower()
         return is_elgato_audio_hint(k) or k_low.startswith("elgato_wave") or (k == self.device_name and self.device_type == "elgato")
 
-    def get_elgato_capabilities(self, key_or_name: str = None) -> dict:
-        """Returns hardware capability metadata for the connected or identified Elgato Wave model."""
-        if key_or_name:
-            k_str = str(key_or_name)
-            # First inspect discovered PipeWire metadata (survives user nicknames/renames!)
+    def get_device_capabilities(self, key_or_name: str = None) -> dict:
+        """
+        Canonical single-source-of-truth hardware capability resolver for ANY device.
+        Returns strictly all-False `NON_ELGATO_CAPABILITIES` for generic USB, Bluetooth,
+        PCI, Corsair Voxara, and UAC-only Wave Go devices — never bleeding a connected
+        Elgato device's capabilities onto another device.
+        """
+        if key_or_name is not None:
+            k_str = str(key_or_name).strip()
+            if not k_str or k_str.lower() == "none":
+                return dict(NON_ELGATO_CAPABILITIES)
+
+            # Resolve "default" to the actual configured primary/default output device
+            if k_str.lower() == "default":
+                resolved = (
+                    str(config_manager.get("default_output_device", "") or "").strip()
+                    or str(config_manager.get("primary_device_key", "") or "").strip()
+                    or str(getattr(self, "device_name", "") or "").strip()
+                )
+                if not resolved or resolved.lower() in ("default", "none"):
+                    return dict(NON_ELGATO_CAPABILITIES)
+                k_str = resolved
+
+            # Inspect discovered / inactive PipeWire metadata by device_key or endpoint name
             discovered = getattr(self, "discovered_devices", None) or {}
-            if k_str in discovered:
-                dev = discovered[k_str]
-                meta_hint = f"{k_str} {dev.get('name', '')} {dev.get('card_name', '')}"
+            inactive = getattr(self, "inactive_devices", None) or {}
+            dev = discovered.get(k_str) or inactive.get(k_str)
+            if dev is None:
+                k_low = k_str.lower()
+                for dk, info in list(discovered.items()) + list(inactive.items()):
+                    disp_low = (
+                        str(self.get_device_display_name(dk)).lower()
+                        if hasattr(self, "get_device_display_name")
+                        else ""
+                    )
+                    if str(dk).lower() == k_low or str(info.get("name", "")).lower() == k_low or (disp_low and disp_low == k_low):
+                        dev = info
+                        break
+                    for ep in (info.get("sinks") or []) + (info.get("sources") or []):
+                        if str(ep.get("name", "")).lower() == k_low:
+                            dev = info
+                            break
+                    if dev is not None:
+                        break
+
+            if dev is not None:
+                meta_hint = f"{k_str} {dev.get('device_key', '')} {dev.get('name', '')} {dev.get('card_name', '')}"
+                norm = re.sub(r"[^a-z0-9]+", " ", meta_hint.lower()).strip()
+                if "wave go" in norm or "wavego" in norm or "voxara" in norm:
+                    return dict(NON_ELGATO_CAPABILITIES)
                 prof = identify_elgato_profile(meta_hint)
                 if prof is not None:
                     return dict(prof.capabilities)
+                if not dev.get("is_elgato", False):
+                    return dict(NON_ELGATO_CAPABILITIES)
+
+            norm_k = re.sub(r"[^a-z0-9]+", " ", k_str.lower()).strip()
+            if "wave go" in norm_k or "wavego" in norm_k or "voxara" in norm_k:
+                return dict(NON_ELGATO_CAPABILITIES)
             prof = identify_elgato_profile(k_str)
             if prof is not None:
                 return dict(prof.capabilities)
+            return dict(NON_ELGATO_CAPABILITIES)
 
-        elgato_dev = elgato_manager.get_device()
+        elgato_dev = elgato_manager.active_connected_device or elgato_manager.get_device()
         if elgato_dev and elgato_dev.is_connected():
             return dict(elgato_dev.profile.capabilities)
 
         prof = identify_elgato_profile(getattr(self, "device_name", ""))
         if prof is not None:
             return dict(prof.capabilities)
-        return dict(PROFILE_WAVE_XLR.capabilities)
+        return dict(NON_ELGATO_CAPABILITIES)
+
+    def get_elgato_capabilities(self, key_or_name: str = None) -> dict:
+        """Returns hardware capability metadata for the specified or active Elgato Wave model."""
+        return self.get_device_capabilities(key_or_name)
 
     def get_max_gain_db(self, key_or_name: str = None) -> int:
-        """Returns maximum preamp gain in dB for the active Elgato model (40, 75, or 80 dB)."""
-        caps = self.get_elgato_capabilities(key_or_name)
-        return int(round(float(caps.get("gain_max_db", 75.0))))
+        """Returns maximum preamp gain in dB for the active Elgato model (30, 40, 75, or 80 dB)."""
+        caps = self.get_device_capabilities(key_or_name)
+        max_db = float(caps.get("gain_max_db", 0.0))
+        return int(round(max_db)) if max_db > 0.0 else 75
 
     def _schedule_elgato_write(self, kind: str, writer_fn):
         """

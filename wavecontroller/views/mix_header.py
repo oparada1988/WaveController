@@ -491,6 +491,31 @@ class MixHeaderCard(Gtk.Box):
             target_row.append(target_dev_combo)
             box.append(target_row)
 
+            # Hardware LED Controls strictly for output targets that physically support RGB ring LEDs
+            hp_led_section = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+            hp_led_section.set_visible(False)
+            if self.hardware_mgr:
+                hp_led_section.append(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL))
+                from .led_color_picker import build_led_color_row
+
+                prev_led = getattr(self, "hp_led_btn", None)
+                if prev_led is not None and hasattr(prev_led, "cleanup"):
+                    prev_led.cleanup()
+                hp_led_row, hp_led_btn = build_led_color_row(
+                    self.hardware_mgr, "hp", "Headphone Mode Ring Color:", "Headphone LED", parent_popover=popover
+                )
+                self.hp_led_btn = hp_led_btn
+                hp_led_section.append(hp_led_row)
+                box.append(hp_led_section)
+
+            def _update_hp_led_visibility(target_key: str):
+                show_led = False
+                if self.hardware_mgr and target_key and target_key != "none":
+                    if hasattr(self.hardware_mgr, "get_device_capabilities"):
+                        caps = self.hardware_mgr.get_device_capabilities(target_key)
+                        show_led = bool(caps.get("is_elgato") and caps.get("has_rgb_led"))
+                hp_led_section.set_visible(show_led)
+
             def refresh_header_targets():
                 nonlocal target_dev_keys
                 target_options = [("none", "None (Virtual Only)"), ("default", "Default Output")]
@@ -523,31 +548,21 @@ class MixHeaderCard(Gtk.Box):
                 target_dev_combo.set_selected(sel_target_idx)
                 if 0 <= sel_target_idx < len(target_dev_labels):
                     target_dev_combo.set_tooltip_text(target_dev_labels[sel_target_idx])
+                if 0 <= sel_target_idx < len(target_dev_keys):
+                    _update_hp_led_visibility(target_dev_keys[sel_target_idx])
 
             def _on_target_combo_changed(combo, *_a):
                 idx = combo.get_selected()
                 model = combo.get_model()
                 if model is not None and 0 <= idx < model.get_n_items():
                     combo.set_tooltip_text(model.get_string(idx))
+                if 0 <= idx < len(target_dev_keys):
+                    _update_hp_led_visibility(target_dev_keys[idx])
 
             target_dev_combo.connect("notify::selected", _on_target_combo_changed)
             refresh_header_targets()
             popover.connect("notify::visible", lambda p, *args: refresh_header_targets() if p.get_visible() else None)
             self._refresh_header_targets = refresh_header_targets
-
-        # Hardware LED Controls for Elgato Wave device (Headphone Volume Mode)
-        if is_personal_mix and self.hardware_mgr and (getattr(self.hardware_mgr, "is_elgato", False) or getattr(self.hardware_mgr, "is_connected", False)):
-            box.append(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL))
-            from .led_color_picker import build_led_color_row
-
-            prev_led = getattr(self, "hp_led_btn", None)
-            if prev_led is not None and hasattr(prev_led, "cleanup"):
-                prev_led.cleanup()
-            hp_led_row, hp_led_btn = build_led_color_row(
-                self.hardware_mgr, "hp", "Headphone Mode Ring Color:", "Headphone LED", parent_popover=popover
-            )
-            self.hp_led_btn = hp_led_btn
-            box.append(hp_led_row)
 
         # Minimal Symbolic Icon Palette (Pure Vector Icons, No Text Labels, Zero Emojis)
         AVAILABLE_MIX_ICONS = [

@@ -1862,7 +1862,9 @@ class MixerMatrixView(Gtk.Box):
             is_ui_echo = changed.get("_source") == "ui"
             now_mono = time.monotonic()
             for ch_id, card in list(self.channel_cards.items()):
-                if getattr(card, "is_wave_channel", False) or getattr(card, "is_mic_channel", False) or ch_id in ("mic", "elgato_wave_xlr"):
+                # Strictly sync Elgato hardware preamp gain to the matching Elgato mic input channel
+                # (never move generic USB mics like Fifine or non-XLR Line/Aux buses)
+                if getattr(card, "is_wave_channel", False) and getattr(card, "elgato_input_idx", None) == 0:
                     # Do not echo back onto a card that is currently being dragged or just originated this gain write
                     if getattr(card.slider, "is_dragging", False):
                         continue
@@ -1947,15 +1949,19 @@ class MixerMatrixView(Gtk.Box):
 
     def _update_balance_visibility(self):
         idx = self.out_dropdown.get_selected()
-        is_wave = False
-        if idx < len(self.output_devices_list):
+        has_mix = False
+        has_rgb = False
+        if idx < len(self.output_devices_list) and self.hardware_mgr:
             dev = self.output_devices_list[idx]
-            d_name = dev.get("name", "").lower()
-            d_disp = dev.get("display_name", "").lower()
-            d_key = str(dev.get("device_key", "")).lower()
-            is_wave = dev.get("is_elgato", False) or "wave" in d_name or "elgato" in d_name or "wave" in d_disp or "wave" in d_key
+            dev_key = dev.get("device_key") or dev.get("endpoint_key") or dev.get("name", "")
+            if hasattr(self.hardware_mgr, "get_device_capabilities"):
+                caps = self.hardware_mgr.get_device_capabilities(dev_key)
+                has_mix = bool(caps.get("is_elgato") and caps.get("has_monitor_mix"))
+                has_rgb = bool(caps.get("is_elgato") and caps.get("has_rgb_led"))
         if hasattr(self, "balance_box"):
-            self.balance_box.set_visible(is_wave)
+            self.balance_box.set_visible(has_mix)
+        if hasattr(self, "balance_led_btn"):
+            self.balance_led_btn.set_visible(has_mix and has_rgb)
 
     def _on_channel_renamed(self, ch_id: str, new_name: str):
         card = self.channel_cards.get(ch_id)

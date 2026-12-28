@@ -592,7 +592,7 @@ def show_updater_dialog(
     restart_btn.set_halign(Gtk.Align.CENTER)
 
     sys_note_lbl = Gtk.Label(
-        label="Root-owned boot/udev rules also changed — apply now or run ./install.sh --upgrade later."
+        label="System udev & systemd files also changed — apply now or run ./install.sh --upgrade later."
     )
     sys_note_lbl.add_css_class("updater-hint")
     sys_note_lbl.set_halign(Gtk.Align.CENTER)
