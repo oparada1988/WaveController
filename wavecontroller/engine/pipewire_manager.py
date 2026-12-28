@@ -4395,7 +4395,7 @@ class PipeWireManager:
     def get_channel_volume(self, channel_id: str, mix_id: str) -> int:
         return self.get_channel_state(channel_id, mix_id).get("volume", 80)
 
-    def add_channel(self, name: str, icon: str = None, ch_type: str = "sink", assigned_apps: list = None, sync_meter: bool = False, expose_sink: bool = False, category: str = None, steam_app_id: str = None, subtitle: str = None) -> dict:
+    def add_channel(self, name: str, icon: str = None, ch_type: str = "sink", assigned_apps: list = None, sync_meter: bool = False, expose_sink: bool = False, category: str = None, steam_app_id: str = None, subtitle: str = None, color: str = "#3584e4") -> dict:
         with self._lock:
             clean_subtitle = str(subtitle or "").strip()
             id_seed = f"{name}_{clean_subtitle}" if clean_subtitle else name
@@ -4428,6 +4428,7 @@ class PipeWireManager:
                 "name": name,
                 "type": ch_type,
                 "icon": resolved_icon,
+                "color": color,
                 "default_vol": default_vol,
                 "sync_meter": sync_meter,
                 "expose_sink": bool(expose_sink)
@@ -4762,7 +4763,7 @@ class PipeWireManager:
         else:
             return "audio-input-microphone-symbolic"
 
-    def add_mix(self, name: str, subtitle: str = "Custom Mix", mix_type: str = "source", icon: str = None, color: str = "#3584e4", target_device: str = "none") -> dict:
+    def add_mix(self, name: str, subtitle: str = "Custom Mix", mix_type: str = "source", icon: str = None, color: str = "#3584e4", target_device: str = "none", target_devices: list = None) -> dict:
         with self._lock:
             mix_id = re.sub(r'[^a-z0-9_]+', '_', name.lower()).strip('_') or f"mix_{len(self.mixes)}"
             existing_ids = [m["id"] for m in self.mixes]
@@ -4771,7 +4772,15 @@ class PipeWireManager:
             
             if not icon:
                 icon = self.resolve_smart_mix_icon(name, mix_type)
-
+            
+            # Resolve target_devices list
+            if target_devices is not None:
+                td_list = list(target_devices)
+            elif target_device:
+                td_list = [target_device]
+            else:
+                td_list = ["none"] if mix_type == "sink" else []
+            
             new_mix = {
                 "id": mix_id,
                 "name": name,
@@ -4779,7 +4788,8 @@ class PipeWireManager:
                 "type": mix_type,
                 "icon": icon,
                 "color": color,
-                "target_device": target_device if mix_type == "sink" else "none"
+                "target_device": td_list[0] if td_list else "none",
+                "target_devices": td_list,
             }
             self.mixes.append(new_mix)
             self.mix_states[mix_id] = {"volume": 100, "muted": False}
@@ -4808,7 +4818,7 @@ class PipeWireManager:
         threading.Thread(target=_bg_mix_provision, daemon=True).start()
         return new_mix
 
-    def update_mix(self, mix_id: str, name: str = None, subtitle: str = None, color: str = None, icon: str = None, target_device: str = None) -> bool:
+    def update_mix(self, mix_id: str, name: str = None, subtitle: str = None, color: str = None, icon: str = None, target_device: str = None, target_devices: list = None) -> bool:
         """Updates metadata (name, subtitle, color, icon, target_device) of a configured mix and syncs PipeWire node descriptions."""
         with self._lock:
             for m in self.mixes:
@@ -4821,9 +4831,13 @@ class PipeWireManager:
                         m["color"] = color
                     if icon:
                         m["icon"] = icon
-                    if target_device is not None:
+                    if target_devices is not None:
+                        m["target_devices"] = list(target_devices)
+                        m["target_device"] = target_devices[0] if target_devices else "none"
+                    elif target_device is not None:
                         m["target_device"] = target_device
-                        self._mix_node_ids_cache.pop(mix_id, None)
+                        m["target_devices"] = [target_device]
+                    self._mix_node_ids_cache.pop(mix_id, None)
                     self._save_state_to_config(immediate=True)
 
                     def _bg_mix_update():

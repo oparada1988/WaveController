@@ -328,6 +328,7 @@ class MixerMatrixView(Gtk.Box):
                     on_reorder_callback=self._on_reorder_channel,
                     on_hover_row_callback=self._on_hover_row,
                     on_fx_requested=self._show_fx_sidebar,
+                    on_channel_color_changed_callback=self.on_mix_list_changed,
                 )
                 self.channel_cards[ch_id] = card
             card.set_valign(Gtk.Align.START)

@@ -34,6 +34,8 @@ gi.require_version("Adw", "1")
 from gi.repository import Gtk, Adw, GLib, Gdk
 
 from .fx_sidebar import FXSidebar
+from .device_settings import UnifiedDeviceSettingsView
+from ..engine.config_manager import config_manager
 from ..engine.graph.process_classifier import is_game_app_or_channel
 from ..utils.logger import get_logger
 
@@ -57,6 +59,12 @@ CLR_CABLE_MIX_OUT= (0.24, 0.88, 0.52)       # spring green (mix -> output)
 CLR_CABLE_MONITOR= (0.95, 0.62, 0.16)       # orange monitor link
 CLR_CABLE_MUTED  = (0.92, 0.28, 0.28)       # red muted cable
 CLR_CABLE_DIMMED = (0.35, 0.38, 0.45)       # dim gray (not in path)
+
+
+def hex_to_rgb(hex_str: str) -> tuple:
+    """Convert '#RRGGBB' to (r, g, b) float tuple 0..1."""
+    h = hex_str.lstrip("#")
+    return tuple(int(h[i:i+2], 16) / 255.0 for i in (0, 2, 4))
 
 # Text & Ports
 CLR_TEXT_TITLE   = (0.94, 0.95, 0.98)
@@ -130,7 +138,7 @@ class GraphNode:
     def __init__(self, node_id: str, label: str, node_type: str,
                  inputs: list, outputs: list, x: float = 0, y: float = 0,
                  stage: str = "channel", subtitle: str = "", icon: str = "generic",
-                 muted: bool = False):
+                 muted: bool = False, color: str = None):
         self.node_id = node_id
         self.label = label
         self.node_type = node_type  # "source", "sink", "filter"
@@ -138,6 +146,7 @@ class GraphNode:
         self.subtitle = subtitle
         self.icon = icon
         self.muted = muted
+        self.color = color          # hex string accent color for card border + cables
         self.x = x
         self.y = y
         self.locked = False
@@ -191,6 +200,11 @@ class Connection:
 
     @property
     def color_rgb(self):
+        # Use source node's accent color if set, fall back to category colors
+        src_node = self.src_port.node
+        node_color = getattr(src_node, "color", None)
+        if node_color and not self.muted:
+            return hex_to_rgb(node_color)
         if self.muted:
             return CLR_CABLE_MUTED
         if self.category == "in_to_ch":
@@ -329,46 +343,46 @@ def build_dummy_graph():
     nodes["ch_mic"] = GraphNode(
         "ch_mic", "Microphone", "source",
         inputs=[], outputs=["monitor_FL", "monitor_FR"],
-        x=100, y=110, stage="channel", subtitle="Hardware Mic · Vol 100%", icon="mic"
+        x=100, y=110, stage="channel", subtitle="Hardware Mic · Vol 100%", icon="mic", color="#3db356"
     )
     nodes["ch_desktop"] = GraphNode(
         "ch_desktop", "Desktop Audio", "source",
         inputs=[], outputs=["monitor_FL", "monitor_FR"],
-        x=100, y=190, stage="channel", subtitle="System Audio · Vol 100%", icon="generic"
+        x=100, y=190, stage="channel", subtitle="System Audio · Vol 100%", icon="generic", color="#3584e4"
     )
     nodes["ch_spotify"] = GraphNode(
         "ch_spotify", "Spotify", "source",
         inputs=[], outputs=["monitor_FL", "monitor_FR"],
-        x=100, y=270, stage="channel", subtitle="Music · Vol 75%", icon="spotify"
+        x=100, y=270, stage="channel", subtitle="Music · Vol 75%", icon="spotify", color="#1db954"
     )
     nodes["ch_discord"] = GraphNode(
         "ch_discord", "Discord", "source",
         inputs=[], outputs=["monitor_FL", "monitor_FR"],
-        x=100, y=350, stage="channel", subtitle="Voice Chat · Vol 90%", icon="discord"
+        x=100, y=350, stage="channel", subtitle="Voice Chat · Vol 90%", icon="discord", color="#5865f2"
     )
 
     # Stage 1: MIXES
     nodes["mix_personal"] = GraphNode(
         "mix_personal", "Personal Mix", "filter",
         inputs=["playback_FL", "playback_FR"], outputs=["monitor_FL", "monitor_FR"],
-        x=580, y=140, stage="mix", subtitle="Monitor Mix · Vol 85%", icon="headphones"
+        x=580, y=140, stage="mix", subtitle="Monitor Mix · Vol 85%", icon="headphones", color="#3db356"
     )
     nodes["mix_stream"] = GraphNode(
         "mix_stream", "Stream Mix", "filter",
         inputs=["playback_FL", "playback_FR"], outputs=["monitor_FL", "monitor_FR"],
-        x=580, y=260, stage="mix", subtitle="Virtual Input · Vol 100%", icon="broadcast"
+        x=580, y=260, stage="mix", subtitle="Virtual Input · Vol 100%", icon="broadcast", color="#9146ff"
     )
 
     # Stage 2: OUTPUTS
     nodes["out_headphones"] = GraphNode(
         "out_headphones", "Headphones (Elgato Wave XLR)", "sink",
         inputs=["playback_FL", "playback_FR"], outputs=[],
-        x=1060, y=140, stage="output", subtitle="Hardware Output", icon="headphones"
+        x=1060, y=140, stage="output", subtitle="Hardware Output", icon="headphones", color="#3584e4"
     )
     nodes["out_stream_target"] = GraphNode(
         "out_stream_target", "Virtual Input", "sink",
         inputs=["playback_FL", "playback_FR"], outputs=[],
-        x=1060, y=260, stage="output", subtitle="Stream & Apps Target", icon="broadcast"
+        x=1060, y=260, stage="output", subtitle="Stream & Apps Target", icon="broadcast", color="#ff7800"
     )
 
     connections = []
@@ -496,7 +510,8 @@ def build_live_graph(pipewire_mgr, hardware_mgr):
             node_id, ch_name, "source",
             inputs=[], outputs=["monitor_FL", "monitor_FR"],
             x=100, y=start_y_ch + i * spacing_y_ch,
-            stage="channel", subtitle=sub, icon=icon, muted=muted
+            stage="channel", subtitle=sub, icon=icon, muted=muted,
+            color=ch.get("color", "#3584e4")
         )
 
     # ── Stage 1: MIXES (Strictly Configured Virtual Submixes) ──
@@ -531,7 +546,8 @@ def build_live_graph(pipewire_mgr, hardware_mgr):
             node_id, mix.get("name", m_id), "filter",
             inputs=["playback_FL", "playback_FR"], outputs=["monitor_FL", "monitor_FR"],
             x=580, y=start_y_mix + i * spacing_y_mix,
-            stage="mix", subtitle=sub, icon=icon, muted=muted
+            stage="mix", subtitle=sub, icon=icon, muted=muted,
+            color=mix.get("color", "#9146ff")
         )
 
     # ── Stage 2: OUTPUTS (Hardware Listening Devices & Virtual Stream Sinks) ──
@@ -584,12 +600,15 @@ def build_live_graph(pipewire_mgr, hardware_mgr):
         })
 
     for i, out_dev in enumerate(output_items):
+        mk = out_dev["match_keys"][2] if len(out_dev["match_keys"]) > 2 else out_dev["match_keys"][0]
         nodes[out_dev["id"]] = GraphNode(
             out_dev["id"], out_dev["name"], "sink",
             inputs=["playback_FL", "playback_FR"], outputs=[],
             x=1060, y=start_y_out + i * spacing_y_out,
-            stage="output", subtitle=out_dev["subtitle"], icon=out_dev["icon"]
+            stage="output", subtitle=out_dev["subtitle"], icon=out_dev["icon"],
+            color=out_dev.get("color", "#3584e4")
         )
+        nodes[out_dev["id"]].device_key = mk
 
     # ── Link Channels -> Mixes ──
     for ch in pipewire_mgr.channels:
@@ -1093,7 +1112,11 @@ class AudioFlowCanvas(Gtk.DrawingArea):
             cr.set_source_rgba(CLR_CARD_PATH[0], CLR_CARD_PATH[1], CLR_CARD_PATH[2], 0.85 * alpha)
             cr.set_line_width(1.5)
         else:
-            cr.set_source_rgba(CLR_CARD_BDR[0], CLR_CARD_BDR[1], CLR_CARD_BDR[2], 0.70 * alpha)
+            # Use node's accent color for border if set
+            border_clr = CLR_CARD_BDR
+            if getattr(node, "color", None):
+                border_clr = hex_to_rgb(node.color)
+            cr.set_source_rgba(border_clr[0], border_clr[1], border_clr[2], 0.70 * alpha)
             cr.set_line_width(1.0)
 
         self._rounded_rect(cr, x, y, w, h, CARD_BORDER_R)
@@ -1814,6 +1837,7 @@ class AudioFlowCanvas(Gtk.DrawingArea):
 
             if node.stage == "channel":
                 ch_id = node.node_id.replace("ch_", "")
+
                 def delete_channel():
                     self._confirm_delete(
                         heading=f"Delete '{node.label}' Channel?",
@@ -1824,6 +1848,117 @@ class AudioFlowCanvas(Gtk.DrawingArea):
                         )
                     )
                 box.append(make_menu_btn("user-trash-symbolic", f"Delete Channel '{node.label}'", delete_channel, destructive=True))
+
+                def open_ch_color():
+                    from .mix_header import AVAILABLE_MIX_COLORS, _ensure_swatch_css
+                    _ensure_swatch_css()
+
+                    color_popover = Gtk.Popover()
+                    color_popover.set_autohide(False)
+                    color_popover.set_cascade_popdown(False)
+                    color_popover.add_css_class("wave-popover")
+
+                    cbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+                    cbox.set_margin_top(12)
+                    cbox.set_margin_bottom(12)
+                    cbox.set_margin_start(12)
+                    cbox.set_margin_end(12)
+                    cbox.set_size_request(260, -1)
+
+                    head_lbl = Gtk.Label(label=f"Color for '{node.label}'")
+                    head_lbl.add_css_class("mix-header-title")
+                    head_lbl.set_halign(Gtk.Align.START)
+                    cbox.append(head_lbl)
+
+                    color_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+                    color_lbl = Gtk.Label(label="Accent Color:")
+                    color_lbl.add_css_class("mix-header-subtitle")
+                    color_lbl.set_halign(Gtk.Align.START)
+                    color_box.append(color_lbl)
+
+                    color_swatch_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+                    color_swatch_box.add_css_class("color-palette-grid")
+
+                    selected_color = {"color": node.color or ch.get("color", "#3584e4")}
+                    color_buttons = {}
+
+                    def select_ch_color(hex_code):
+                        selected_color["color"] = hex_code
+                        node.color = hex_code
+                        ch["color"] = hex_code
+                        for c_hex, btn in color_buttons.items():
+                            if c_hex.lower() == hex_code.lower():
+                                btn.add_css_class("selected")
+                            else:
+                                btn.remove_css_class("selected")
+
+                    for hex_code, col_name in AVAILABLE_MIX_COLORS:
+                        c_btn = Gtk.Button()
+                        c_btn.add_css_class("flat")
+                        c_btn.add_css_class("color-palette-btn")
+                        c_btn.set_size_request(26, 26)
+                        c_btn.set_tooltip_text(col_name)
+                        c_btn.add_css_class(f"mix-c-{hex_code.replace('#', '')}")
+                        if hex_code.lower() == selected_color["color"].lower():
+                            c_btn.add_css_class("selected")
+                        c_btn.connect("clicked", lambda b, h=hex_code: select_ch_color(h))
+                        color_buttons[hex_code] = c_btn
+                        color_swatch_box.append(c_btn)
+
+                    vi_color_dialog_btn = Gtk.ColorDialogButton()
+                    vi_color_dialog = Gtk.ColorDialog.new()
+                    vi_color_dialog.set_title(f"Custom Color for '{node.label}'")
+                    vi_color_dialog.set_with_alpha(False)
+                    vi_color_dialog_btn.set_dialog(vi_color_dialog)
+                    vi_color_dialog_btn.add_css_class("flat")
+                    vi_color_dialog_btn.add_css_class("color-palette-btn")
+                    vi_color_dialog_btn.set_size_request(26, 26)
+                    vi_color_dialog_btn.set_tooltip_text("Custom Color...")
+                    init_rgba = Gdk.RGBA()
+                    init_rgba.parse(selected_color["color"])
+                    vi_color_dialog_btn.set_rgba(init_rgba)
+
+                    def on_ch_custom_color_notify(btn, *args):
+                        rgba = btn.get_rgba()
+                        r, g, b = int(rgba.red * 255), int(rgba.green * 255), int(rgba.blue * 255)
+                        h = f"#{r:02X}{g:02X}{b:02X}"
+                        select_ch_color(h)
+
+                    vi_color_dialog_btn.connect("notify::rgba", on_ch_custom_color_notify)
+                    color_swatch_box.append(vi_color_dialog_btn)
+
+                    color_box.append(color_swatch_box)
+                    cbox.append(color_box)
+
+                    def on_ch_save(b):
+                        config_manager.save() if hasattr(config_manager, 'save') else None
+                        color_popover.popdown()
+                        self.queue_draw()
+
+                    save_btn = Gtk.Button(label="Save")
+                    save_btn.add_css_class("suggested-action")
+                    save_btn.connect("clicked", on_ch_save)
+
+                    cancel_btn = Gtk.Button(label="Cancel")
+                    cancel_btn.add_css_class("destructive-action")
+                    cancel_btn.set_hexpand(True)
+                    cancel_btn.connect("clicked", lambda b: color_popover.popdown())
+
+                    actions_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+                    actions_box.set_margin_top(4)
+                    cancel_btn.set_hexpand(True)
+                    actions_box.append(cancel_btn)
+                    save_btn.set_hexpand(True)
+                    actions_box.append(save_btn)
+                    cbox.append(actions_box)
+
+                    color_popover.set_child(cbox)
+                    color_popover.set_parent(self)
+                    color_popover.set_has_arrow(True)
+                    color_popover.set_pointing_to(Gdk.Rectangle(int(sx), int(sy), 1, 1))
+                    color_popover.popup()
+
+                box.append(make_menu_btn("preferences-system-symbolic", f"Color for '{node.label}'…", open_ch_color))
 
             elif node.stage == "mix":
                 mix_id = node.node_id.replace("mix_", "")
@@ -1846,6 +1981,145 @@ class AudioFlowCanvas(Gtk.DrawingArea):
                             )
                         )
                     box.append(make_menu_btn("user-trash-symbolic", f"Delete Mix '{node.label}'", delete_mix, destructive=True))
+
+            elif node.stage == "output":
+                dev_key = getattr(node, "device_key", None)
+                if dev_key and self.view.hardware_mgr:
+                    # Only show settings for real hardware devices, not virtual inputs/defaults
+                    dev_info = None
+                    for d in (self.view.hardware_mgr.get_tracked_devices() or []):
+                        k = d.get("device_key", d.get("name", ""))
+                        if k == dev_key:
+                            dev_info = d
+                            break
+                    if dev_info:
+                        def open_device_settings(_dev=dev_info):
+                            popover.popdown()
+                            dlg = Gtk.Window()
+                            dlg.set_title(f"Device Settings — {node.label}")
+                            dlg.set_default_size(700, 900)
+                            dlg.set_modal(True)
+                            root = self.get_root()
+                            if isinstance(root, Gtk.Window):
+                                dlg.set_transient_for(root)
+                            settings_view = UnifiedDeviceSettingsView(
+                                _dev,
+                                self.view.hardware_mgr,
+                                self.view.peak_monitor,
+                                pipewire_mgr=self.view.pipewire_mgr,
+                            )
+                            dlg.set_child(settings_view)
+                            dlg.present()
+                        box.append(make_menu_btn("preferences-system-symbolic", f"Device Settings for '{node.label}'…", open_device_settings))
+
+                def open_out_color():
+                    from .mix_header import AVAILABLE_MIX_COLORS, _ensure_swatch_css
+                    _ensure_swatch_css()
+
+                    color_popover = Gtk.Popover()
+                    color_popover.set_autohide(False)
+                    color_popover.set_cascade_popdown(False)
+                    color_popover.add_css_class("wave-popover")
+
+                    cbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+                    cbox.set_margin_top(12)
+                    cbox.set_margin_bottom(12)
+                    cbox.set_margin_start(12)
+                    cbox.set_margin_end(12)
+                    cbox.set_size_request(260, -1)
+
+                    head_lbl = Gtk.Label(label=f"Color for '{node.label}'")
+                    head_lbl.add_css_class("mix-header-title")
+                    head_lbl.set_halign(Gtk.Align.START)
+                    cbox.append(head_lbl)
+
+                    color_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+                    color_lbl = Gtk.Label(label="Accent Color:")
+                    color_lbl.add_css_class("mix-header-subtitle")
+                    color_lbl.set_halign(Gtk.Align.START)
+                    color_box.append(color_lbl)
+
+                    color_swatch_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+                    color_swatch_box.add_css_class("color-palette-grid")
+
+                    selected_color = {"color": node.color or "#3584e4"}
+                    color_buttons = {}
+
+                    def select_out_color(hex_code):
+                        selected_color["color"] = hex_code
+                        node.color = hex_code
+                        for c_hex, btn in color_buttons.items():
+                            if c_hex.lower() == hex_code.lower():
+                                btn.add_css_class("selected")
+                            else:
+                                btn.remove_css_class("selected")
+
+                    for hex_code, col_name in AVAILABLE_MIX_COLORS:
+                        c_btn = Gtk.Button()
+                        c_btn.add_css_class("flat")
+                        c_btn.add_css_class("color-palette-btn")
+                        c_btn.set_size_request(26, 26)
+                        c_btn.set_tooltip_text(col_name)
+                        c_btn.add_css_class(f"mix-c-{hex_code.replace('#', '')}")
+                        if hex_code.lower() == selected_color["color"].lower():
+                            c_btn.add_css_class("selected")
+                        c_btn.connect("clicked", lambda b, h=hex_code: select_out_color(h))
+                        color_buttons[hex_code] = c_btn
+                        color_swatch_box.append(c_btn)
+
+                    out_color_dialog_btn = Gtk.ColorDialogButton()
+                    out_color_dialog = Gtk.ColorDialog.new()
+                    out_color_dialog.set_title(f"Custom Color for '{node.label}'")
+                    out_color_dialog.set_with_alpha(False)
+                    out_color_dialog_btn.set_dialog(out_color_dialog)
+                    out_color_dialog_btn.add_css_class("flat")
+                    out_color_dialog_btn.add_css_class("color-palette-btn")
+                    out_color_dialog_btn.set_size_request(26, 26)
+                    out_color_dialog_btn.set_tooltip_text("Custom Color...")
+                    init_rgba = Gdk.RGBA()
+                    init_rgba.parse(selected_color["color"])
+                    out_color_dialog_btn.set_rgba(init_rgba)
+
+                    def on_out_custom_color_notify(btn, *args):
+                        rgba = btn.get_rgba()
+                        r, g, b = int(rgba.red * 255), int(rgba.green * 255), int(rgba.blue * 255)
+                        h = f"#{r:02X}{g:02X}{b:02X}"
+                        select_out_color(h)
+
+                    out_color_dialog_btn.connect("notify::rgba", on_out_custom_color_notify)
+                    color_swatch_box.append(out_color_dialog_btn)
+
+                    color_box.append(color_swatch_box)
+                    cbox.append(color_box)
+
+                    def on_out_save(b):
+                        color_popover.popdown()
+                        self.queue_draw()
+
+                    save_btn = Gtk.Button(label="Save")
+                    save_btn.add_css_class("suggested-action")
+                    save_btn.connect("clicked", on_out_save)
+
+                    cancel_btn = Gtk.Button(label="Cancel")
+                    cancel_btn.add_css_class("destructive-action")
+                    cancel_btn.set_hexpand(True)
+                    cancel_btn.connect("clicked", lambda b: color_popover.popdown())
+
+                    actions_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+                    actions_box.set_margin_top(4)
+                    cancel_btn.set_hexpand(True)
+                    actions_box.append(cancel_btn)
+                    save_btn.set_hexpand(True)
+                    actions_box.append(save_btn)
+                    cbox.append(actions_box)
+
+                    color_popover.set_child(cbox)
+                    color_popover.set_parent(self)
+                    color_popover.set_has_arrow(True)
+                    color_popover.set_pointing_to(Gdk.Rectangle(int(sx), int(sy), 1, 1))
+                    color_popover.popup()
+
+                box.append(make_menu_btn("preferences-system-symbolic", f"Color for '{node.label}'…", open_out_color))
 
         box.append(make_menu_btn("view-refresh-symbolic", "Reset Layout", self.reset_layout))
         box.append(make_menu_btn("zoom-fit-best-symbolic", "Fit All Cards", self.zoom_fit))

@@ -77,7 +77,7 @@ class SubmixSinkManager:
 
             if target_dev and target_dev != "none" and not is_mix_muted:
                 desired_fl, desired_fr = resolve_physical_device_ports(target_dev, clean_in_ports)
-                
+
                 # Resilient fallback for Personal Mix to ensure headphones are NEVER left unlinked
                 if is_personal and (not desired_fl or not desired_fr) and target_dev != "none":
                     phys_playback_ports = deduplicate_bluez_output_ports(
