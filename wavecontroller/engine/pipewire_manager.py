@@ -2392,32 +2392,36 @@ class PipeWireManager:
             "chrome-sandbox", "crashpad", "plugin-container", "sandboxed", "renderer-process",
             "signal-desktop", "signal"
         )
+        from wavecontroller.engine.graph.process_classifier import is_generic_desktop_interpreter
         discovered_proc_apps = []
         proc_seen = set()
         known_apps = get_known_audio_applications()
+        self_pid = str(os.getpid())
         try:
             for proc_entry in os.listdir("/proc"):
-                if not proc_entry.isdigit():
+                if not proc_entry.isdigit() or proc_entry == self_pid:
                     continue
                 try:
                     comm_file = os.path.join("/proc", proc_entry, "comm")
                     with open(comm_file, "r", encoding="utf-8", errors="ignore") as f:
                         comm = f.read().strip().lower()
-                    if not comm or comm in ("signal-desktop", "signal"):
+                    if not comm or comm in ("signal-desktop", "signal", "wavecontroller"):
                         continue
 
                     cmd_file = os.path.join("/proc", proc_entry, "cmdline")
                     with open(cmd_file, "rb") as f:
                         cmdline = f.read().replace(b'\x00', b' ').decode('utf-8', errors='ignore').lower()
 
-                    if any(token in cmdline for token in non_audio_hints):
+                    if "wavecontroller" in cmdline or any(token in cmdline for token in non_audio_hints):
                         continue
 
                     matched_key = None
-                    if comm in known_apps:
+                    if comm in known_apps and not is_generic_desktop_interpreter(comm):
                         matched_key = comm
                     else:
                         for k in known_apps:
+                            if is_generic_desktop_interpreter(k):
+                                continue
                             if len(k) >= 4 and (
                                 f"/{k}" in cmdline or f"app/{k}" in cmdline or f"bin/{k}" in cmdline or
                                 k in comm or f" {k}" in cmdline or f"{k} " in cmdline
@@ -3501,6 +3505,7 @@ class PipeWireManager:
                 if is_mic_channel:
                     from wavecontroller.engine.graph.stream_resolver import (
                         device_target_matches,
+                        is_external_input_port,
                         is_physical_input_port,
                         normalize_device_target,
                     )
@@ -3531,7 +3536,9 @@ class PipeWireManager:
                                     n_name = props.get("node.name", "")
                                     n_name_low = n_name.lower()
                                     d_name = props.get("node.description", "").lower()
-                                    if m_class == "Audio/Source" and (is_physical_input_port(n_name) or props.get("device.api") in ("alsa", "bluez5")):
+                                    is_phys_src = m_class == "Audio/Source" and (is_physical_input_port(n_name) or props.get("device.api") in ("alsa", "bluez5"))
+                                    is_ext_virt_src = m_class in ("Audio/Source", "Audio/Source/Virtual") and is_external_input_port(n_name)
+                                    if is_phys_src or is_ext_virt_src:
                                         if assigned_for_ch and any(device_target_matches(a, n_name) or device_target_matches(a, d_name) for a in assigned_for_ch):
                                             target_source_id = str(obj["id"])
                                             target_source_name = n_name
@@ -3984,18 +3991,11 @@ class PipeWireManager:
                             if dev_name:
                                 input_tokens.update(self._get_match_tokens(dev_name))
 
-                from wavecontroller.engine.graph.stream_resolver import device_target_matches
+                from wavecontroller.engine.graph.stream_resolver import device_target_matches, is_external_input_port
                 matched_ports = []
                 for p in out_ports:
                     p_clean = re.sub(r'^\s*\d+\s+', '', p).strip()
-                    if p_clean.startswith((
-                        "output.WaveController_",
-                        "WaveController_",
-                        "v4l2_",
-                        "libcamera_",
-                        "bluez_input_internal.",
-                        "bluez_capture_internal.",
-                    )) or ":monitor_" in p_clean:
+                    if not is_external_input_port(p_clean):
                         continue
                     if ":capture_" in p_clean:
                         if assigned_devs and any(device_target_matches(dev, p_clean) for dev in assigned_devs):

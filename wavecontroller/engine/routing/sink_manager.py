@@ -10,6 +10,7 @@ import re
 from wavecontroller.engine.graph.stream_resolver import (
     classify_stereo_playback_ports,
     deduplicate_bluez_output_ports,
+    is_external_output_port,
     is_physical_output_port,
     resolve_physical_device_ports,
 )
@@ -99,7 +100,7 @@ class SubmixSinkManager:
             raw_fl_links = links_map.get(mon_fl, set())
             clean_fl_links = {re.sub(r"^\d+\s+", "", d).strip() for d in raw_fl_links if not d.isdigit()}
             for linked_dest in list(clean_fl_links):
-                if is_physical_output_port(linked_dest) and linked_dest not in desired_fl:
+                if is_external_output_port(linked_dest) and linked_dest not in desired_fl:
                     pw_unlink_ports(mon_fl, linked_dest)
             if mon_fl in clean_out_ports:
                 for dest in desired_fl:
@@ -110,7 +111,7 @@ class SubmixSinkManager:
             raw_fr_links = links_map.get(mon_fr, set())
             clean_fr_links = {re.sub(r"^\d+\s+", "", d).strip() for d in raw_fr_links if not d.isdigit()}
             for linked_dest in list(clean_fr_links):
-                if is_physical_output_port(linked_dest) and linked_dest not in desired_fr:
+                if is_external_output_port(linked_dest) and linked_dest not in desired_fr:
                     pw_unlink_ports(mon_fr, linked_dest)
             if mon_fr in clean_out_ports:
                 for dest in desired_fr:

@@ -1051,6 +1051,7 @@ class MixerMatrixView(Gtk.Box):
             if available_games:
                 for g_info in available_games:
                     game_name = g_info["name"]
+                    game_bin = g_info.get("binary", "")
                     icon_name = g_info.get("icon") or "input-gaming-symbolic"
                     s_aid = g_info.get("steam_app_id", "")
                     is_running = bool(g_info.get("running", False))
@@ -1058,7 +1059,7 @@ class MixerMatrixView(Gtk.Box):
                     item_btn = Gtk.Button()
                     item_btn.add_css_class("flat")
                     item_btn.add_css_class("wave-sidebar-row")
-                    item_btn.set_tooltip_text(f"{app_name} ({app_bin})" if app_bin and app_bin.lower() != app_name.lower() else app_name)
+                    item_btn.set_tooltip_text(f"{game_name} ({game_bin})" if game_bin and game_bin.lower() != game_name.lower() else game_name)
 
                     item_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
                     g_img = Gtk.Image()

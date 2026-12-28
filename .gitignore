@@ -15,4 +15,3 @@ dist/
 native/*/target/
 native/target/
 packaging/prebuilt/
-/.clinerules

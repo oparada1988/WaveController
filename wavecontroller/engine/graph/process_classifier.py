@@ -126,6 +126,33 @@ _MATCH_TOKENS_CACHE = {}
 _MATCH_TOKENS_CACHE_GEN = -1
 _DYNAMIC_DESKTOP_LOCK = threading.Lock()
 
+# Generic interpreters and launch wrappers that must NEVER be registered as standalone
+# app binary keys in the dynamic .desktop registry (otherwise any OS/Python/shell process
+# like networkd-dispatcher or WaveController itself gets misidentified as an unrelated app).
+GENERIC_DESKTOP_INTERPRETERS = frozenset({
+    "python", "python2", "python3",
+    "sh", "bash", "zsh", "dash", "fish", "env",
+    "node", "nodejs", "npm", "npx", "deno", "bun",
+    "java", "javaw", "ruby", "perl", "php", "lua",
+    "electron", "wine", "wine64", "proton",
+    "xdg-open", "gio", "gtk-launch", "flatpak", "flatpak-spawn", "snap",
+    "bwrap", "gamemoderun", "mangohud", "prime-run",
+})
+_GENERIC_SCRIPT_FILENAMES = frozenset({
+    "main", "main.py", "app", "app.py", "index", "index.js",
+    "run", "run.sh", "start", "start.sh", "launch", "launch.sh",
+    "cli", "server", "gui", "client",
+})
+_PYTHON_VERSIONED_RE = re.compile(r"^python\d+(?:\.\d+)?$", re.IGNORECASE)
+
+
+def is_generic_desktop_interpreter(bin_name: str) -> bool:
+    """Returns True if bin_name is a shared runtime/launcher rather than a unique app binary."""
+    b = str(bin_name or "").strip().lower()
+    if not b:
+        return True
+    return b in GENERIC_DESKTOP_INTERPRETERS or bool(_PYTHON_VERSIONED_RE.match(b))
+
 def get_dynamic_audio_desktop_registry(max_age_s: float = 30.0) -> dict:
     """
     Dynamically scans XDG .desktop application files to discover installed
@@ -211,14 +238,33 @@ def get_dynamic_audio_desktop_registry(max_age_s: float = 30.0) -> dict:
                                 if target.endswith(("flatpak", "flatpak-spawn")):
                                     for p in parts[idx+1:]:
                                         if p.startswith("--command="):
-                                            c_cmd = p.split("=", 1)[1].lower().strip()
-                                            registry[c_cmd] = entry
+                                            c_cmd = p.split("=", 1)[1].lower().strip().split("/")[-1]
+                                            if c_cmd and not is_generic_desktop_interpreter(c_cmd):
+                                                registry[c_cmd] = entry
                                         if "." in p and not p.startswith("-"):
                                             registry[p.lower()] = entry
                                             registry[p.split(".")[-1].lower()] = entry
                                 else:
                                     bin_base = target.split("/")[-1].split("\\")[-1].lower()
-                                    registry[bin_base] = entry
+                                    if bin_base and not is_generic_desktop_interpreter(bin_base):
+                                        registry[bin_base] = entry
+                                    elif bin_base:
+                                        # Interpreter-launched .desktop entry (e.g. `python3 /path/MyApp/main.py`):
+                                        # never register the shared interpreter (`python3`) or generic entrypoint (`main.py`).
+                                        for arg in parts[idx + 1:]:
+                                            if arg.startswith("-"):
+                                                continue
+                                            arg_base = arg.strip("\"'").split("/")[-1].split("\\")[-1].lower()
+                                            arg_stem = os.path.splitext(arg_base)[0]
+                                            if (
+                                                arg_base
+                                                and arg_base not in _GENERIC_SCRIPT_FILENAMES
+                                                and arg_stem not in _GENERIC_SCRIPT_FILENAMES
+                                                and len(arg_stem) >= 4
+                                                and not is_generic_desktop_interpreter(arg_stem)
+                                            ):
+                                                registry[arg_stem] = entry
+                                            break
                 except Exception:
                     pass
         except Exception:

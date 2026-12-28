@@ -19,6 +19,22 @@ from wavecontroller.utils.pipewire_utils import invalidate_pw_dump_cache, safe_p
 
 log = get_logger("HardwareManager")
 
+# Explicit allowlists for public PipeWire audio nodes.
+# Never use `.startswith("Audio/Sink")` / `.startswith("Audio/Source")`, because PipeWire 1.4+
+# exposes internal nodes (`Audio/Sink/Internal`, `Audio/Source/Internal`) that must stay hidden.
+_PUBLIC_AUDIO_SINK_CLASSES = ("Audio/Sink", "Audio/Sink/Virtual")
+_PUBLIC_AUDIO_SOURCE_CLASSES = ("Audio/Source", "Audio/Source/Virtual")
+_INTERNAL_NODE_PREFIXES = (
+    "wave_",
+    "output.wave_",
+    "input.wave_",
+    "bluez_output_internal.",
+    "bluez_input_internal.",
+    "bluez_capture_internal.",
+    "ee_soe_",
+    "ee_sie_",
+)
+
 
 def compact_bus_label(raw_label: str) -> str:
     """Converts verbose hardware endpoint bus names into crisp short labels."""
@@ -839,15 +855,16 @@ class USBHardwareManager:
                     stem_to_dev_id[stem] = obj_id
             elif obj_type == "PipeWire:Interface:Node":
                 media_class = props.get("media.class", "")
-                if media_class.startswith("Audio/Sink") or media_class.startswith("Audio/Source"):
+                if media_class in _PUBLIC_AUDIO_SINK_CLASSES or media_class in _PUBLIC_AUDIO_SOURCE_CLASSES:
                     name = props.get("node.name", "")
+                    name_low = name.lower()
                     desc = props.get("node.description", "")
                     dev_id = props.get("device.id")
-                    is_easyeffects = "easyeffects" in name.lower()
                     if (
-                        "wavecontroller" in name.lower()
-                        or "null" in name.lower()
-                        or name.startswith(("bluez_output_internal.", "bluez_input_internal."))
+                        not name
+                        or "wavecontroller" in name_low
+                        or "null" in name_low
+                        or name_low.startswith(_INTERNAL_NODE_PREFIXES)
                         or bool(props.get("api.bluez5.internal"))
                     ):
                         continue
@@ -880,9 +897,9 @@ class USBHardwareManager:
                     n["device_id"] = dev_id
 
             if dev_id in devices:
-                if n["media_class"] == "Audio/Source":
+                if n["media_class"] in _PUBLIC_AUDIO_SOURCE_CLASSES:
                     devices[dev_id]["sources"].append(n)
-                elif n["media_class"] == "Audio/Sink":
+                elif n["media_class"] in _PUBLIC_AUDIO_SINK_CLASSES:
                     devices[dev_id]["sinks"].append(n)
             else:
                 orphaned_nodes.append(n)
@@ -954,11 +971,14 @@ class USBHardwareManager:
             d["is_elgato"] = is_elgato_card
             hw_map[d["device_key"]] = d
 
-        # Check any truly orphaned nodes without a parent device
+        # Check any truly orphaned nodes without a parent device (e.g. Easy Effects, RNNoise, virtual PipeWire devices)
         for n in orphaned_nodes:
             key = n["name"]
-            dtype = "input" if n["media_class"].startswith("Audio/Source") else "output"
+            dtype = "input" if n["media_class"] in _PUBLIC_AUDIO_SOURCE_CLASSES else "output"
             is_bt_node = str(key).startswith(("bluez_output.", "bluez_input."))
+            is_virtual_node = n["media_class"].endswith("/Virtual") or (
+                not is_bt_node and not str(key).startswith(("alsa_input.", "alsa_output."))
+            )
             smart_icon = self._detect_smart_icon(
                 name=n["description"] or n["name"],
                 dev_type=dtype,
@@ -970,12 +990,13 @@ class USBHardwareManager:
                 "device_key": key,
                 "name": n["description"] or n["name"],
                 "description": n["description"] or n["name"],
-                "bus": "bluetooth" if is_bt_node else "",
+                "bus": "bluetooth" if is_bt_node else ("virtual" if is_virtual_node else ""),
                 "form_factor": "",
                 "type": dtype,
                 "badge": "In" if dtype == "input" else "Out",
                 "icon": smart_icon,
                 "is_bluetooth": is_bt_node,
+                "is_virtual": is_virtual_node,
                 "active_profile": {},
                 "profiles": [],
                 "sources": [n] if dtype == "input" else [],
@@ -2691,7 +2712,7 @@ class USBHardwareManager:
             for o in objs:
                 if o.get("type") == "PipeWire:Interface:Node":
                     props = o.get("info", {}).get("props", {})
-                    if props.get("media.class") == "Audio/Sink":
+                    if props.get("media.class") in _PUBLIC_AUDIO_SINK_CLASSES:
                         n_name = props.get("node.name", "")
                         if n_name.startswith("bluez_output_internal."):
                             continue
@@ -2748,7 +2769,7 @@ class USBHardwareManager:
             for o in objs:
                 if o.get("type") == "PipeWire:Interface:Node":
                     props = o.get("info", {}).get("props", {})
-                    if props.get("media.class") == "Audio/Source":
+                    if props.get("media.class") in _PUBLIC_AUDIO_SOURCE_CLASSES:
                         n_name = props.get("node.name", "")
                         if n_name.startswith("bluez_input_internal."):
                             continue
@@ -2817,7 +2838,7 @@ class USBHardwareManager:
             for o in objs:
                 if o.get("type") == "PipeWire:Interface:Node":
                     props = o.get("info", {}).get("props", {})
-                    if props.get("media.class") == "Audio/Sink":
+                    if props.get("media.class") in _PUBLIC_AUDIO_SINK_CLASSES:
                         n_name = props.get("node.name", "")
                         if n_name.startswith("bluez_output_internal."):
                             continue
@@ -2885,7 +2906,7 @@ class USBHardwareManager:
             for o in objs:
                 if o.get("type") == "PipeWire:Interface:Node":
                     props = o.get("info", {}).get("props", {})
-                    if props.get("media.class") == "Audio/Source":
+                    if props.get("media.class") in _PUBLIC_AUDIO_SOURCE_CLASSES:
                         n_name = props.get("node.name", "")
                         if n_name.startswith("bluez_input_internal."):
                             continue
@@ -3612,6 +3633,22 @@ class USBHardwareManager:
                 "battery": batt_str,
                 "driver_info": "BlueZ 5 / PipeWire SPA BlueZ5 Module",
                 "bus_path": bt.get("bluez_path") or bus_path or "Bluetooth HCI",
+                "can_check_updates": False,
+            }
+
+        # 2C. Virtual PipeWire Audio Device (Easy Effects, RNNoise, JamesDSP, filter-chain nodes)
+        if dev.get("is_virtual") or bus_type.lower() == "virtual":
+            src_list = dev.get("sources") or []
+            snk_list = dev.get("sinks") or []
+            node_obj = (src_list[0] if src_list else (snk_list[0] if snk_list else {}))
+            media_cls = str(node_obj.get("media_class") or ("Audio/Source/Virtual" if dev.get("type") == "input" else "Audio/Sink"))
+            return {
+                "category": "virtual",
+                "architecture": "Virtual PipeWire Audio Device",
+                "node_name": str(node_obj.get("name") or k),
+                "media_class": media_cls,
+                "driver_info": "PipeWire Virtual Audio Node",
+                "bus_path": str(node_obj.get("name") or k),
                 "can_check_updates": False,
             }
 
