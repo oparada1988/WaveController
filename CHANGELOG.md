@@ -2,7 +2,13 @@
 
 All notable changes to WaveController are documented in this file.
 
-## [Unreleased]
+## [0.1.1.6] - 2026-12-28
+
+### Fixed
+- **Virtual Audio Devices not showing up in Audio Devices (`usb_hardware.py`)**: Fixed `detect_connected_hardware()` node discovery to recognize virtual audio inputs/outputs (e.g., Easy Effects Source/Sink). Changed `media_class` matching from exact (`"Audio/Source"`, `"Audio/Sink"`) to prefix-based (`startswith("Audio/Source")`, `startswith("Audio/Sink")`) so nodes with `media.class = "Audio/Source/Virtual"` or `"Audio/Sink/Virtual"` are discovered. Also removed the `"virtual"` name filter. WaveController's own virtual nodes (`WaveController_*`) are still excluded by the existing `"wavecontroller"` name filter. Virtual devices appear in the Add Device dialog and can be tracked like any other audio device.
+
+### Modified
+- **`.gitignore`**: Added /.clinerules to `.gitignore`.
 
 ## [0.1.1.5] - 2026-12-27
 

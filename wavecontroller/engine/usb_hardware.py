@@ -839,14 +839,14 @@ class USBHardwareManager:
                     stem_to_dev_id[stem] = obj_id
             elif obj_type == "PipeWire:Interface:Node":
                 media_class = props.get("media.class", "")
-                if media_class in ["Audio/Sink", "Audio/Source"]:
+                if media_class.startswith("Audio/Sink") or media_class.startswith("Audio/Source"):
                     name = props.get("node.name", "")
                     desc = props.get("node.description", "")
                     dev_id = props.get("device.id")
+                    is_easyeffects = "easyeffects" in name.lower()
                     if (
                         "wavecontroller" in name.lower()
                         or "null" in name.lower()
-                        or "virtual" in name.lower()
                         or name.startswith(("bluez_output_internal.", "bluez_input_internal."))
                         or bool(props.get("api.bluez5.internal"))
                     ):
@@ -957,7 +957,7 @@ class USBHardwareManager:
         # Check any truly orphaned nodes without a parent device
         for n in orphaned_nodes:
             key = n["name"]
-            dtype = "input" if n["media_class"] == "Audio/Source" else "output"
+            dtype = "input" if n["media_class"].startswith("Audio/Source") else "output"
             is_bt_node = str(key).startswith(("bluez_output.", "bluez_input."))
             smart_icon = self._detect_smart_icon(
                 name=n["description"] or n["name"],
