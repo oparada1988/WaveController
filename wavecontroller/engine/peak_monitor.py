@@ -200,21 +200,25 @@ class MultiChannelPeakMonitor:
                     pass
 
     def _discover_mic_target(self, out_ports: list = None) -> tuple:
-        """Finds active physical microphone target node name and channels, prioritizing default_input_device."""
+        """Finds active microphone target node name and channels, prioritizing default_input_device."""
         try:
             from wavecontroller.engine.graph.stream_resolver import (
                 device_target_matches,
+                is_external_input_port,
                 is_physical_input_port,
             )
             if out_ports is None:
                 out_ports = pw_list_ports("out", with_ids=False)
             all_ports = [p for p in out_ports if is_physical_input_port(p) and ":capture_" in p]
+            ext_ports = [p for p in out_ports if is_external_input_port(p) and ":capture_" in p]
             alsa_ports = [p for p in all_ports if p.startswith("alsa_input.")]
 
             def_in = getattr(self.pipewire_mgr, "default_input_device", "") if self.pipewire_mgr else ""
             def_ports = []
             if isinstance(def_in, str) and def_in:
                 def_ports = [p for p in all_ports if device_target_matches(def_in, p)]
+                if not def_ports:
+                    def_ports = [p for p in ext_ports if device_target_matches(def_in, p)]
 
             elgato_ports = [p for p in alsa_ports if 'wave' in p.lower() or 'elgato' in p.lower()]
             usb_ports = [p for p in alsa_ports if 'usb' in p.lower() and p not in elgato_ports]
@@ -279,12 +283,14 @@ class MultiChannelPeakMonitor:
         return open_pw_record(node_name, target=target, channels=channels, is_sink=is_sink)
 
     def _link_mic_monitor(self, out_ports: list = None, incoming_links: dict = None):
-        """Discovers physical hardware microphone ports and links wave_mic_monitor to them directly."""
+        """Discovers active microphone ports and links wave_mic_monitor to them directly."""
         try:
             from wavecontroller.engine.graph.stream_resolver import (
                 device_target_matches,
+                is_external_input_port,
                 is_physical_input_port,
             )
+            def_in = getattr(self.pipewire_mgr, "default_input_device", "") if self.pipewire_mgr else ""
             current_links = set()
             try:
                 incoming = incoming_links if incoming_links is not None else pw_list_incoming_links(with_ids=False)
@@ -292,26 +298,37 @@ class MultiChannelPeakMonitor:
                     if 'wave_mic_monitor' not in current_node:
                         continue
                     for src_port in src_ports:
-                        # Unlink if not a physical hardware capture port or if it is a monitor port
-                        if not is_physical_input_port(src_port) or "monitor" in src_port.lower():
+                        is_allowed_virtual = bool(
+                            isinstance(def_in, str)
+                            and def_in
+                            and is_external_input_port(src_port)
+                            and device_target_matches(def_in, src_port)
+                        )
+                        # Unlink if not a valid capture port or if it is a monitor port
+                        if (not is_physical_input_port(src_port) and not is_allowed_virtual) or "monitor" in src_port.lower():
                             pw_unlink_ports(src_port, current_node)
                         else:
                             current_links.add((src_port, current_node))
             except Exception:
                 pass
 
-            # 2. Discover physical capture ports (ALSA by default; BlueZ only if explicitly configured as default_input_device)
+            # 2. Discover capture ports (ALSA by default; BlueZ or virtual sources only if explicitly configured as default_input_device)
             raw_out = out_ports if out_ports is not None else pw_list_ports("out", with_ids=False)
             all_ports = [
                 p for p in raw_out
                 if is_physical_input_port(p) and ":capture_" in p
             ]
+            ext_ports = [
+                p for p in raw_out
+                if is_external_input_port(p) and ":capture_" in p
+            ]
             alsa_ports = [p for p in all_ports if p.startswith("alsa_input.")]
 
-            def_in = getattr(self.pipewire_mgr, "default_input_device", "") if self.pipewire_mgr else ""
             def_ports = []
             if isinstance(def_in, str) and def_in:
                 def_ports = [p for p in all_ports if device_target_matches(def_in, p)]
+                if not def_ports:
+                    def_ports = [p for p in ext_ports if device_target_matches(def_in, p)]
 
             elgato_ports = [p for p in alsa_ports if 'wave' in p.lower() or 'elgato' in p.lower()]
             usb_ports = [p for p in alsa_ports if 'usb' in p.lower() and p not in elgato_ports]
@@ -518,9 +535,10 @@ class MultiChannelPeakMonitor:
                                             if extra_val and extra_val not in ("chromium", "playback", "webrtc voiceengine"):
                                                 target_map[app_node]["keys"].add(extra_val)
 
-        # 2. Source Channels (universal matching for Elgato, generic USB/PCI, UCM, and explicitly assigned BlueZ mics)
+        # 2. Source Channels (universal matching for Elgato, generic USB/PCI, UCM, BlueZ, and external virtual sources)
         from wavecontroller.engine.graph.stream_resolver import (
             device_target_matches,
+            is_external_input_port,
             is_physical_input_port,
             normalize_device_target,
         )
@@ -538,16 +556,21 @@ class MultiChannelPeakMonitor:
                         if str(a).strip() and str(a).strip().lower() != "system capture"
                     ]
 
-                    candidate_ports = [
+                    physical_candidates = [
                         re.sub(r'^\d+\s+', '', p).strip()
                         for p in all_ports
                         if ":capture_" in p and is_physical_input_port(re.sub(r'^\d+\s+', '', p).strip())
                     ]
+                    external_candidates = [
+                        re.sub(r'^\d+\s+', '', p).strip()
+                        for p in all_ports
+                        if ":capture_" in p and is_external_input_port(re.sub(r'^\d+\s+', '', p).strip())
+                    ]
                     matched_ports = []
 
-                    # Priority 1: Explicit assigned device keys / names (works universally for any USB, PCI, or BlueZ mic)
+                    # Priority 1: Explicit assigned device keys / names (works universally for USB, PCI, BlueZ, and virtual sources like Easy Effects)
                     if assigned_devs:
-                        for clean_p in candidate_ports:
+                        for clean_p in external_candidates:
                             if any(device_target_matches(dev, clean_p) for dev in assigned_devs):
                                 matched_ports.append(clean_p)
 
@@ -558,18 +581,21 @@ class MultiChannelPeakMonitor:
                         or is_elgato_audio_hint(ch_id_low)
                         or (not assigned_devs and ch_id_low in ("mic", "elgato_wave_xlr", "microphone"))
                     ):
-                        for clean_p in candidate_ports:
+                        for clean_p in physical_candidates:
                             if is_elgato_audio_hint(clean_p):
                                 matched_ports.append(clean_p)
 
-                    # Priority 3: General token/name matching against channel ID or friendly name
+                    # Priority 3: General token/name matching against channel ID or friendly name (physical first, then virtual)
                     if not matched_ports:
-                        for clean_p in candidate_ports:
-                            p_low = clean_p.lower()
-                            if (len(ch_id_low) >= 3 and ch_id_low not in ("mic", "microphone", "input") and ch_id_low in p_low) or (
-                                len(ch_name_low) >= 3 and ch_name_low not in ("mic", "microphone", "input") and ch_name_low in p_low
-                            ):
-                                matched_ports.append(clean_p)
+                        for pool in (physical_candidates, external_candidates):
+                            for clean_p in pool:
+                                p_low = clean_p.lower()
+                                if (len(ch_id_low) >= 3 and ch_id_low not in ("mic", "microphone", "input") and ch_id_low in p_low) or (
+                                    len(ch_name_low) >= 3 and ch_name_low not in ("mic", "microphone", "input") and ch_name_low in p_low
+                                ):
+                                    matched_ports.append(clean_p)
+                            if matched_ports:
+                                break
 
                     matched_ports = _filter_mic_candidate_ports(matched_ports)
                     if matched_ports:

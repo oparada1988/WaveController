@@ -641,6 +641,19 @@ class UnifiedDeviceSettingsView(Gtk.Box):
             drv_row = Adw.ActionRow(title="Audio Subsystem &amp; Driver", subtitle=diag.get("driver_info", "BlueZ 5 / PipeWire SPA BlueZ5 Module"))
             grp_diag.add(drv_row)
 
+        elif cat == "virtual":
+            arch_row = Adw.ActionRow(title="Hardware Architecture", subtitle=GLib.markup_escape_text(str(diag.get("architecture", "Virtual PipeWire Audio Device"))))
+            grp_diag.add(arch_row)
+
+            node_row = Adw.ActionRow(title="PipeWire Node", subtitle=GLib.markup_escape_text(str(diag.get("node_name", self.device_key))))
+            grp_diag.add(node_row)
+
+            cls_row = Adw.ActionRow(title="Media Class", subtitle=GLib.markup_escape_text(str(diag.get("media_class", "Audio/Source/Virtual"))))
+            grp_diag.add(cls_row)
+
+            drv_row = Adw.ActionRow(title="Audio Subsystem &amp; Driver", subtitle=GLib.markup_escape_text(str(diag.get("driver_info", "PipeWire Virtual Audio Node"))))
+            grp_diag.add(drv_row)
+
         elif cat == "hdmi_dp":
             arch_row = Adw.ActionRow(title="Hardware Architecture", subtitle=diag.get("architecture", "HDMI / DisplayPort Digital Audio (GPU)"))
             grp_diag.add(arch_row)

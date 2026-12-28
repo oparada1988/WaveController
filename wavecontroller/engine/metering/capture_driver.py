@@ -69,11 +69,19 @@ def open_pw_record(node_name: str, target: str = None, channels: int = 2, is_sin
         f'--channels={channels}',
         '--latency=20ms'
     ]
-    is_target_sink = is_sink or bool(target and ('sink' in target.lower() or 'wavecontroller_submix_' in target.lower() or 'wavecontroller_channel_' in target.lower()))
-    is_target_phys_source = bool(target and target.lower().startswith(('alsa_input.', 'bluez_input.')))
+    target_low = str(target or "").lower()
+    is_target_sink = is_sink or bool(target and ('sink' in target_low or 'wavecontroller_submix_' in target_low or 'wavecontroller_channel_' in target_low))
+    is_target_source = bool(
+        target
+        and not is_target_sink
+        and (
+            target_low.startswith(('alsa_input.', 'bluez_input.'))
+            or (not target_low.startswith(('wavecontroller_', 'wave_')) and target_low.endswith(('_source', '.source')))
+        )
+    )
     if is_target_sink:
         cmd.extend(['-P', 'stream.capture.sink=true'])
-    if target and (is_target_sink or is_target_phys_source):
+    if target and (is_target_sink or is_target_source):
         cmd.extend(['--target', target])
     cmd.append('-')
     proc = None

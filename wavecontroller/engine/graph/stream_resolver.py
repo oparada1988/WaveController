@@ -12,6 +12,25 @@ from wavecontroller.utils.pipewire_utils import pw_list_ports
 
 PHYSICAL_OUTPUT_PREFIXES = ("alsa_output.", "bluez_output.")
 PHYSICAL_INPUT_PREFIXES = ("alsa_input.", "bluez_input.")
+_NON_EXTERNAL_NODE_PREFIXES = (
+    "wavecontroller_",
+    "output.wavecontroller_",
+    "input.wavecontroller_",
+    "wave_",
+    "output.wave_",
+    "input.wave_",
+    "bluez_output_internal.",
+    "bluez_input_internal.",
+    "bluez_capture_internal.",
+    "v4l2_",
+    "libcamera_",
+    "ee_soe_",
+    "ee_sie_",
+    "auto_null",
+    "dummy-driver",
+    "freewheel-driver",
+    "midi-bridge",
+)
 _BLUEZ_OUTPUT_NODE_RE = re.compile(
     r"^bluez_output\.([0-9a-f]{2}(?:[:_][0-9a-f]{2}){5})(?:\.(.+))?$",
     re.IGNORECASE,
@@ -69,6 +88,48 @@ def is_physical_input_port(port_or_node: str) -> bool:
     if not s or s.startswith("bluez_input_internal."):
         return False
     return s.startswith(PHYSICAL_INPUT_PREFIXES)
+
+
+def is_external_output_port(port_or_node: str) -> bool:
+    """
+    Returns True for public external output sinks — both physical hardware (ALSA/BlueZ)
+    and external virtual PipeWire sinks (e.g. Easy Effects Sink, JamesDSP, filter-chain sinks).
+    Strictly excludes WaveController nodes, internal loopbacks, and recording streams (`:input_*`).
+    """
+    s = str(port_or_node or "").strip()
+    if not s:
+        return False
+    if is_physical_output_port(s):
+        return True
+    s_low = s.lower()
+    node_low = s_low.rsplit(":", 1)[0] if ":" in s_low else s_low
+    if not node_low or "wavecontroller" in node_low or node_low.startswith(_NON_EXTERNAL_NODE_PREFIXES):
+        return False
+    if ":" in s_low:
+        return ":playback_" in s_low
+    return True
+
+
+def is_external_input_port(port_or_node: str) -> bool:
+    """
+    Returns True for public external input sources — both physical hardware (ALSA/BlueZ)
+    and external virtual PipeWire sources (e.g. Easy Effects Source, RNNoise virtual mics).
+    Strictly excludes WaveController nodes, sink monitors (`:monitor_*`), internal loopbacks, and cameras.
+    """
+    s = str(port_or_node or "").strip()
+    if not s:
+        return False
+    if is_physical_input_port(s):
+        return True
+    s_low = s.lower()
+    if ":monitor_" in s_low:
+        return False
+    node_low = s_low.rsplit(":", 1)[0] if ":" in s_low else s_low
+    if not node_low or "wavecontroller" in node_low or node_low.startswith(_NON_EXTERNAL_NODE_PREFIXES):
+        return False
+    if ":" in s_low:
+        return ":capture_" in s_low
+    return True
 
 
 def normalize_device_target(target_device: str) -> str:
@@ -175,7 +236,8 @@ def resolve_physical_device_ports(target_device: str, in_ports: list = None) -> 
     clean_in_ports = deduplicate_bluez_output_ports(clean_in_ports)
 
     clean_target = normalize_device_target(target_device)
-    if clean_target in ("default", "none") or "wavecontroller" in clean_target:
+    is_default_request = clean_target in ("default", "none") or "wavecontroller" in clean_target
+    if is_default_request:
         wave_ports = [
             p for p in clean_in_ports
             if ("wave" in p.lower() or "elgato" in p.lower())
@@ -217,5 +279,14 @@ def resolve_physical_device_ports(target_device: str, in_ports: list = None) -> 
 
         if matched:
             matched_ports.append(p)
+
+    # Explicit non-default virtual sink target (e.g. Easy Effects Sink, JamesDSP, filter-chain Audio/Sink).
+    # Default/fallback routing remains strictly physical ALSA/BlueZ hardware above.
+    if not matched_ports and not is_default_request and clean_target and clean_target != "default":
+        for p in clean_in_ports:
+            if ":playback_" not in p or is_physical_output_port(p) or not is_external_output_port(p):
+                continue
+            if device_target_matches(clean_target, p) or (dev_tokens and port_matches_tokens(p, dev_tokens)):
+                matched_ports.append(p)
 
     return classify_stereo_playback_ports(matched_ports)
