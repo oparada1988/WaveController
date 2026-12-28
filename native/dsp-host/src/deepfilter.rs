@@ -13,9 +13,7 @@ pub struct DeepFilterNet3Stage {
     df: DfTract,
     hop: usize,
     sample_rate: u32,
-    atten_lim_db: f32,
-    // Fixed-capacity circular FIFOs (zero heap allocations during RT audio processing)
-    in_buf: Vec<f32>,
+    // Fixed-capacity circular output FIFO + direct noisy_frame accumulation (0 RT allocs)
     in_len: usize,
     out_buf: Vec<f32>,
     out_read: usize,
@@ -56,8 +54,6 @@ impl DeepFilterNet3Stage {
             df,
             hop,
             sample_rate,
-            atten_lim_db,
-            in_buf: vec![0.0_f32; hop],
             in_len: 0,
             out_buf,
             out_read: 0,
@@ -103,13 +99,10 @@ impl DspStage for DeepFilterNet3Stage {
             // Microphone voice is mono-correlated; summing L+R preserves full dynamic range
             // while running 1 neural inference stream instead of 2 (50% CPU savings)
             let mono_in = 0.5 * (left[i] + right[i]);
-            self.in_buf[self.in_len] = mono_in;
+            self.noisy_frame[[0, self.in_len]] = mono_in;
             self.in_len += 1;
 
             if self.in_len == self.hop {
-                if let Some(slice) = self.noisy_frame.as_slice_mut() {
-                    slice.copy_from_slice(&self.in_buf[..self.hop]);
-                }
                 let ok = self
                     .df
                     .process(self.noisy_frame.view(), self.enh_frame.view_mut())
@@ -121,7 +114,7 @@ impl DspStage for DeepFilterNet3Stage {
                     }
                 } else {
                     for idx in 0..self.hop {
-                        let s = self.in_buf[idx];
+                        let s = self.noisy_frame[[0, idx]];
                         self.push_out(s);
                     }
                 }
@@ -143,15 +136,13 @@ impl DspStage for DeepFilterNet3Stage {
     }
 
     fn set_intensity(&mut self, intensity: f32) {
-        self.atten_lim_db = intensity_to_atten_db(intensity);
-        self.df.set_atten_lim(self.atten_lim_db);
+        self.df.set_atten_lim(intensity_to_atten_db(intensity));
     }
 
     fn set_param(&mut self, param: &str, value: f32) -> bool {
         let p = param.to_ascii_lowercase();
         if p.contains("atten") || p.contains("limit") {
-            self.atten_lim_db = value.clamp(0.0, 100.0);
-            self.df.set_atten_lim(self.atten_lim_db);
+            self.df.set_atten_lim(value.clamp(0.0, 100.0));
             true
         } else if p.contains("post_filter") || p.contains("beta") {
             self.df.set_pf_beta(value.clamp(0.0, 0.05));
@@ -162,7 +153,7 @@ impl DspStage for DeepFilterNet3Stage {
     }
 
     fn reset(&mut self) {
-        self.in_buf.fill(0.0);
+        self.noisy_frame.fill(0.0);
         self.in_len = 0;
         self.out_buf.fill(0.0);
         self.out_read = 0;

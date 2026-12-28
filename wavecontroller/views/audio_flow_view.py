@@ -697,12 +697,17 @@ class AudioFlowCanvas(Gtk.DrawingArea):
         self._selected_connection = None
         self.global_lock = False
 
-        # Animation state (60 FPS tick)
+        # Animation state (tick runs only while mapped)
         self._anim_phase = 0.0
         self._save_timer_id = None
+        self._tick_cb_id = None
+        self._grid_pattern_cache = (None, None)
 
         self.set_draw_func(self._draw)
-        self.add_tick_callback(self._on_tick)
+        self.connect("map", lambda _w: self._start_tick())
+        self.connect("unmap", lambda _w: self._stop_tick())
+        if self.get_mapped():
+            self._start_tick()
 
         # Event controllers
         click_ctrl = Gtk.GestureClick.new()
@@ -743,21 +748,31 @@ class AudioFlowCanvas(Gtk.DrawingArea):
         self.update_port_fanout()
         self.queue_draw()
 
+    def _start_tick(self):
+        if self._tick_cb_id is None:
+            self._tick_cb_id = self.add_tick_callback(self._on_tick)
+
+    def _stop_tick(self):
+        if self._tick_cb_id is not None:
+            self.remove_tick_callback(self._tick_cb_id)
+            self._tick_cb_id = None
+
     # ── Animation Loop ──────────────────────────────────────────────────
 
     def _on_tick(self, widget, frame_clock):
         # Visibility Guard: Drop background render cycles when hidden / minimized / in other tabs
         if not self.get_mapped():
-            return True
+            self._tick_cb_id = None
+            return False
 
         anim_needed = False
 
-        # 1. Active connection interactions or flowing audio pulses
+        # 1. Active connection interactions or flowing audio pulses (never spin at 60-240 FPS in silence just for selection!)
         if getattr(self, "_connecting_active", False) or getattr(self, "_panning", False) or getattr(self, "_drag_node", None) is not None:
             anim_needed = True
         else:
             for c in self.connections:
-                if c.highlighted or self._get_connection_audio_peak(c) > 0.005:
+                if self._get_connection_audio_peak(c) > 0.005:
                     anim_needed = True
                     break
 
@@ -939,22 +954,31 @@ class AudioFlowCanvas(Gtk.DrawingArea):
         cr.set_source_rgb(*CLR_CANVAS)
         cr.paint()
 
-        # Grid dots
-        cr.save()
-        cr.set_source_rgba(*CLR_GRID_DOT)
+        # Grid dots (1 cached EXTEND_REPEAT tile paint instead of ~2,600 Python->Cairo rectangle calls/frame)
         spacing = GRID_SPACING * self.zoom
         if spacing > 5:
-            start_x = -self.pan_x % spacing
-            start_y = -self.pan_y % spacing
-            x = start_x
-            while x < width:
-                y = start_y
-                while y < height:
-                    cr.rectangle(x - GRID_DOT_SIZE/2, y - GRID_DOT_SIZE/2, GRID_DOT_SIZE, GRID_DOT_SIZE)
-                    y += spacing
-                x += spacing
-            cr.fill()
-        cr.restore()
+            tile_size = max(6, int(round(spacing)))
+            cached_sz, cached_pat = getattr(self, "_grid_pattern_cache", (None, None))
+            if cached_sz != tile_size or cached_pat is None:
+                tile = cairo.ImageSurface(cairo.FORMAT_ARGB32, tile_size, tile_size)
+                tcr = cairo.Context(tile)
+                tcr.set_source_rgba(*CLR_GRID_DOT)
+                half = GRID_DOT_SIZE / 2.0
+                tcr.rectangle(0.0, 0.0, GRID_DOT_SIZE, GRID_DOT_SIZE)
+                tcr.fill()
+                pat = cairo.SurfacePattern(tile)
+                pat.set_extend(cairo.EXTEND_REPEAT)
+                self._grid_pattern_cache = (tile_size, pat)
+                cached_pat = pat
+            cr.save()
+            ox = (-self.pan_x % tile_size) - (GRID_DOT_SIZE / 2.0)
+            oy = (-self.pan_y % tile_size) - (GRID_DOT_SIZE / 2.0)
+            m = cairo.Matrix()
+            m.translate(-ox, -oy)
+            cached_pat.set_matrix(m)
+            cr.set_source(cached_pat)
+            cr.paint()
+            cr.restore()
 
         # Canvas transform
         cr.save()
@@ -1732,6 +1756,7 @@ class AudioFlowCanvas(Gtk.DrawingArea):
         popover.set_parent(self)
         popover.set_has_arrow(True)
         popover.add_css_class("wave-popover")
+        popover.connect("closed", lambda p: p.unparent())
 
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
         box.set_margin_top(6)
@@ -1804,9 +1829,9 @@ class AudioFlowCanvas(Gtk.DrawingArea):
                 mix_id = node.node_id.replace("mix_", "")
                 if hasattr(self.view, "mixer_view") and self.view.mixer_view and mix_id in self.view.mixer_view.mix_headers:
                     header = self.view.mixer_view.mix_headers[mix_id]
-                    if hasattr(header, "gear_btn") and header.gear_btn.get_popover():
+                    if hasattr(header, "edit_btn") and header.edit_btn.get_popover():
                         def open_mix_settings():
-                            header.gear_btn.get_popover().popup()
+                            header.edit_btn.get_popover().popup()
                         box.append(make_menu_btn("preferences-system-symbolic", f"Edit Settings for '{node.label}'…", open_mix_settings))
 
                 is_system_default = self.view.pipewire_mgr.is_mix_system_default(mix_id) if hasattr(self.view, "pipewire_mgr") and self.view.pipewire_mgr else False
@@ -1925,10 +1950,10 @@ class AudioFlowCanvas(Gtk.DrawingArea):
         return False
 
     def flush_save(self):
-        if self._save_timer_id:
+        if self._save_timer_id is not None:
             GLib.source_remove(self._save_timer_id)
             self._save_timer_id = None
-        save_positions(self.nodes, self.connections, self.line_style, self.cable_gap)
+            save_positions(self.nodes, self.connections, self.line_style, self.cable_gap)
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -1959,6 +1984,7 @@ class AudioFlowView(Gtk.Box):
         # FX Sidebar Slide-over Inspector
         self.fx_sidebar = FXSidebar(
             self.pipewire_mgr,
+            hardware_mgr=self.hardware_mgr,
             on_closed=self._hide_fx_sidebar,
             on_fx_changed=self._on_fx_sidebar_changed,
         )
@@ -2337,8 +2363,9 @@ class AudioFlowView(Gtk.Box):
 
             # Hardware Headphone / Output Volume (if physical output)
             if not is_virtual and self.hardware_mgr:
-                hp_vol = self.hardware_mgr.get_headphone_volume() if hasattr(self.hardware_mgr, "get_headphone_volume") else 65
-                hp_muted = self.hardware_mgr.get_headphone_mute() if hasattr(self.hardware_mgr, "get_headphone_mute") else False
+                dev_target = getattr(node, "device_key", None) or None
+                hp_vol = self.hardware_mgr.get_output_volume(dev_target) if hasattr(self.hardware_mgr, "get_output_volume") else 65
+                hp_muted = self.hardware_mgr.get_output_mute(dev_target, cached=True) if hasattr(self.hardware_mgr, "get_output_mute") else False
 
                 out_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
                 mute_btn = Gtk.Button.new_from_icon_name("audio-volume-muted-symbolic" if hp_muted else "audio-volume-high-symbolic")
@@ -2351,14 +2378,14 @@ class AudioFlowView(Gtk.Box):
                 scale.set_size_request(80, -1)
                 scale.set_draw_value(False)
 
-                def on_hp_mute(b):
-                    if hasattr(self.hardware_mgr, "toggle_headphone_mute"):
-                        new_m = self.hardware_mgr.toggle_headphone_mute()
+                def on_hp_mute(b, tgt=dev_target):
+                    if hasattr(self.hardware_mgr, "toggle_output_mute"):
+                        new_m = self.hardware_mgr.toggle_output_mute(tgt)
                         mute_btn.set_icon_name("audio-volume-muted-symbolic" if new_m else "audio-volume-high-symbolic")
 
-                def on_hp_vol(sc):
-                    if hasattr(self.hardware_mgr, "set_headphone_volume"):
-                        self.hardware_mgr.set_headphone_volume(int(sc.get_value()))
+                def on_hp_vol(sc, tgt=dev_target):
+                    if hasattr(self.hardware_mgr, "set_output_volume"):
+                        self.hardware_mgr.set_output_volume(tgt, int(sc.get_value()), transient=True)
 
                 mute_btn.connect("clicked", on_hp_mute)
                 scale.connect("value-changed", on_hp_vol)

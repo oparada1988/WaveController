@@ -57,10 +57,6 @@ class ChannelFXChain:
                 return True
             return self._process is not None and self._process.poll() is None
 
-    @property
-    def using_native_host(self) -> bool:
-        return self._using_native and self._native.is_running
-
     def get_telemetry(self, refresh: bool = False) -> Dict[str, Any]:
         """Returns live latency, per-stage status, and quarantine telemetry for this channel."""
         with self._lock:
@@ -281,8 +277,7 @@ class ChannelFXChain:
                 self._process = subprocess.Popen(
                     cmd,
                     stdout=subprocess.DEVNULL,
-                    stderr=subprocess.PIPE,
-                    text=True,
+                    stderr=subprocess.DEVNULL,
                     preexec_fn=os.setsid if hasattr(os, "setsid") else None
                 )
             except Exception as e:
@@ -293,13 +288,7 @@ class ChannelFXChain:
             expected = (self.input_prefix, self.output_prefix)
             for _ in range(20):
                 if self._process.poll() is not None:
-                    detail = ""
-                    if self._process.stderr:
-                        try:
-                            detail = self._process.stderr.read().strip()
-                        except Exception:
-                            pass
-                    log.error(f"PipeWire FX process exited for '{self.channel_id}': {detail}")
+                    log.error(f"PipeWire FX process exited for '{self.channel_id}' (rc={self._process.returncode})")
                     self._process = None
                     return False
                 try:
@@ -374,6 +363,9 @@ class ChannelFXChain:
 
         plugins = []
         active_ids = {pid for pid, act in enabled.items() if act}
+        if not active_ids:
+            return []
+        bundle_counts = FXChainManager.get_bundle_plugin_counts(plugin_scanner.get_all_plugins())
         for plugin_id, active in enabled.items():
             if not active:
                 continue
@@ -381,7 +373,10 @@ class ChannelFXChain:
             if not plugin or not FXChainManager.is_plugin_hostable(plugin):
                 continue
             if not FXChainManager.is_plugin_globally_enabled(
-                plugin, globally_enabled=globally_enabled, active_channel_ids=active_ids
+                plugin,
+                globally_enabled=globally_enabled,
+                bundle_counts=bundle_counts,
+                active_channel_ids=active_ids,
             ):
                 continue
             intensity = self._normalize_intensity(intensity_map.get(plugin_id, 50))
@@ -1086,11 +1081,18 @@ class FXChainManager:
         external_active = isinstance(external_plugins, dict) and any(
             v and globally_ext.get(k, True) for k, v in external_plugins.items()
         )
+        dsp_defaults = (
+            ("dsp_highpass", True),
+            ("dsp_noise_suppression", True),
+            ("dsp_noise_gate", False),
+            ("dsp_equalizer", True),
+            ("dsp_compressor", True),
+            ("dsp_deesser", False),
+            ("dsp_limiter", True),
+        )
         return external_active or any(
-            ch_fx.get(k, False) and config_manager.get(k, True) for k in (
-                "dsp_highpass", "dsp_noise_suppression", "dsp_noise_gate",
-                "dsp_equalizer", "dsp_compressor", "dsp_deesser", "dsp_limiter"
-            )
+            ch_fx.get(k, False) and config_manager.get(k, default_on)
+            for k, default_on in dsp_defaults
         )
 
     def ensure_fx_node(self, channel_id: str) -> bool:

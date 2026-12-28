@@ -34,14 +34,41 @@ from wavecontroller.app import WaveControllerApp
 def main():
     setup_logging()
     logger = get_logger("Main")
+
+    # Verify PyGObject Cairo foreign struct bindings (required for GTK4 DrawingArea VU meters & Audio Flow)
+    try:
+        gi.require_foreign("cairo")
+    except ImportError as exc:
+        logger.error(
+            "Missing PyGObject Cairo bindings (%s). VU meters, sliders, and Audio Flow cannot render. "
+            "Install 'python3-gi-cairo' (Ubuntu/Debian), 'python3-gobject' (Fedora), or 'python-gobject' + 'python-cairo' (Arch).",
+            exc,
+        )
     
     is_daemon = False
+    fake_version = None
     clean_argv = [sys.argv[0]]
-    for arg in sys.argv[1:]:
+    raw_args = sys.argv[1:]
+    idx = 0
+    while idx < len(raw_args):
+        arg = raw_args[idx]
         if arg in ("--daemon", "--service", "-d"):
             is_daemon = True
+            clean_argv.append(arg)
+        elif arg == "--fake-version" and (idx + 1) < len(raw_args):
+            fake_version = raw_args[idx + 1].strip()
+            clean_argv.extend([arg, fake_version])
+            idx += 1
+        elif arg.startswith("--fake-version="):
+            fake_version = arg.split("=", 1)[1].strip()
+            clean_argv.append(arg)
         else:
             clean_argv.append(arg)
+        idx += 1
+
+    if fake_version:
+        os.environ["WAVECONTROLLER_FAKE_VERSION"] = fake_version
+        logger.info("Using --fake-version=%s for live updater verification.", fake_version)
 
     if is_daemon:
         logger.info("Starting WaveController Background Daemon...")

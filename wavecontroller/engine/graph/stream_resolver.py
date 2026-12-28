@@ -10,12 +10,102 @@ import re
 from wavecontroller.engine.graph.process_classifier import get_match_tokens, port_matches_tokens
 from wavecontroller.utils.pipewire_utils import pw_list_ports
 
+PHYSICAL_OUTPUT_PREFIXES = ("alsa_output.", "bluez_output.")
+PHYSICAL_INPUT_PREFIXES = ("alsa_input.", "bluez_input.")
+_BLUEZ_OUTPUT_NODE_RE = re.compile(
+    r"^bluez_output\.([0-9a-f]{2}(?:[:_][0-9a-f]{2}){5})(?:\.(.+))?$",
+    re.IGNORECASE,
+)
+
+
+def is_physical_output_port(port_or_node: str) -> bool:
+    """Returns True for public physical playback nodes/ports (ALSA and BlueZ), excluding internal loopbacks."""
+    s = str(port_or_node or "").strip()
+    if not s or s.startswith("bluez_output_internal."):
+        return False
+    return s.startswith(PHYSICAL_OUTPUT_PREFIXES)
+
+
+def deduplicate_bluez_output_ports(ports: list) -> list:
+    """
+    PipeWire 1.4+ / WirePlumber smart-loopback exposes TWO `bluez_output.*` nodes per headset:
+      1. `bluez_output.XX:XX:XX:XX:XX:XX` (colon-separated, public `Audio/Sink` smart-loopback)
+      2. `bluez_output.XX_XX_XX_XX_XX_XX.1` (underscore + `.N`, `Audio/Sink/Internal` target)
+    When both exist for the same MAC, return ONLY the public colon-separated smart-loopback ports
+    to guarantee strict 1:1 routing with zero duplicate signal summing.
+    Legacy PipeWire setups that only expose `.a2dp-sink` / `.1` continue to work untouched.
+    """
+    if not ports:
+        return []
+
+    public_macs = set()
+    parsed = []
+    for p in ports:
+        node = p.rsplit(":", 1)[0] if ":" in p else p
+        m = _BLUEZ_OUTPUT_NODE_RE.match(node)
+        if m:
+            mac_raw = m.group(1)
+            suffix = m.group(2)
+            mac_canon = mac_raw.lower().replace(":", "_")
+            is_public_loopback = (":" in mac_raw) and not suffix
+            if is_public_loopback:
+                public_macs.add(mac_canon)
+            parsed.append((p, mac_canon, is_public_loopback))
+        else:
+            parsed.append((p, None, True))
+
+    if not public_macs:
+        return list(ports)
+
+    return [
+        p for (p, mac_canon, is_public_loopback) in parsed
+        if mac_canon is None or mac_canon not in public_macs or is_public_loopback
+    ]
+
+
+def is_physical_input_port(port_or_node: str) -> bool:
+    """Returns True for public physical capture nodes/ports (ALSA and BlueZ), excluding internal loopbacks."""
+    s = str(port_or_node or "").strip()
+    if not s or s.startswith("bluez_input_internal."):
+        return False
+    return s.startswith(PHYSICAL_INPUT_PREFIXES)
+
+
+def normalize_device_target(target_device: str) -> str:
+    """Strips ALSA/BlueZ card, sink, and source prefixes from a device identifier."""
+    s = str(target_device or "").strip().lower()
+    for prefix in (
+        "alsa_card.",
+        "alsa_output.",
+        "alsa_input.",
+        "bluez_card.",
+        "bluez_output.",
+        "bluez_input.",
+    ):
+        if s.startswith(prefix):
+            s = s[len(prefix):]
+            break
+    return s.strip()
+
+
+def device_target_matches(target_device: str, candidate: str) -> bool:
+    """Case- and MAC-separator-insensitive target matcher (handles BlueZ '_' vs ':' addresses)."""
+    clean_t = normalize_device_target(target_device)
+    if not clean_t or clean_t in ("default", "none"):
+        return False
+    cand_low = str(candidate or "").strip().lower()
+    if clean_t in cand_low:
+        return True
+    return clean_t.replace(":", "_") in cand_low.replace(":", "_")
+
+
 def classify_stereo_playback_ports(ports: list) -> tuple:
     """
     Classifies a list of physical playback ports into `(desired_fl, desired_fr)` sets.
     Supports standard stereo (`playback_FL`/`playback_FR`, `_L`/`_R`),
     Pro Audio / multi-channel AUX (`playback_AUX0`/`playback_AUX1` or 1-indexed `AUX1`/`AUX2`),
-    and numeric playback indices (`playback_0`/`playback_1` or `playback_1`/`playback_2`).
+    numeric playback indices (`playback_0`/`playback_1` or `playback_1`/`playback_2`),
+    and mono-only physical outputs (`playback_MONO`).
     """
     desired_fl = set()
     desired_fr = set()
@@ -23,15 +113,17 @@ def classify_stereo_playback_ports(ports: list) -> tuple:
         return desired_fl, desired_fr
 
     # Detect 0-indexed vs 1-indexed numbering per node prefix so multi-device lists stay accurate
+    # Use rsplit(":", 1) so colon-containing Bluetooth MAC node names (bluez_output.00:A4:...) stay intact.
     by_node: dict[str, list[str]] = {}
     for p in ports:
-        node_key = p.split(":")[0] if ":" in p else ""
+        node_key = p.rsplit(":", 1)[0] if ":" in p else ""
         by_node.setdefault(node_key, []).append(p)
 
     for node_ports in by_node.values():
-        suffixes = [p.split(":")[-1].lower() if ":" in p else p.lower() for p in node_ports]
+        suffixes = [p.rsplit(":", 1)[-1].lower() if ":" in p else p.lower() for p in node_ports]
         has_aux0 = any(s.endswith("_aux0") or s == "aux0" for s in suffixes)
         has_zero_num = any(s == "playback_0" or s.endswith("_0") for s in suffixes)
+        mono_ports = []
 
         for p, suffix in zip(node_ports, suffixes):
             if "_fl" in suffix or suffix.endswith("_l"):
@@ -55,14 +147,22 @@ def classify_stereo_playback_ports(ports: list) -> tuple:
                 desired_fl.add(p)
             elif not has_zero_num and suffix.endswith("_2"):
                 desired_fr.add(p)
+            elif suffix == "playback_mono" or suffix.endswith("_mono"):
+                mono_ports.append(p)
+
+        if mono_ports and not desired_fl and not desired_fr:
+            for p in mono_ports:
+                desired_fl.add(p)
+                desired_fr.add(p)
 
     return desired_fl, desired_fr
 
 
 def resolve_physical_device_ports(target_device: str, in_ports: list = None) -> tuple:
     """
-    Resolves human-readable device names (e.g. 'Elgato Wave XLR Analog Stereo')
-    or ALSA device strings to their corresponding physical playback ports.
+    Resolves human-readable device names (e.g. 'Elgato Wave XLR Analog Stereo'),
+    ALSA device strings, or Bluetooth card IDs (e.g. 'bluez_card.00_A4_1C_17_2D_6B')
+    to their corresponding physical playback ports.
     Returns (desired_fl_set, desired_fr_set).
     """
     if in_ports is None:
@@ -72,15 +172,25 @@ def resolve_physical_device_ports(target_device: str, in_ports: list = None) -> 
     if not target_device or target_device == "none":
         return set(), set()
 
-    clean_target = str(target_device).replace("alsa_card.", "").replace("alsa_output.", "").replace("alsa_input.", "").strip().lower()
+    clean_in_ports = deduplicate_bluez_output_ports(clean_in_ports)
+
+    clean_target = normalize_device_target(target_device)
     if clean_target in ("default", "none") or "wavecontroller" in clean_target:
-        wave_ports = [p for p in clean_in_ports if ("wave" in p.lower() or "elgato" in p.lower()) and ":playback_" in p and p.startswith("alsa_output.")]
+        wave_ports = [
+            p for p in clean_in_ports
+            if ("wave" in p.lower() or "elgato" in p.lower())
+            and ":playback_" in p
+            and is_physical_output_port(p)
+        ]
         if wave_ports:
-            clean_target = wave_ports[0].split(":")[0].replace("alsa_output.", "").strip().lower()
+            clean_target = normalize_device_target(wave_ports[0].rsplit(":", 1)[0])
         else:
-            first_alsa = [p.split(":")[0] for p in clean_in_ports if p.startswith("alsa_output.") and ":playback_" in p]
-            if first_alsa:
-                clean_target = first_alsa[0].replace("alsa_output.", "").strip().lower()
+            first_phys = [
+                p.rsplit(":", 1)[0] for p in clean_in_ports
+                if is_physical_output_port(p) and ":playback_" in p
+            ]
+            if first_phys:
+                clean_target = normalize_device_target(first_phys[0])
 
     dev_tokens = get_match_tokens(clean_target) if clean_target else set()
 
@@ -88,19 +198,21 @@ def resolve_physical_device_ports(target_device: str, in_ports: list = None) -> 
     for p in clean_in_ports:
         if p.startswith("WaveController_") or p.startswith("output.WaveController_") or p.startswith("input.WaveController_"):
             continue
-        if ":playback_" not in p or not p.startswith("alsa_output."):
+        if ":playback_" not in p or not is_physical_output_port(p):
             continue
 
-        p_low = p.lower()
         matched = False
         if clean_target and clean_target != "default":
-            if clean_target in p_low:
+            if device_target_matches(clean_target, p):
                 matched = True
             elif dev_tokens and port_matches_tokens(p, dev_tokens):
                 matched = True
         elif clean_target == "default":
-            first_alsa = [p_clean.split(":")[0] for p_clean in clean_in_ports if p_clean.startswith("alsa_output.") and ":playback_" in p_clean]
-            if first_alsa and p.startswith(f"{first_alsa[0]}:"):
+            first_phys = [
+                p_clean.rsplit(":", 1)[0] for p_clean in clean_in_ports
+                if is_physical_output_port(p_clean) and ":playback_" in p_clean
+            ]
+            if first_phys and p.startswith(f"{first_phys[0]}:"):
                 matched = True
 
         if matched:

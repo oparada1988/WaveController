@@ -118,9 +118,12 @@ check_dependencies() {
             missing_bins+=("python3>=3.10")
         fi
 
-        # Check Python GI, Gtk 4.0, Adw 1, and Pillow
+        # Check Python GI, Gtk 4.0, Adw 1, PyGObject Cairo foreign bindings, and Pillow
         if ! python3 -c "import gi; gi.require_version('Gtk', '4.0'); gi.require_version('Adw', '1'); from gi.repository import Gtk, Adw, GLib, Gio" &>/dev/null; then
             missing_py+=("PyGObject / GTK4 / Libadwaita (gi, Gtk 4.0, Adw 1)")
+        fi
+        if ! python3 -c "import cairo, gi; gi.require_foreign('cairo')" &>/dev/null; then
+            missing_py+=("PyGObject Cairo bindings (python3-gi-cairo / pycairo)")
         fi
         if ! python3 -c "import PIL" &>/dev/null; then
             missing_py+=("Pillow (PIL)")
@@ -268,9 +271,18 @@ install_core_files() {
             "${REPO_DIR}/wavecontroller" \
             "${REPO_DIR}/assets" \
             "${REPO_DIR}/data" \
+            "${REPO_DIR}/scripts" \
             "${INSTALL_DIR}/"
         if [ -f "${REPO_DIR}/version" ]; then
             cp "${REPO_DIR}/version" "${INSTALL_DIR}/version"
+        fi
+        if [ -f "${REPO_DIR}/repo" ]; then
+            cp "${REPO_DIR}/repo" "${INSTALL_DIR}/repo"
+        else
+            printf 'oparada1988/WaveController\n' > "${INSTALL_DIR}/repo"
+        fi
+        if [ -f "${REPO_DIR}/updater.sh" ]; then
+            install -m 0755 "${REPO_DIR}/updater.sh" "${INSTALL_DIR}/updater.sh"
         fi
 
         # Install bundled core audio DSP plugins to ~/.ladspa
@@ -325,37 +337,81 @@ install_core_files() {
             fi
         fi
 
-        # Fallback: download SHA256-verified prebuilt x86_64 native sidecars from GitHub Releases
-        if { [ "${need_prebuilt_pw}" = true ] || [ "${need_prebuilt_dsp}" = true ]; } && [ "$(uname -m)" = "x86_64" ] && command -v curl &>/dev/null && command -v tar &>/dev/null; then
-            echo -e "${BLUE}Rust/libpipewire-0.3-dev not detected; attempting to download prebuilt native sidecars...${NC}"
+        # Fallback: download SHA256-verified & ldd-checked prebuilt native sidecars (x86_64 & aarch64)
+        local host_arch=""
+        case "$(uname -m)" in
+            x86_64|amd64) host_arch="x86_64" ;;
+            aarch64|arm64) host_arch="aarch64" ;;
+            *) host_arch="" ;;
+        esac
+        local host_libc="gnu"
+        if [ -n "${host_arch}" ]; then
+            local ldd_ver_out=""
+            ldd_ver_out="$(LC_ALL=C ldd --version 2>&1 || true)"
+            if printf '%s\n' "${ldd_ver_out}" | grep -qi "musl"; then
+                host_libc="musl"
+            fi
+        fi
+
+        if { [ "${need_prebuilt_pw}" = true ] || [ "${need_prebuilt_dsp}" = true ]; } && [ -n "${host_arch}" ] && command -v curl &>/dev/null && command -v tar &>/dev/null; then
+            echo -e "${BLUE}Rust/libpipewire-0.3-dev not detected; attempting to download prebuilt native sidecars (${host_arch}-${host_libc})...${NC}"
             local prebuilt_tmp=""
             prebuilt_tmp="$(mktemp -d)"
-            local bundle_url="https://github.com/oparada1988/WaveController/releases/latest/download/wavecontroller-native-linux-x86_64.tar.gz"
-            local sha_url="${bundle_url}.sha256"
-            if curl -fsSL --max-time 60 -o "${prebuilt_tmp}/native.tar.gz" "${bundle_url}" 2>/dev/null \
-                && curl -fsSL --max-time 20 -o "${prebuilt_tmp}/native.tar.gz.sha256" "${sha_url}" 2>/dev/null; then
-                local expected_sha=""
-                local actual_sha=""
-                expected_sha="$(awk '{print tolower($1)}' "${prebuilt_tmp}/native.tar.gz.sha256" 2>/dev/null || true)"
-                actual_sha="$(sha256sum "${prebuilt_tmp}/native.tar.gz" | awk '{print tolower($1)}' 2>/dev/null || true)"
-                if [ -n "${expected_sha}" ] && [ "${expected_sha}" = "${actual_sha}" ]; then
-                    if tar -xzf "${prebuilt_tmp}/native.tar.gz" -C "${prebuilt_tmp}" 2>/dev/null; then
-                        mkdir -p "${INSTALL_DIR}/bin"
-                        if [ "${need_prebuilt_pw}" = true ] && [ -f "${prebuilt_tmp}/wavecontroller-pw-control" ]; then
-                            install -m 0755 "${prebuilt_tmp}/wavecontroller-pw-control" "${INSTALL_DIR}/bin/wavecontroller-pw-control"
-                            need_prebuilt_pw=false
-                            echo -e "${GREEN}[OK] Downloaded prebuilt wavecontroller-pw-control.${NC}"
-                        fi
-                        if [ "${need_prebuilt_dsp}" = true ] && [ -f "${prebuilt_tmp}/wavecontroller-dsp-host" ]; then
-                            install -m 0755 "${prebuilt_tmp}/wavecontroller-dsp-host" "${INSTALL_DIR}/bin/wavecontroller-dsp-host"
-                            need_prebuilt_dsp=false
-                            echo -e "${GREEN}[OK] Downloaded prebuilt wavecontroller-dsp-host.${NC}"
-                        fi
-                    fi
-                else
-                    echo -e "${YELLOW}[WARN] Prebuilt native sidecar checksum mismatch; skipping download.${NC}"
-                fi
+            local bundle_candidates=(
+                "https://raw.githubusercontent.com/oparada1988/WaveController/refs/heads/dist/wavecontroller-native-${host_arch}-${host_libc}.tar.gz"
+            )
+            if [ "${host_arch}-${host_libc}" = "x86_64-gnu" ]; then
+                bundle_candidates+=(
+                    "https://github.com/oparada1988/WaveController/releases/latest/download/wavecontroller-native-linux-x86_64.tar.gz"
+                )
             fi
+            for bundle_url in "${bundle_candidates[@]}"; do
+                local sha_url="${bundle_url}.sha256"
+                rm -f "${prebuilt_tmp}/native.tar.gz" "${prebuilt_tmp}/native.tar.gz.sha256"
+                rm -rf "${prebuilt_tmp}/ext"
+                if curl -fsSL --max-time 60 -H "Cache-Control: no-cache" -o "${prebuilt_tmp}/native.tar.gz" "${bundle_url}" 2>/dev/null \
+                    && curl -fsSL --max-time 20 -H "Cache-Control: no-cache" -o "${prebuilt_tmp}/native.tar.gz.sha256" "${sha_url}" 2>/dev/null; then
+                    local expected_sha=""
+                    local actual_sha=""
+                    expected_sha="$(awk '{print tolower($1)}' "${prebuilt_tmp}/native.tar.gz.sha256" 2>/dev/null || true)"
+                    actual_sha="$(sha256sum "${prebuilt_tmp}/native.tar.gz" | awk '{print tolower($1)}' 2>/dev/null || true)"
+                    if [ -n "${expected_sha}" ] && [ "${expected_sha}" = "${actual_sha}" ]; then
+                        mkdir -p "${prebuilt_tmp}/ext"
+                        if tar -xzf "${prebuilt_tmp}/native.tar.gz" -C "${prebuilt_tmp}/ext" 2>/dev/null; then
+                            mkdir -p "${INSTALL_DIR}/bin"
+                            if [ "${need_prebuilt_pw}" = true ] && [ -f "${prebuilt_tmp}/ext/wavecontroller-pw-control" ]; then
+                                chmod +x "${prebuilt_tmp}/ext/wavecontroller-pw-control"
+                                local ldd_pw=""
+                                if ldd_pw="$(LC_ALL=C ldd -r "${prebuilt_tmp}/ext/wavecontroller-pw-control" 2>&1)" \
+                                    && ! printf '%s\n' "${ldd_pw}" | grep -Eqi "not found|undefined symbol|not a dynamic executable"; then
+                                    install -m 0755 "${prebuilt_tmp}/ext/wavecontroller-pw-control" "${INSTALL_DIR}/bin/wavecontroller-pw-control"
+                                    need_prebuilt_pw=false
+                                    echo -e "${GREEN}[OK] Downloaded & verified prebuilt wavecontroller-pw-control.${NC}"
+                                else
+                                    echo -e "${YELLOW}[WARN] Prebuilt wavecontroller-pw-control incompatible with host libraries; skipping.${NC}"
+                                fi
+                            fi
+                            if [ "${need_prebuilt_dsp}" = true ] && [ -f "${prebuilt_tmp}/ext/wavecontroller-dsp-host" ]; then
+                                chmod +x "${prebuilt_tmp}/ext/wavecontroller-dsp-host"
+                                local ldd_dsp=""
+                                if ldd_dsp="$(LC_ALL=C ldd -r "${prebuilt_tmp}/ext/wavecontroller-dsp-host" 2>&1)" \
+                                    && ! printf '%s\n' "${ldd_dsp}" | grep -Eqi "not found|undefined symbol|not a dynamic executable"; then
+                                    install -m 0755 "${prebuilt_tmp}/ext/wavecontroller-dsp-host" "${INSTALL_DIR}/bin/wavecontroller-dsp-host"
+                                    need_prebuilt_dsp=false
+                                    echo -e "${GREEN}[OK] Downloaded & verified prebuilt wavecontroller-dsp-host.${NC}"
+                                else
+                                    echo -e "${YELLOW}[WARN] Prebuilt wavecontroller-dsp-host incompatible with host libraries; skipping.${NC}"
+                                fi
+                            fi
+                            if [ "${need_prebuilt_pw}" = false ] && [ "${need_prebuilt_dsp}" = false ]; then
+                                break
+                            fi
+                        fi
+                    else
+                        echo -e "${YELLOW}[WARN] Prebuilt native sidecar checksum mismatch; skipping download.${NC}"
+                    fi
+                fi
+            done
             rm -rf "${prebuilt_tmp}"
         fi
 

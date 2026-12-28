@@ -59,6 +59,8 @@ class EffectsView(Gtk.Box):
         self._duck_target_mx_rows = []
         self._duck_trigger_ids = []
         self._duck_meter_timer_id = None
+        self._duck_save_debounce_id = None
+        self._last_duck_pill_state = None
 
         # Title & Header
         title_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
@@ -81,10 +83,7 @@ class EffectsView(Gtk.Box):
                 title="Native DSP host (wavecontroller-dsp-host) not installed — using legacy PipeWire Filter-Chain (LV2 + RNNoise only)."
             )
             fallback_banner.set_revealed(True)
-            self._dsp_fallback_banner = fallback_banner
             self.append(fallback_banner)
-        else:
-            self._dsp_fallback_banner = None
 
         grp_fx = Adw.PreferencesGroup(
             title="Microphone DSP Chain (Native RT Host)" if native_avail else "Microphone DSP Chain (Legacy PipeWire Filter-Chain)",
@@ -545,15 +544,17 @@ class EffectsView(Gtk.Box):
                 sub += f" ({os.path.basename(p.path)})"
 
             eff_states = states if current_states is None else current_states
+            title_markup = GLib.markup_escape_text(p.name)
+            sub_markup = GLib.markup_escape_text(sub)
             if _is_hostable_external_plugin(p):
-                row = Adw.SwitchRow(title=p.name, subtitle=sub)
+                row = Adw.SwitchRow(title=title_markup, subtitle=sub_markup)
                 is_on = fx_manager.is_plugin_globally_enabled(
                     p, globally_enabled=eff_states, bundle_counts=bundle_counts, active_channel_ids=active_ch_ids
                 )
                 row.set_active(is_on)
                 row.connect("notify::active", self._on_external_plugin_enabled_toggled, p.id, on_after_toggle)
             else:
-                row = Adw.ActionRow(title=p.name, subtitle=sub)
+                row = Adw.ActionRow(title=title_markup, subtitle=sub_markup)
 
             badge_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
             badge_box.set_valign(Gtk.Align.CENTER)
@@ -763,13 +764,26 @@ class EffectsView(Gtk.Box):
             return self.ducking_engine.get_config()
         return normalize_ducking_config(config_manager.get("audio_ducking", DEFAULT_DUCKING_CONFIG))
 
-    def _update_ducking_cfg(self, partial: dict):
+    def _update_ducking_cfg(self, partial: dict, debounce_save: bool = False):
         if self.ducking_engine and hasattr(self.ducking_engine, "update_config"):
-            self.ducking_engine.update_config(partial, save=True)
+            if debounce_save:
+                self.ducking_engine.update_config(partial, save=False)
+                if self._duck_save_debounce_id is not None:
+                    GLib.source_remove(self._duck_save_debounce_id)
+
+                def _commit_save():
+                    self._duck_save_debounce_id = None
+                    if self.ducking_engine and hasattr(self.ducking_engine, "get_config"):
+                        config_manager.set("audio_ducking", self.ducking_engine.get_config(), immediate=False)
+                    return False
+
+                self._duck_save_debounce_id = GLib.timeout_add(300, _commit_save)
+            else:
+                self.ducking_engine.update_config(partial, save=True)
         else:
             cur = self._get_ducking_cfg()
             cur.update(partial)
-            config_manager.set("audio_ducking", normalize_ducking_config(cur), immediate=True)
+            config_manager.set("audio_ducking", normalize_ducking_config(cur), immediate=not debounce_save)
 
     def _build_ducking_group(self, pref_page: Adw.PreferencesPage):
         cfg = self._get_ducking_cfg()
@@ -886,7 +900,26 @@ class EffectsView(Gtk.Box):
         pref_page.add(self.grp_ducking)
 
         self.refresh_ducking_channels()
-        self._duck_meter_timer_id = GLib.timeout_add(120, self._on_duck_status_tick)
+        self.connect("map", lambda _w: self._start_duck_timer())
+        self.connect("unmap", lambda _w: self._stop_duck_timer())
+        if self.get_mapped():
+            self._start_duck_timer()
+
+    def _start_duck_timer(self):
+        if self._duck_meter_timer_id is None:
+            self._duck_meter_timer_id = GLib.timeout_add(120, self._on_duck_status_tick)
+        self._on_duck_status_tick()
+
+    def _stop_duck_timer(self):
+        if self._duck_meter_timer_id is not None:
+            GLib.source_remove(self._duck_meter_timer_id)
+            self._duck_meter_timer_id = None
+
+    def cleanup(self):
+        self._stop_duck_timer()
+        if self._duck_save_debounce_id is not None:
+            GLib.source_remove(self._duck_save_debounce_id)
+            self._duck_save_debounce_id = None
 
     def refresh_ducking_channels(self):
         """Rebuilds trigger combo, target channel switches, and target mix switches from PipeWireManager."""
@@ -1056,14 +1089,14 @@ class EffectsView(Gtk.Box):
             return
         val = round(float(self.duck_thresh_adj.get_value()), 1)
         self.duck_thresh_row.set_subtitle(f"{val:.0f} dB (lower = triggers on softer speech)")
-        self._update_ducking_cfg({"threshold_db": val})
+        self._update_ducking_cfg({"threshold_db": val}, debounce_save=True)
 
     def _on_duck_depth_changed(self, _scale):
         if self._syncing_ui:
             return
         val = round(float(self.duck_depth_adj.get_value()), 1)
         self.duck_depth_row.set_subtitle(f"{val:.0f} dB reduction when active")
-        self._update_ducking_cfg({"duck_amount_db": val})
+        self._update_ducking_cfg({"duck_amount_db": val}, debounce_save=True)
 
     def _on_duck_timing_changed(self, _scale):
         if self._syncing_ui:
@@ -1073,27 +1106,41 @@ class EffectsView(Gtk.Box):
         rel = int(round(self.duck_release_adj.get_value()))
         updates = {"attack_ms": atk, "hold_ms": hld, "release_ms": rel}
         self._update_duck_timing_labels(updates)
-        self._update_ducking_cfg(updates)
+        self._update_ducking_cfg(updates, debounce_save=True)
 
     def _on_duck_status_tick(self) -> bool:
-        if not self.get_mapped() or not hasattr(self, "duck_status_pill"):
+        if not self.get_mapped():
+            self._duck_meter_timer_id = None
+            return False
+        if not hasattr(self, "duck_status_pill"):
             return True
         if self.ducking_engine and hasattr(self.ducking_engine, "get_live_status"):
             st = self.ducking_engine.get_live_status()
             if not st.get("enabled", False):
-                self.duck_status_pill.set_text("Off")
-                self.duck_status_pill.remove_css_class("accent")
-                self.duck_status_pill.add_css_class("dim-label")
-                self.duck_enable_row.set_subtitle("Off — enable to automatically attenuate selected target channels on speech")
+                state_key = "off"
+                pill_text = "Off"
+                subtitle = "Off — enable to automatically attenuate selected target channels on speech"
             elif st.get("is_ducking", False):
                 red = float(st.get("current_reduction_db", 0.0))
-                self.duck_status_pill.set_text(f"Ducking {red:.1f} dB")
-                self.duck_status_pill.remove_css_class("dim-label")
-                self.duck_status_pill.add_css_class("accent")
-                self.duck_enable_row.set_subtitle(f"Active — trigger {st.get('trigger_db', -96.0):.1f} dB ≥ threshold {st.get('threshold_db', -32.0):.0f} dB")
+                state_key = "ducking"
+                pill_text = f"Ducking {red:.1f} dB"
+                subtitle = f"Active — trigger {st.get('trigger_db', -96.0):.1f} dB ≥ threshold {st.get('threshold_db', -32.0):.0f} dB"
             else:
-                self.duck_status_pill.set_text("Armed")
-                self.duck_status_pill.remove_css_class("accent")
-                self.duck_status_pill.add_css_class("dim-label")
-                self.duck_enable_row.set_subtitle(f"Armed — listening on '{st.get('trigger_channel_id', 'mic')}' ({st.get('trigger_db', -96.0):.1f} dB)")
+                state_key = "armed"
+                pill_text = "Armed"
+                subtitle = f"Armed — listening on '{st.get('trigger_channel_id', 'mic')}' ({st.get('trigger_db', -96.0):.1f} dB)"
+
+            new_disp = (state_key, pill_text, subtitle)
+            if self._last_duck_pill_state != new_disp:
+                prev_key = self._last_duck_pill_state[0] if self._last_duck_pill_state else None
+                self._last_duck_pill_state = new_disp
+                self.duck_status_pill.set_text(pill_text)
+                if prev_key != state_key:
+                    if state_key == "ducking":
+                        self.duck_status_pill.remove_css_class("dim-label")
+                        self.duck_status_pill.add_css_class("accent")
+                    else:
+                        self.duck_status_pill.remove_css_class("accent")
+                        self.duck_status_pill.add_css_class("dim-label")
+                self.duck_enable_row.set_subtitle(subtitle)
         return True

@@ -82,6 +82,7 @@ pub struct LadspaStage {
     // Heap-pinned control value slots (addresses never move while plugin is connected)
     control_values: Box<[f32]>,
     latency_port_slot: Option<usize>,
+    fallback_latency: usize,
     plugin_name: String,
     scratch_l: Vec<f32>,
     scratch_r: Vec<f32>,
@@ -120,7 +121,7 @@ fn default_from_hint(h: &LadspaPortRangeHint, sr: f32) -> (f32, f32, f32) {
         LADSPA_HINT_DEFAULT_1 => 1.0,
         LADSPA_HINT_DEFAULT_100 => 100.0,
         LADSPA_HINT_DEFAULT_440 => 440.0,
-        _ => min.clamp(min, max),
+        _ => min,
     };
     (min, max, def.clamp(min, max))
 }
@@ -244,6 +245,14 @@ impl LadspaStage {
             for _ in 0..num_instances {
                 let h = instantiate(desc, sample_rate as c_ulong);
                 if h.is_null() {
+                    for prev in handles {
+                        if let Some(deact) = d.deactivate {
+                            deact(prev);
+                        }
+                        if let Some(clean) = d.cleanup {
+                            clean(prev);
+                        }
+                    }
                     return Err(format!("LADSPA instantiate() failed for '{plugin_name}'"));
                 }
                 for (slot, meta) in controls.iter().enumerate() {
@@ -255,6 +264,13 @@ impl LadspaStage {
                 handles.push(h);
             }
 
+            // RNNoise LADSPA uses 480-sample (10 ms @ 48 kHz) frames without exporting a latency port
+            let fallback_latency = if plugin_name.to_ascii_lowercase().contains("noise suppressor") {
+                480
+            } else {
+                0
+            };
+
             let mut stage = Self {
                 _lib: lib,
                 desc,
@@ -264,11 +280,12 @@ impl LadspaStage {
                 controls,
                 control_values,
                 latency_port_slot,
+                fallback_latency,
                 plugin_name,
-                scratch_l: vec![0.0; 2048],
-                scratch_r: vec![0.0; 2048],
-                out_l: vec![0.0; 2048],
-                out_r: vec![0.0; 2048],
+                scratch_l: vec![0.0; 4096],
+                scratch_r: vec![0.0; 4096],
+                out_l: vec![0.0; 4096],
+                out_r: vec![0.0; 4096],
             };
             stage.set_intensity(intensity);
             Ok(stage)
@@ -378,11 +395,7 @@ impl DspStage for LadspaStage {
                 return v.round() as usize;
             }
         }
-        // RNNoise LADSPA uses 480-sample (10 ms @ 48 kHz) frames without exporting a latency port
-        if self.plugin_name.to_ascii_lowercase().contains("noise suppressor") {
-            return 480;
-        }
-        0
+        self.fallback_latency
     }
 
     fn set_intensity(&mut self, intensity: f32) {

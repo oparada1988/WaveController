@@ -144,8 +144,6 @@ class SettingsView(Gtk.Box):
         self._output_mix_handler_id = self.default_output_mix_combo.connect("notify::selected", _on_output_mix_default_changed)
         self._input_mix_handler_id = self.default_input_mix_combo.connect("notify::selected", _on_input_mix_default_changed)
 
-        self.mic_combo = self.default_input_mix_combo
-        self.output_combo = self.default_output_mix_combo
         self.refresh_device_list = _refresh_mix_combos
 
         grp_hw.add(self.default_output_mix_combo)
@@ -295,7 +293,12 @@ class SettingsView(Gtk.Box):
         self.sgdb_key_row.set_text(config_manager.get("steamgriddb_api_key", "") or "")
         self.sgdb_key_row.set_show_apply_button(True)
 
+        sgdb_debounce = {"id": None}
+
         def _on_sgdb_key_applied(row):
+            if sgdb_debounce["id"] is not None:
+                GLib.source_remove(sgdb_debounce["id"])
+                sgdb_debounce["id"] = None
             val = row.get_text().strip()
             config_manager.set("steamgriddb_api_key", val, immediate=True)
             if callable(self.on_game_settings_changed):
@@ -304,8 +307,16 @@ class SettingsView(Gtk.Box):
         def _on_sgdb_key_changed(row):
             val = row.get_text().strip()
             config_manager.set("steamgriddb_api_key", val, immediate=False)
-            if callable(self.on_game_settings_changed):
-                self.on_game_settings_changed()
+            if sgdb_debounce["id"] is not None:
+                GLib.source_remove(sgdb_debounce["id"])
+
+            def _fire_refresh():
+                sgdb_debounce["id"] = None
+                if callable(self.on_game_settings_changed):
+                    self.on_game_settings_changed()
+                return False
+
+            sgdb_debounce["id"] = GLib.timeout_add(450, _fire_refresh)
 
         self.sgdb_key_row.connect("apply", _on_sgdb_key_applied)
         self.sgdb_key_row.connect("changed", _on_sgdb_key_changed)
@@ -413,7 +424,7 @@ class SettingsView(Gtk.Box):
                         dest_path = target_file.get_path()
                         if export_logs_to(dest_path):
                             export_btn.set_label("Exported!")
-                            GLib.timeout_add(2000, lambda: (export_btn.set_label("Export Logs..."), False))
+                            GLib.timeout_add(2000, lambda: (export_btn.set_label("Export Logs..."), False)[1])
                 dlg.destroy()
 
             dialog.connect("response", on_response)
@@ -438,7 +449,7 @@ class SettingsView(Gtk.Box):
             clear_logs()
             self._update_log_info()
             clear_btn.set_label("Cleared!")
-            GLib.timeout_add(1500, lambda: (clear_btn.set_label("Clear Log"), False))
+            GLib.timeout_add(1500, lambda: (clear_btn.set_label("Clear Log"), False)[1])
 
         clear_btn.connect("clicked", on_clear_clicked)
         clear_row.add_suffix(clear_btn)
@@ -483,7 +494,7 @@ class SettingsView(Gtk.Box):
                         dest_path = target_file.get_path()
                         if config_manager.export_backup(dest_path):
                             backup_export_btn.set_label("Exported!")
-                            GLib.timeout_add(2000, lambda: (backup_export_btn.set_label("Export Backup..."), False))
+                            GLib.timeout_add(2000, lambda: (backup_export_btn.set_label("Export Backup..."), False)[1])
                 dlg.destroy()
 
             dialog.connect("response", on_export_resp)
@@ -523,7 +534,7 @@ class SettingsView(Gtk.Box):
                         src_path = src_file.get_path()
                         if config_manager.import_backup(src_path):
                             backup_import_btn.set_label("Restored!")
-                            GLib.timeout_add(2000, lambda: (backup_import_btn.set_label("Restore Backup..."), False))
+                            GLib.timeout_add(2000, lambda: (backup_import_btn.set_label("Restore Backup..."), False)[1])
                 dlg.destroy()
 
             dialog.connect("response", on_import_resp)
@@ -546,7 +557,7 @@ class SettingsView(Gtk.Box):
         def on_reset_clicked(btn):
             if config_manager.reset_to_defaults():
                 reset_btn.set_label("Reset!")
-                GLib.timeout_add(2000, lambda: (reset_btn.set_label("Reset Defaults"), False))
+                GLib.timeout_add(2000, lambda: (reset_btn.set_label("Reset Defaults"), False)[1])
 
         reset_btn.connect("clicked", on_reset_clicked)
         reset_row.add_suffix(reset_btn)

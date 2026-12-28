@@ -119,6 +119,11 @@ DEDICATED_NON_GAME_BINARIES = frozenset(
 
 _DYNAMIC_DESKTOP_REGISTRY = {}
 _DYNAMIC_DESKTOP_REGISTRY_TS = 0.0
+_DYNAMIC_DESKTOP_GENERATION = 0
+_KNOWN_AUDIO_APPS_CACHE = None
+_KNOWN_AUDIO_APPS_GEN = -1
+_MATCH_TOKENS_CACHE = {}
+_MATCH_TOKENS_CACHE_GEN = -1
 _DYNAMIC_DESKTOP_LOCK = threading.Lock()
 
 def get_dynamic_audio_desktop_registry(max_age_s: float = 30.0) -> dict:
@@ -127,11 +132,11 @@ def get_dynamic_audio_desktop_registry(max_age_s: float = 30.0) -> dict:
     audio/video players, DAWs, video editors, and voice/streaming apps.
     Caches results with a 30-second TTL to avoid redundant disk I/O.
     """
-    global _DYNAMIC_DESKTOP_REGISTRY, _DYNAMIC_DESKTOP_REGISTRY_TS
+    global _DYNAMIC_DESKTOP_REGISTRY, _DYNAMIC_DESKTOP_REGISTRY_TS, _DYNAMIC_DESKTOP_GENERATION
     now = time.monotonic()
     with _DYNAMIC_DESKTOP_LOCK:
         if (now - _DYNAMIC_DESKTOP_REGISTRY_TS) < max_age_s and _DYNAMIC_DESKTOP_REGISTRY:
-            return dict(_DYNAMIC_DESKTOP_REGISTRY)
+            return _DYNAMIC_DESKTOP_REGISTRY
 
     dirs = [
         "/var/lib/flatpak/exports/share/applications",
@@ -222,17 +227,24 @@ def get_dynamic_audio_desktop_registry(max_age_s: float = 30.0) -> dict:
     with _DYNAMIC_DESKTOP_LOCK:
         _DYNAMIC_DESKTOP_REGISTRY = registry
         _DYNAMIC_DESKTOP_REGISTRY_TS = now
+        _DYNAMIC_DESKTOP_GENERATION += 1
     return registry
 
 def get_known_audio_applications() -> dict:
     """
-    Returns an aggregated dictionary of all known and dynamically discovered desktop audio applications.
-    Combines the baseline KNOWN_AUDIO_BINARIES safety-net dictionary with dynamic XDG .desktop discovery.
+    Returns a cached aggregated dictionary of all known and dynamically discovered desktop audio applications.
+    Combines KNOWN_AUDIO_BINARIES with dynamic XDG .desktop discovery and rebuilds only when the registry refreshes.
     """
+    global _KNOWN_AUDIO_APPS_CACHE, _KNOWN_AUDIO_APPS_GEN
     dynamic_apps = get_dynamic_audio_desktop_registry()
-    combined = dict(KNOWN_AUDIO_BINARIES)
-    combined.update(dynamic_apps)
-    return combined
+    with _DYNAMIC_DESKTOP_LOCK:
+        if _KNOWN_AUDIO_APPS_CACHE is not None and _KNOWN_AUDIO_APPS_GEN == _DYNAMIC_DESKTOP_GENERATION:
+            return _KNOWN_AUDIO_APPS_CACHE
+        combined = dict(KNOWN_AUDIO_BINARIES)
+        combined.update(dynamic_apps)
+        _KNOWN_AUDIO_APPS_CACHE = combined
+        _KNOWN_AUDIO_APPS_GEN = _DYNAMIC_DESKTOP_GENERATION
+        return combined
 
 _WINE_SYSTEM_EXES = frozenset({
     "services.exe", "winedevice.exe", "plugplay.exe", "svchost.exe",
@@ -342,10 +354,23 @@ def resolve_pid_game_metadata(pid) -> dict:
 
 
 def get_match_tokens(name_or_id: str) -> set:
-    """Generates normalized matching tokens for any application, process binary, or audio device."""
+    """Generates normalized matching tokens for any application, process binary, or audio device (memoized)."""
+    global _MATCH_TOKENS_CACHE, _MATCH_TOKENS_CACHE_GEN
     if not name_or_id:
         return set()
     raw_orig = str(name_or_id).strip()
+    if not raw_orig:
+        return set()
+    all_known_apps = get_known_audio_applications()
+    with _DYNAMIC_DESKTOP_LOCK:
+        gen = _DYNAMIC_DESKTOP_GENERATION
+        if _MATCH_TOKENS_CACHE_GEN != gen:
+            _MATCH_TOKENS_CACHE = {}
+            _MATCH_TOKENS_CACHE_GEN = gen
+        cached = _MATCH_TOKENS_CACHE.get(raw_orig)
+        if cached is not None:
+            return set(cached)
+
     # Split CamelCase words (e.g. "HaloCampaignEvolved.exe" -> "Halo Campaign Evolved.exe")
     camel_split = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", raw_orig).lower().strip()
     raw = raw_orig.lower()
@@ -381,7 +406,6 @@ def get_match_tokens(name_or_id: str) -> set:
             tokens.add(alnum_compact)
 
     # 2. Known audio binary mappings (Chrome, VLC, Discord, Steam, OBS, Shortwave, dynamic desktop apps, etc.)
-    all_known_apps = get_known_audio_applications()
     for bin_name, (disp, alt) in all_known_apps.items():
         if bin_name in raw or disp.lower() in raw or alt.lower() in raw:
             tokens.add(bin_name)
@@ -411,12 +435,6 @@ def get_match_tokens(name_or_id: str) -> set:
         tokens.update({"fifine", "fefine", "3142"})
 
     # 5. Extract individual distinct alphanumeric words (len >= 3)
-    # NOTE: "mic"/"microphone" are intentionally excluded here even though they are not truly
-    # generic English filler words. Channel ids/names like the default "Microphone" channel would
-    # otherwise tokenize to "microphone" and fuzzy-match ANY other connected capture device whose
-    # description also contains that word (e.g. "fifine Microphone Analog Stereo"), silently
-    # routing a second physical device's audio into the first device's channel/submix. Matching
-    # must instead rely on the specific device name/key the user actually assigned.
     stop_words = {
         "the", "and", "for", "with", "player", "media", "audio", "sound",
         "stream", "desktop", "client", "app", "application", "input", "output",
@@ -430,7 +448,12 @@ def get_match_tokens(name_or_id: str) -> set:
     for src_str in (raw, camel_split):
         words = [w for w in re.split(r"[\s\-_.:/]+", src_str) if len(w) >= 3 and w not in stop_words]
         tokens.update(words)
-    return tokens
+    frozen = frozenset(tokens)
+    with _DYNAMIC_DESKTOP_LOCK:
+        if len(_MATCH_TOKENS_CACHE) > 512:
+            _MATCH_TOKENS_CACHE.clear()
+        _MATCH_TOKENS_CACHE[raw_orig] = frozen
+    return set(frozen)
 
 _PORT_METADATA_CACHE = {}
 _PORT_METADATA_CACHE_TIME = 0.0
@@ -447,7 +470,7 @@ def get_active_port_metadata_map(force_refresh: bool = False, max_age_s: float =
     """Extracts live process binary, application name, and node information for all PipeWire ports.
     Employs a short thread-safe TTL cache (default 0.8s) to eliminate redundant pw-dump forks."""
     global _PORT_METADATA_CACHE, _PORT_METADATA_CACHE_TIME
-    now = time.time()
+    now = time.monotonic()
     with _PORT_METADATA_LOCK:
         if not force_refresh and (now - _PORT_METADATA_CACHE_TIME) < max_age_s and _PORT_METADATA_CACHE:
             return dict(_PORT_METADATA_CACHE)
@@ -922,8 +945,8 @@ def is_game_app_or_channel(
     all_known_apps = get_known_audio_applications()
     if nm_low in ("steam", "steamwebhelper") or bin_low in DEDICATED_NON_GAME_BINARIES or bin_low in all_known_apps:
         return False
-    for k, (disp, _) in all_known_apps.items():
-        if disp.lower() == nm_low and (k in DEDICATED_NON_GAME_BINARIES or k in all_known_apps):
+    for _k, (disp, _) in all_known_apps.items():
+        if disp.lower() == nm_low:
             return False
 
     if steam_app_id or steam_game_name:

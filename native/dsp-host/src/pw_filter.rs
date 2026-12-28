@@ -36,12 +36,13 @@ struct FilterRtData {
     chain: Arc<Mutex<DspChain>>,
     master_bypass: Arc<AtomicBool>,
     fault_pending: Arc<AtomicBool>,
+    filter_error: Arc<AtomicBool>,
     last_reported_latency: Arc<AtomicUsize>,
     wake_tx: pipewire::channel::Sender<()>,
 }
 
-/// Builds a `SPA_PARAM_ProcessLatency` POD reporting `latency_samples` to PipeWire.
-fn build_process_latency_pod(latency_samples: usize) -> Vec<u8> {
+/// Builds an 8-byte-aligned `SPA_PARAM_ProcessLatency` POD reporting `latency_samples` to PipeWire.
+fn build_process_latency_pod(latency_samples: usize) -> Vec<u64> {
     let obj = Value::Object(Object {
         type_: spa_sys::SPA_TYPE_OBJECT_ParamProcessLatency,
         id: spa_sys::SPA_PARAM_ProcessLatency,
@@ -65,7 +66,13 @@ fn build_process_latency_pod(latency_samples: usize) -> Vec<u8> {
     });
     let mut buf = Cursor::new(Vec::<u8>::with_capacity(128));
     let _ = PodSerializer::serialize(&mut buf, &obj);
-    buf.into_inner()
+    let bytes = buf.into_inner();
+    let words = bytes.len().div_ceil(8);
+    let mut aligned = vec![0u64; words.max(1)];
+    unsafe {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), aligned.as_mut_ptr() as *mut u8, bytes.len());
+    }
+    aligned
 }
 
 unsafe fn make_pw_props(pairs: &[(&str, &str)]) -> *mut pw_sys::pw_properties {
@@ -134,22 +141,31 @@ unsafe extern "C" fn on_filter_process(data: *mut c_void, position: *mut spa_sys
         let new_fault = guard.process_block(out_l, out_r);
         let cur_lat = guard.total_latency_samples();
         let prev_lat = rt.last_reported_latency.load(Ordering::Relaxed);
-        if new_fault || cur_lat != prev_lat {
-            rt.fault_pending.store(true, Ordering::Release);
+        if (new_fault || cur_lat != prev_lat) && !rt.fault_pending.swap(true, Ordering::AcqRel) {
             let _ = rt.wake_tx.send(());
         }
     }
 }
 
 unsafe extern "C" fn on_filter_state_changed(
-    _data: *mut c_void,
+    data: *mut c_void,
     _old: pw_sys::pw_filter_state,
     state: pw_sys::pw_filter_state,
     error: *const c_char,
 ) {
-    if state == pw_sys::pw_filter_state_PW_FILTER_STATE_ERROR && !error.is_null() {
-        let msg = CStr::from_ptr(error).to_string_lossy();
-        eprintln!("[wavecontroller-dsp-host] PipeWire filter error: {msg}");
+    if state == pw_sys::pw_filter_state_PW_FILTER_STATE_ERROR {
+        if !error.is_null() {
+            let msg = CStr::from_ptr(error).to_string_lossy();
+            eprintln!("[wavecontroller-dsp-host] PipeWire filter error: {msg}");
+        } else {
+            eprintln!("[wavecontroller-dsp-host] PipeWire filter entered ERROR state");
+        }
+        if !data.is_null() {
+            let rt = &*(data as *const FilterRtData);
+            if !rt.filter_error.swap(true, Ordering::AcqRel) {
+                let _ = rt.wake_tx.send(());
+            }
+        }
     }
 }
 
@@ -166,6 +182,7 @@ pub fn run_pipewire_host(channel_id: String, node_name: String, sample_rate: u32
     )));
     let master_bypass = Arc::new(AtomicBool::new(false));
     let fault_pending = Arc::new(AtomicBool::new(false));
+    let filter_error = Arc::new(AtomicBool::new(false));
     let last_reported_latency = Arc::new(AtomicUsize::new(0));
     let (wake_tx, wake_rx) = pipewire::channel::channel::<()>();
 
@@ -204,6 +221,7 @@ pub fn run_pipewire_host(channel_id: String, node_name: String, sample_rate: u32
         chain: chain.clone(),
         master_bypass: master_bypass.clone(),
         fault_pending: fault_pending.clone(),
+        filter_error: filter_error.clone(),
         last_reported_latency: last_reported_latency.clone(),
         wake_tx: wake_tx.clone(),
     });
@@ -304,6 +322,14 @@ pub fn run_pipewire_host(channel_id: String, node_name: String, sample_rate: u32
             std::ptr::null_mut(),
             0,
         );
+        if rt_data.port_in_l.is_null()
+            || rt_data.port_in_r.is_null()
+            || rt_data.port_out_l.is_null()
+            || rt_data.port_out_r.is_null()
+        {
+            pw_sys::pw_filter_destroy(f);
+            return Err("pw_filter_add_port returned null".into());
+        }
 
         let lat_pod = build_process_latency_pod(0);
         let mut params_arr = [lat_pod.as_ptr() as *const spa_sys::spa_pod];
@@ -355,10 +381,18 @@ pub fn run_pipewire_host(channel_id: String, node_name: String, sample_rate: u32
         let chain_h = chain.clone();
         let bypass_h = master_bypass.clone();
         let fault_h = fault_pending.clone();
+        let filter_err_h = filter_error.clone();
         let writer_h = writer.clone();
         let ml_h = mainloop.clone();
 
         wake_rx.attach(mainloop.loop_(), move |()| {
+            // 0. Exit cleanly if PipeWire dropped the filter into ERROR state
+            if filter_err_h.load(Ordering::Acquire) {
+                writer_h.send_event("filter_error", json!({ "fatal": true }));
+                ml_h.quit();
+                return;
+            }
+
             // 1. Flush any RT fault / latency changes first
             if fault_h.swap(false, Ordering::AcqRel) {
                 let (faults, status, total_lat) = {
@@ -435,18 +469,19 @@ pub fn run_pipewire_host(channel_id: String, node_name: String, sample_rate: u32
                             }
                             "configure_chain" => {
                                 let specs = req.stages.unwrap_or_default();
-                                // Build new stages OUTSIDE the RT lock so loading plugins / DF3
-                                // NEVER blocks audio processing!
+                                // Build new stages and drop replaced stages OUTSIDE the RT lock so
+                                // loading/unloading plugins or DF3 NEVER blocks audio processing!
                                 let sr = chain_h.lock().unwrap().sample_rate;
                                 let new_stages = DspChain::build_stages(&specs, sr);
-                                let (status, total_lat, faults) = {
+                                let (old_stages, status, total_lat, faults) = {
                                     let mut c = chain_h.lock().unwrap();
-                                    c.stages = new_stages;
+                                    let old = std::mem::replace(&mut c.stages, new_stages);
                                     let faults = c.take_new_faults();
                                     let lat = c.total_latency_samples();
                                     let st = c.status(true);
-                                    (st, lat, faults)
+                                    (old, st, lat, faults)
                                 };
+                                drop(old_stages);
                                 update_pw_latency(total_lat);
                                 for ft in faults {
                                     writer_h.send_event("stage_fault", json!({ "stage": ft }));

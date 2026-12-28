@@ -9,6 +9,8 @@ Completely isolated from application discovery heuristics and microphone capture
 import re
 from wavecontroller.engine.graph.stream_resolver import (
     classify_stereo_playback_ports,
+    deduplicate_bluez_output_ports,
+    is_physical_output_port,
     resolve_physical_device_ports,
 )
 from wavecontroller.engine.config_manager import config_manager
@@ -29,9 +31,6 @@ class SubmixSinkManager:
     """
     def __init__(self, pipewire_mgr=None):
         self.pipewire_mgr = pipewire_mgr
-        self._submix_procs = {}       # {(channel_id, mix_id): subprocess.Popen}
-        self._submix_node_ids = {}    # {(channel_id, mix_id): [node_id, ...]}
-        self._mix_node_ids_cache = {} # {mix_id: [node_id, ...]}
 
     def sync_physical_output_routing(self, mixes: list, mix_id: str = None, out_ports: list = None, in_ports: list = None, 
                                      get_mix_mute_fn = None, links_map: dict = None):
@@ -81,11 +80,14 @@ class SubmixSinkManager:
                 
                 # Resilient fallback for Personal Mix to ensure headphones are NEVER left unlinked
                 if is_personal and (not desired_fl or not desired_fr) and target_dev != "none":
-                    alsa_playback_ports = [p for p in clean_in_ports if p.startswith("alsa_output.") and ":playback_" in p]
-                    wave_ports = [p for p in alsa_playback_ports if "wave" in p.lower() or "elgato" in p.lower()]
-                    candidate_ports = wave_ports or alsa_playback_ports
+                    phys_playback_ports = deduplicate_bluez_output_ports(
+                        [p for p in clean_in_ports if is_physical_output_port(p) and ":playback_" in p]
+                    )
+                    wave_ports = [p for p in phys_playback_ports if "wave" in p.lower() or "elgato" in p.lower()]
+                    alsa_ports = [p for p in phys_playback_ports if p.startswith("alsa_output.")]
+                    candidate_ports = wave_ports or alsa_ports or phys_playback_ports
                     if candidate_ports:
-                        first_node = candidate_ports[0].split(":")[0]
+                        first_node = candidate_ports[0].rsplit(":", 1)[0]
                         node_ports = [p for p in candidate_ports if p.startswith(f"{first_node}:")]
                         fb_fl, fb_fr = classify_stereo_playback_ports(node_ports)
                         if not desired_fl:
@@ -97,7 +99,7 @@ class SubmixSinkManager:
             raw_fl_links = links_map.get(mon_fl, set())
             clean_fl_links = {re.sub(r"^\d+\s+", "", d).strip() for d in raw_fl_links if not d.isdigit()}
             for linked_dest in list(clean_fl_links):
-                if linked_dest.startswith("alsa_output.") and linked_dest not in desired_fl:
+                if is_physical_output_port(linked_dest) and linked_dest not in desired_fl:
                     pw_unlink_ports(mon_fl, linked_dest)
             if mon_fl in clean_out_ports:
                 for dest in desired_fl:
@@ -108,7 +110,7 @@ class SubmixSinkManager:
             raw_fr_links = links_map.get(mon_fr, set())
             clean_fr_links = {re.sub(r"^\d+\s+", "", d).strip() for d in raw_fr_links if not d.isdigit()}
             for linked_dest in list(clean_fr_links):
-                if linked_dest.startswith("alsa_output.") and linked_dest not in desired_fr:
+                if is_physical_output_port(linked_dest) and linked_dest not in desired_fr:
                     pw_unlink_ports(mon_fr, linked_dest)
             if mon_fr in clean_out_ports:
                 for dest in desired_fr:

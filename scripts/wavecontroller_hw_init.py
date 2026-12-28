@@ -118,9 +118,32 @@ PROFILES = [
         "off_rgb_ring": None,
     },
     {
+        "name": "Wave:3 MK.2",
+        "vid": 0x0FD9,
+        "pid": 0x00CA,
+        "wvalue_config": 0x0000,
+        "windex": 0x3303,
+        "config_len": 16,
+        "off_gain": 0,
+        "gain_max_db": 40.0,
+        "gain_raw_max": 0x2800,
+        "off_mute": 4,
+        "off_phantom": None,
+        "off_clipguard": 5,
+        "off_low_cut": 6,
+        "off_hp_vol": 7,
+        "hp_fmt": "<h",
+        "hp_scale": 256.0,
+        "off_vol_select": 12,
+        "off_low_z": None,
+        "off_monitor_mix": 10,
+        "off_rgb_mute": None,
+        "off_rgb_ring": None,
+    },
+    {
         "name": "Wave:1",
         "vid": 0x0FD9,
-        "pid": 0x0088,
+        "pid": 0x006E,
         "wvalue_config": 0x0000,
         "windex": 0x3303,
         "config_len": 16,
@@ -137,6 +160,29 @@ PROFILES = [
         "off_vol_select": None,
         "off_low_z": None,
         "off_monitor_mix": 10,
+        "off_rgb_mute": None,
+        "off_rgb_ring": None,
+    },
+    {
+        "name": "Wave Neo",
+        "vid": 0x0FD9,
+        "pid": 0x0098,
+        "wvalue_config": 0x0000,
+        "windex": 0x3303,
+        "config_len": 16,
+        "off_gain": 0,
+        "gain_max_db": 30.0,
+        "gain_raw_max": 0x1E00,
+        "off_mute": 4,
+        "off_phantom": None,
+        "off_clipguard": None,
+        "off_low_cut": None,
+        "off_hp_vol": 7,
+        "hp_fmt": "<h",
+        "hp_scale": 256.0,
+        "off_vol_select": None,
+        "off_low_z": None,
+        "off_monitor_mix": None,
         "off_rgb_mute": None,
         "off_rgb_ring": None,
     },
@@ -254,7 +300,9 @@ ALSA_WAVE_USBIDS = {
     "0fd9:00b6": {"name": "Wave XLR MK2", "gain_max_db": 80.0},
     "0fd9:00b4": {"name": "Wave XLR Pro", "gain_max_db": 80.0},
     "0fd9:0070": {"name": "Wave:3", "gain_max_db": 40.0},
-    "0fd9:0088": {"name": "Wave:1", "gain_max_db": 40.0},
+    "0fd9:00ca": {"name": "Wave:3 MK.2", "gain_max_db": 40.0},
+    "0fd9:006e": {"name": "Wave:1", "gain_max_db": 40.0},
+    "0fd9:0098": {"name": "Wave Neo", "gain_max_db": 30.0},
     "0fd9:00a6": {"name": "XLR Dock", "gain_max_db": 75.0},
     "0fd9:00c7": {"name": "XLR Dock MK2", "gain_max_db": 80.0},
 }
@@ -488,6 +536,7 @@ def apply_hardware_settings(sync_alsa_only: bool = False, persist_alsa: bool = F
         if not handle:
             continue
 
+        claim_result = -1
         try:
             claim_result = lib.libusb_claim_interface(handle, 3)
         except Exception as e:
@@ -619,14 +668,20 @@ def apply_hardware_settings(sync_alsa_only: bool = False, persist_alsa: bool = F
         except Exception as e:
             print(f"[WaveController Boot Init] Warning: Failed to configure {prof['name']}: {e}", file=sys.stderr)
         finally:
-            try:
-                lib.libusb_release_interface(handle, 3)
-            except Exception:
-                pass
+            if claim_result == 0:
+                try:
+                    lib.libusb_release_interface(handle, 3)
+                except Exception:
+                    pass
             try:
                 lib.libusb_close(handle)
             except Exception:
                 pass
+
+    try:
+        lib.libusb_exit(ctx)
+    except Exception:
+        pass
 
     if persist_alsa and (cards_synced > 0 or devices_configured > 0):
         persist_alsa_state()

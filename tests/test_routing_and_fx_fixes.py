@@ -308,9 +308,12 @@ def test_elgato_startup_recovery_skips_when_no_elgato_present():
 # ---------------------------------------------------------------------------
 
 def test_prebuilt_sidecar_urls_and_safe_tar_extraction(tmp_path):
-    urls = updater.prebuilt_sidecar_release_urls("oparada1988/WaveController", "0.1.0.0")
-    assert urls[0][0].endswith("/releases/download/v0.1.0.0/wavecontroller-native-linux-x86_64.tar.gz")
-    assert urls[1][0].endswith("/releases/latest/download/wavecontroller-native-linux-x86_64.tar.gz")
+    urls = updater.prebuilt_sidecar_release_urls(
+        "oparada1988/WaveController", "0.1.0.0", rust_target="x86_64-gnu"
+    )
+    assert urls[0][0].endswith("/refs/heads/dist/wavecontroller-native-x86_64-gnu.tar.gz?v=0.1.0.0")
+    assert urls[1][0].endswith("/releases/download/v0.1.0.0/wavecontroller-native-linux-x86_64.tar.gz")
+    assert urls[2][0].endswith("/releases/latest/download/wavecontroller-native-linux-x86_64.tar.gz")
 
     good_tar = tmp_path / "good.tar.gz"
     with tarfile.open(good_tar, "w:gz") as tf:

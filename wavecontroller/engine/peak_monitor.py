@@ -1,4 +1,5 @@
 import hashlib
+import os
 import re
 import subprocess
 import threading
@@ -170,49 +171,78 @@ class MultiChannelPeakMonitor:
             self._channel_proc_channels.clear()
 
         for p in procs:
-            if p:
-                try:
-                    p.terminate()
-                except Exception:
-                    try:
-                        p.kill()
-                    except Exception:
-                        pass
+            self._reap_proc(p)
 
-    def _discover_mic_target(self) -> tuple:
+    @staticmethod
+    def _reap_proc(proc):
+        if not proc:
+            return
+        try:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=0.3)
+                except Exception:
+                    proc.kill()
+                    proc.wait(timeout=0.2)
+            else:
+                proc.wait(timeout=0.1)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+        for pipe in (getattr(proc, "stdin", None), getattr(proc, "stdout", None), getattr(proc, "stderr", None)):
+            if pipe is not None:
+                try:
+                    pipe.close()
+                except Exception:
+                    pass
+
+    def _discover_mic_target(self, out_ports: list = None) -> tuple:
         """Finds active physical microphone target node name and channels, prioritizing default_input_device."""
         try:
-            out_ports = pw_list_ports("out", with_ids=False)
-            all_ports = [p for p in out_ports if p.startswith("alsa_input.") and ":capture_" in p]
-            
+            from wavecontroller.engine.graph.stream_resolver import (
+                device_target_matches,
+                is_physical_input_port,
+            )
+            if out_ports is None:
+                out_ports = pw_list_ports("out", with_ids=False)
+            all_ports = [p for p in out_ports if is_physical_input_port(p) and ":capture_" in p]
+            alsa_ports = [p for p in all_ports if p.startswith("alsa_input.")]
+
             def_in = getattr(self.pipewire_mgr, "default_input_device", "") if self.pipewire_mgr else ""
             def_ports = []
             if isinstance(def_in, str) and def_in:
-                clean_def = def_in.replace("alsa_card.", "").replace("alsa_input.", "").strip().lower()
-                if clean_def:
-                    def_ports = [p for p in all_ports if clean_def in p.lower()]
+                def_ports = [p for p in all_ports if device_target_matches(def_in, p)]
 
-            elgato_ports = [p for p in all_ports if 'wave' in p.lower() or 'elgato' in p.lower()]
-            usb_ports = [p for p in all_ports if 'usb' in p.lower() and p not in elgato_ports]
-            other_ports = [p for p in all_ports if p not in elgato_ports and p not in usb_ports]
-            
-            selected = _filter_mic_candidate_ports(def_ports) or _filter_mic_candidate_ports(elgato_ports) or _filter_mic_candidate_ports(usb_ports) or _filter_mic_candidate_ports(other_ports)
+            elgato_ports = [p for p in alsa_ports if 'wave' in p.lower() or 'elgato' in p.lower()]
+            usb_ports = [p for p in alsa_ports if 'usb' in p.lower() and p not in elgato_ports]
+            other_ports = [p for p in alsa_ports if p not in elgato_ports and p not in usb_ports]
+
+            selected = (
+                _filter_mic_candidate_ports(def_ports)
+                or _filter_mic_candidate_ports(elgato_ports)
+                or _filter_mic_candidate_ports(usb_ports)
+                or _filter_mic_candidate_ports(other_ports)
+            )
             if not selected:
                 return None, 1
-            
+
             port = selected[0]
-            node_name = port.split(':')[0]
-            node_ports = [p for p in selected if p.split(':')[0] == node_name]
+            node_name = port.rsplit(':', 1)[0]
+            node_ports = [p for p in selected if p.rsplit(':', 1)[0] == node_name]
             is_mono = bool(node_ports) and all(p.lower().endswith("mono") or "mono" in p.lower() for p in node_ports)
             channels = 1 if is_mono else 2
             return node_name, channels
         except Exception:
             return None, 1
 
-    def _discover_sink_target(self) -> str:
+    def _discover_sink_target(self, out_ports: list = None) -> str:
         """Finds active virtual mix sink or output playback device monitor target."""
         try:
-            out_ports = pw_list_ports("out", with_ids=False)
+            if out_ports is None:
+                out_ports = pw_list_ports("out", with_ids=False)
             all_ports = [p for p in out_ports if ':monitor_' in p]
             
             personal_ports = [
@@ -248,49 +278,57 @@ class MultiChannelPeakMonitor:
     def _open_pw_record(self, node_name: str, target: str = None, channels: int = 2, is_sink: bool = False):
         return open_pw_record(node_name, target=target, channels=channels, is_sink=is_sink)
 
-    def _link_mic_monitor(self):
+    def _link_mic_monitor(self, out_ports: list = None, incoming_links: dict = None):
         """Discovers physical hardware microphone ports and links wave_mic_monitor to them directly."""
         try:
+            from wavecontroller.engine.graph.stream_resolver import (
+                device_target_matches,
+                is_physical_input_port,
+            )
             current_links = set()
             try:
-                incoming = pw_list_incoming_links(with_ids=False)
+                incoming = incoming_links if incoming_links is not None else pw_list_incoming_links(with_ids=False)
                 for current_node, src_ports in incoming.items():
                     if 'wave_mic_monitor' not in current_node:
                         continue
                     for src_port in src_ports:
-                        # Unlink if not an alsa_input physical hardware port or if it is a monitor port
-                        if not src_port.startswith("alsa_input.") or "monitor" in src_port.lower():
+                        # Unlink if not a physical hardware capture port or if it is a monitor port
+                        if not is_physical_input_port(src_port) or "monitor" in src_port.lower():
                             pw_unlink_ports(src_port, current_node)
                         else:
                             current_links.add((src_port, current_node))
             except Exception:
                 pass
 
-            # 2. Discover physical alsa_input capture ports
+            # 2. Discover physical capture ports (ALSA by default; BlueZ only if explicitly configured as default_input_device)
+            raw_out = out_ports if out_ports is not None else pw_list_ports("out", with_ids=False)
             all_ports = [
-                p for p in pw_list_ports("out", with_ids=False)
-                if p.startswith("alsa_input.") and ":capture_" in p
+                p for p in raw_out
+                if is_physical_input_port(p) and ":capture_" in p
             ]
+            alsa_ports = [p for p in all_ports if p.startswith("alsa_input.")]
 
-            # Match default_input_device if configured, else prioritize USB mics / PCI
             def_in = getattr(self.pipewire_mgr, "default_input_device", "") if self.pipewire_mgr else ""
             def_ports = []
             if isinstance(def_in, str) and def_in:
-                clean_def = def_in.replace("alsa_card.", "").replace("alsa_input.", "").strip().lower()
-                if clean_def:
-                    def_ports = [p for p in all_ports if clean_def in p.lower()]
+                def_ports = [p for p in all_ports if device_target_matches(def_in, p)]
 
-            elgato_ports = [p for p in all_ports if 'wave' in p.lower() or 'elgato' in p.lower()]
-            usb_ports = [p for p in all_ports if 'usb' in p.lower() and p not in elgato_ports]
-            other_ports = [p for p in all_ports if p not in elgato_ports and p not in usb_ports]
+            elgato_ports = [p for p in alsa_ports if 'wave' in p.lower() or 'elgato' in p.lower()]
+            usb_ports = [p for p in alsa_ports if 'usb' in p.lower() and p not in elgato_ports]
+            other_ports = [p for p in alsa_ports if p not in elgato_ports and p not in usb_ports]
 
-            selected_ports = _filter_mic_candidate_ports(def_ports) or _filter_mic_candidate_ports(elgato_ports) or _filter_mic_candidate_ports(usb_ports) or _filter_mic_candidate_ports(other_ports)
+            selected_ports = (
+                _filter_mic_candidate_ports(def_ports)
+                or _filter_mic_candidate_ports(elgato_ports)
+                or _filter_mic_candidate_ports(usb_ports)
+                or _filter_mic_candidate_ports(other_ports)
+            )
             if not selected_ports:
                 return
 
             # Restrict to a single primary physical capture node so ports from split UCM nodes never mix
-            primary_node = selected_ports[0].split(':', 1)[0]
-            selected_ports = [p for p in selected_ports if p.split(':', 1)[0] == primary_node]
+            primary_node = selected_ports[0].rsplit(':', 1)[0]
+            selected_ports = [p for p in selected_ports if p.rsplit(':', 1)[0] == primary_node]
 
             # Check for MONO capture (e.g. Wave XLR or Scarlett HiFi__Mic2 capture_MONO)
             mono_port = next((p for p in selected_ports if p.lower().endswith("mono") or "mono" in p.lower()), None)
@@ -310,11 +348,11 @@ class MultiChannelPeakMonitor:
         except Exception:
             pass
 
-    def _link_sink_monitor(self):
+    def _link_sink_monitor(self, out_ports: list = None, in_ports_all: list = None, incoming_links: dict = None):
         """Discovers active monitor output ports (virtual mix sinks + hardware outputs) and links wave_sink_monitor to them."""
         try:
             # 1. Discover active monitor output ports from virtual mixes and sound cards
-            ports = pw_list_ports("out", with_ids=False)
+            ports = out_ports if out_ports is not None else pw_list_ports("out", with_ids=False)
 
             mon_fls = [p for p in ports if p.endswith(':monitor_FL')]
             mon_frs = [p for p in ports if p.endswith(':monitor_FR')]
@@ -354,7 +392,7 @@ class MultiChannelPeakMonitor:
             # 2. Unlink any extraneous source ports from wave_sink_monitor (strict 1:1 isolation)
             existing_sink_links = set()
             try:
-                incoming = pw_list_incoming_links(with_ids=False)
+                incoming = incoming_links if incoming_links is not None else pw_list_incoming_links(with_ids=False)
                 for current_node, src_ports in incoming.items():
                     if 'wave_sink_monitor' not in current_node:
                         continue
@@ -371,8 +409,9 @@ class MultiChannelPeakMonitor:
                 pass
 
             # 3. Check what input ports wave_sink_monitor has and establish strict 1:1 links
+            raw_in = in_ports_all if in_ports_all is not None else pw_list_ports("in", with_ids=False)
             in_ports = [
-                p for p in pw_list_ports("in", with_ids=False)
+                p for p in raw_in
                 if p.startswith('wave_sink_monitor:')
             ]
             has_fl = any(':input_FL' in p for p in in_ports)
@@ -388,10 +427,10 @@ class MultiChannelPeakMonitor:
     def _drain_and_calc_peaks(self, proc, channels: int = 2):
         return drain_and_calc_peaks(proc, channels=channels)
 
-    def _drain_mic_capture(self, proc, channels: int = 2) -> tuple[float, float, bool]:
+    def _drain_mic_capture(self, proc, channels: int = 2) -> tuple[float, float, bool, bool]:
         return drain_and_calc_peaks_with_activity(proc, channels=channels)
 
-    def _refresh_channel_monitors(self):
+    def _refresh_channel_monitors(self, all_ports: list = None, incoming_with_ids: dict = None):
         """Discovers active WaveController_Channel_* sinks and physical input sources, spawning/pruning per-channel pw-record processes."""
         if not hasattr(self, "_lock") or self._lock is None:
             self._lock = threading.Lock()
@@ -410,10 +449,11 @@ class MultiChannelPeakMonitor:
         if not hasattr(self, "peaks") or self.peaks is None:
             self.peaks = {}
 
-        try:
-            all_ports = pw_list_ports("out", with_ids=True)
-        except Exception:
-            return
+        if all_ports is None:
+            try:
+                all_ports = pw_list_ports("out", with_ids=True)
+            except Exception:
+                return
 
         # Collect unique targets: target_node -> {"channels": int, "is_sink": bool, "keys": set()}
         target_map = {}
@@ -478,47 +518,72 @@ class MultiChannelPeakMonitor:
                                             if extra_val and extra_val not in ("chromium", "playback", "webrtc voiceengine"):
                                                 target_map[app_node]["keys"].add(extra_val)
 
-        # 2. Source Channels
+        # 2. Source Channels (universal matching for Elgato, generic USB/PCI, UCM, and explicitly assigned BlueZ mics)
+        from wavecontroller.engine.graph.stream_resolver import (
+            device_target_matches,
+            is_physical_input_port,
+            normalize_device_target,
+        )
+        from .elgato_wave import is_elgato_audio_hint
+
         if self.pipewire_mgr:
             for ch in getattr(self.pipewire_mgr, "channels", []):
                 if ch.get("type") == "source":
                     ch_id = ch.get("id", "")
-                    ch_id_low = ch_id.lower()
-                    ch_name_low = str(ch.get("name", "")).lower()
-                    assigned_devs = [str(a).lower() for a in (self.pipewire_mgr.get_assigned_apps(ch_id) if hasattr(self.pipewire_mgr, "get_assigned_apps") else [])]
+                    ch_id_low = ch_id.lower().strip()
+                    ch_name_low = str(ch.get("name", "")).lower().strip()
+                    assigned_devs = [
+                        str(a).strip()
+                        for a in (self.pipewire_mgr.get_assigned_apps(ch_id) if hasattr(self.pipewire_mgr, "get_assigned_apps") else [])
+                        if str(a).strip() and str(a).strip().lower() != "system capture"
+                    ]
 
-                    matched_node = None
-                    is_mono = True
-                    for p in all_ports:
-                        clean_p = re.sub(r'^\d+\s+', '', p).strip()
-                        if ":capture_" in clean_p and clean_p.startswith("alsa_input."):
+                    candidate_ports = [
+                        re.sub(r'^\d+\s+', '', p).strip()
+                        for p in all_ports
+                        if ":capture_" in p and is_physical_input_port(re.sub(r'^\d+\s+', '', p).strip())
+                    ]
+                    matched_ports = []
+
+                    # Priority 1: Explicit assigned device keys / names (works universally for any USB, PCI, or BlueZ mic)
+                    if assigned_devs:
+                        for clean_p in candidate_ports:
+                            if any(device_target_matches(dev, clean_p) for dev in assigned_devs):
+                                matched_ports.append(clean_p)
+
+                    # Priority 2: Elgato hardware channel heuristic when no explicit non-Elgato assignment matched
+                    if not matched_ports and (
+                        any(is_elgato_audio_hint(d) for d in assigned_devs)
+                        or is_elgato_audio_hint(ch_name_low)
+                        or is_elgato_audio_hint(ch_id_low)
+                        or (not assigned_devs and ch_id_low in ("mic", "elgato_wave_xlr", "microphone"))
+                    ):
+                        for clean_p in candidate_ports:
+                            if is_elgato_audio_hint(clean_p):
+                                matched_ports.append(clean_p)
+
+                    # Priority 3: General token/name matching against channel ID or friendly name
+                    if not matched_ports:
+                        for clean_p in candidate_ports:
                             p_low = clean_p.lower()
-                            if ch_id in ("mic", "elgato_wave_xlr", "microphone") or "wave" in ch_id_low or "elgato" in ch_id_low or "xlr dock" in ch_name_low or "wave" in ch_name_low:
-                                from .elgato_wave import is_elgato_audio_hint
-                                if is_elgato_audio_hint(clean_p):
-                                    matched_node = clean_p.rsplit(":", 1)[0]
-                                    is_mono = "mono" in p_low
-                                    break
-                            elif "fefine" in ch_id_low or "fifine" in ch_id_low or "fefine" in ch_name_low or "fifine" in ch_name_low:
-                                if "fifine" in p_low or "fefine" in p_low or "3142" in p_low:
-                                    matched_node = clean_p.rsplit(":", 1)[0]
-                                    is_mono = "mono" in p_low
-                                    break
-                            elif any(dev in p_low for dev in assigned_devs if len(dev) >= 3 and dev != "system capture"):
-                                matched_node = clean_p.rsplit(":", 1)[0]
-                                is_mono = "mono" in p_low
-                                break
-                            elif ch_id_low in p_low or (len(ch_name_low) >= 3 and ch_name_low in p_low):
-                                matched_node = clean_p.rsplit(":", 1)[0]
-                                is_mono = "mono" in p_low
-                                break
+                            if (len(ch_id_low) >= 3 and ch_id_low not in ("mic", "microphone", "input") and ch_id_low in p_low) or (
+                                len(ch_name_low) >= 3 and ch_name_low not in ("mic", "microphone", "input") and ch_name_low in p_low
+                            ):
+                                matched_ports.append(clean_p)
 
-                    if matched_node:
+                    matched_ports = _filter_mic_candidate_ports(matched_ports)
+                    if matched_ports:
+                        matched_node = matched_ports[0].rsplit(":", 1)[0]
+                        node_ports = [p.lower() for p in matched_ports if p.rsplit(":", 1)[0] == matched_node]
+                        is_mono = ("mono" in matched_node.lower()) or (
+                            bool(node_ports) and all(p.endswith("_mono") or p.endswith(":capture_mono") for p in node_ports)
+                        )
                         if matched_node not in target_map:
                             target_map[matched_node] = {"channels": 1 if is_mono else 2, "is_sink": False, "keys": set()}
-                        target_map[matched_node]["keys"].add(ch_id)
+                        target_map[matched_node]["keys"].add(ch_id_low)
+                        target_map[matched_node]["keys"].add(matched_node.lower())
 
-        # 3. Direct Physical Hardware Input Device Capture
+        # 3. Direct Physical Hardware Input Device Capture (all ALSA USB/PCI/UCM devices; BlueZ only if assigned)
         if hasattr(self, "hardware_mgr") and self.hardware_mgr:
             clean_all_ports = [re.sub(r'^\d+\s+', '', p).strip() for p in all_ports]
             for dev_k, dev in getattr(self.hardware_mgr, "discovered_devices", {}).items():
@@ -529,11 +594,27 @@ class MultiChannelPeakMonitor:
                         not _is_loopback_ucm_source(s.get("name", ""), s.get("description", ""))
                         for s in dev_sources
                     )
+                    dev_k_low = str(dev_k).lower().strip()
+                    clean_k = normalize_device_target(dev_k_low).replace("usb-", "").strip()
+
                     for src in dev_sources:
-                        src_name = src.get("name")
+                        src_name = str(src.get("name") or "").strip()
                         src_desc = src.get("description", "")
                         if not src_name:
                             continue
+                        if src_name.startswith("bluez_input_internal."):
+                            continue
+                        # Never keep an unsolicited background pw-record open on a Bluetooth headset mic
+                        # while in A2DP stereo (WirePlumber autoswitch would downgrade stereo to mono HFP).
+                        # Allow capture automatically when the headset's active PipeWire profile IS HFP/HSP,
+                        # or when the user explicitly assigned the BT mic to a channel above.
+                        if src_name.startswith("bluez_input.") and src_name not in target_map:
+                            hfp_active = (
+                                hasattr(self.hardware_mgr, "is_bluetooth_hfp_active")
+                                and self.hardware_mgr.is_bluetooth_hfp_active(dev_k) is True
+                            )
+                            if not hfp_active:
+                                continue
                         # Never let hardware loopback or raw multi-channel parent nodes pollute
                         # a device's Vocal Input Signal meter when dedicated UCM Mic sources exist.
                         if has_non_loopback and _is_loopback_ucm_source(src_name, src_desc):
@@ -541,27 +622,31 @@ class MultiChannelPeakMonitor:
                         if has_ucm_mic and ".hifi__" not in src_name.lower():
                             continue
 
-                        src_ports = [p.lower() for p in clean_all_ports if p.startswith(f"{src_name}:") and (":capture_" in p.lower() or ":output_" in p.lower())]
+                        src_ports = [
+                            p.lower()
+                            for p in clean_all_ports
+                            if p.startswith(f"{src_name}:") and (":capture_" in p.lower() or ":output_" in p.lower())
+                        ]
                         is_mono = ("mono" in src_name.lower()) or (
                             bool(src_ports) and all(p.endswith("_mono") or p.endswith(":capture_mono") for p in src_ports)
                         )
                         ch_cnt = 1 if is_mono else 2
                         if src_name not in target_map:
                             target_map[src_name] = {"channels": ch_cnt, "is_sink": False, "keys": set()}
-                        target_map[src_name]["keys"].add(dev_k)
-                        clean_k = dev_k.replace("alsa_card.", "").replace("usb-", "")
-                        target_map[src_name]["keys"].add(clean_k)
+                        # Always store normalized lowercase keys so get_channel_stereo_peaks() matches EVERY device
+                        target_map[src_name]["keys"].add(dev_k_low)
+                        if clean_k:
+                            target_map[src_name]["keys"].add(clean_k)
+                        target_map[src_name]["keys"].add(src_name.lower())
 
-        # Prune processes for targets no longer active
+        # Prune processes for targets no longer active (reap outside lock)
+        stale_procs = []
         with self._lock:
             for target_node in list(self._channel_procs.keys()):
                 if target_node not in target_map:
                     proc = self._channel_procs.pop(target_node, None)
                     if proc:
-                        try:
-                            proc.kill()
-                        except Exception:
-                            pass
+                        stale_procs.append(proc)
                     self._channel_proc_channels.pop(target_node, None)
 
             # Prune stale target peaks for targets no longer active
@@ -579,10 +664,14 @@ class MultiChannelPeakMonitor:
             if self.pipewire_mgr:
                 for ch in getattr(self.pipewire_mgr, "channels", []):
                     cid = ch.get("id")
-                    if cid and cid not in mapped_keys:
-                        self._channel_peaks[cid] = {"left": 0.0, "right": 0.0, "peak": 0.0}
+                    cid_low = str(cid or "").lower().strip()
+                    if cid and cid_low not in mapped_keys and cid not in mapped_keys:
+                        self._channel_peaks[cid_low] = {"left": 0.0, "right": 0.0, "peak": 0.0}
                         self.peaks[cid] = {"left": 0.0, "right": 0.0, "peak": 0.0}
                         self.peaks[f"wavecontroller_channel_{cid}"] = {"left": 0.0, "right": 0.0, "peak": 0.0}
+
+        for proc in stale_procs:
+            self._reap_proc(proc)
 
         # Spawn processes for new unique target nodes (outside lock)
         new_nodes_spawned = False
@@ -605,11 +694,12 @@ class MultiChannelPeakMonitor:
 
         if new_nodes_spawned:
             time.sleep(0.04) # Allow PipeWire adapter to register destination meter ports
+            incoming_with_ids = None
 
         # Explicit 1:1 Patch Linking & Ingestion Audit (Sever WirePlumber fallbacks & rogue links)
-        self._link_and_audit_channel_monitors(target_map, all_ports)
+        self._link_and_audit_channel_monitors(target_map, all_ports, incoming_with_ids=incoming_with_ids)
 
-    def _link_and_audit_channel_monitors(self, target_map: dict, all_ports: list):
+    def _link_and_audit_channel_monitors(self, target_map: dict, all_ports: list, incoming_with_ids: dict = None):
         """
         Explicitly links per-channel meters directly to their designated submix or source monitor ports,
         and severs any rogue or WirePlumber fallback links (e.g. from WaveController_personal_mix_Sink).
@@ -640,7 +730,7 @@ class MultiChannelPeakMonitor:
             # 1. Ingestion Audit: Check existing links and sever rogue ones
             existing_meter_links = {}
             try:
-                incoming = pw_list_incoming_links(with_ids=True)
+                incoming = incoming_with_ids if incoming_with_ids is not None else pw_list_incoming_links(with_ids=True)
                 for current_meter, raw_srcs in incoming.items():
                     if not current_meter.startswith("wave_meter_"):
                         continue
@@ -676,17 +766,42 @@ class MultiChannelPeakMonitor:
                     mono_srcs = [p for p in src_ports if "mono" in p.lower()] or list(src_ports)
                     for mono_src in mono_srcs:
                         dest_mono = f"{node_name}:input_MONO"
+                        dest_fl = f"{node_name}:input_FL"
+                        dest_fr = f"{node_name}:input_FR"
                         src_target = mono_src.split()[0] if mono_src and mono_src.split()[0].isdigit() else mono_src
-                        if mono_src not in existing_meter_links.get(dest_mono, set()) and src_target not in existing_meter_links.get(dest_mono, set()):
+                        already_linked = any(
+                            mono_src in existing_meter_links.get(d, set())
+                            or src_target in existing_meter_links.get(d, set())
+                            for d in (dest_mono, dest_fl, dest_fr)
+                        )
+                        if not already_linked:
                             pw_link_ports(src_target, dest_mono)
-                            pw_link_ports(src_target, f"{node_name}:input_FL")
-                            pw_link_ports(src_target, f"{node_name}:input_FR")
+                            pw_link_ports(src_target, dest_fl)
+                            pw_link_ports(src_target, dest_fr)
                 else:
-                    fl_srcs = [p for p in src_ports if p.lower().endswith("fl") or p.lower().endswith("aux0") or p.lower().endswith("_l")]
-                    fr_srcs = [p for p in src_ports if p.lower().endswith("fr") or p.lower().endswith("aux1") or p.lower().endswith("_r")]
+                    has_aux0 = any(p.lower().endswith("aux0") for p in src_ports)
+                    fl_srcs = [
+                        p for p in src_ports
+                        if p.lower().endswith("fl")
+                        or p.lower().endswith("aux0")
+                        or (not has_aux0 and p.lower().endswith("aux1"))
+                        or p.lower().endswith("_l")
+                    ]
+                    fr_srcs = [
+                        p for p in src_ports
+                        if p.lower().endswith("fr")
+                        or (has_aux0 and p.lower().endswith("aux1"))
+                        or (not has_aux0 and p.lower().endswith("aux2"))
+                        or p.lower().endswith("_r")
+                    ]
                     if not fl_srcs and not fr_srcs:
-                        fl_srcs = [p for p in src_ports if p.endswith("1")]
-                        fr_srcs = [p for p in src_ports if p.endswith("2")]
+                        has_zero_num = any(p.lower().endswith("_0") for p in src_ports)
+                        if has_zero_num:
+                            fl_srcs = [p for p in src_ports if p.endswith("_0")]
+                            fr_srcs = [p for p in src_ports if p.endswith("_1")]
+                        else:
+                            fl_srcs = [p for p in src_ports if p.endswith("1")]
+                            fr_srcs = [p for p in src_ports if p.endswith("2")]
 
                     for fl_src in fl_srcs:
                         dest_fl = f"{node_name}:input_FL"
@@ -735,27 +850,50 @@ class MultiChannelPeakMonitor:
 
     def _do_refresh_discovery(self):
         """Executes full PipeWire target discovery, process management, and link auditing in the background."""
-        self._refresh_channel_monitors()
+        # Fetch PipeWire ports & incoming links ONCE per discovery cycle (3 queries instead of 9)
+        try:
+            out_ports_with_ids = pw_list_ports("out", with_ids=True)
+            in_ports_clean = pw_list_ports("in", with_ids=False)
+            incoming_with_ids = pw_list_incoming_links(with_ids=True)
+        except Exception:
+            out_ports_with_ids = None
+            in_ports_clean = None
+            incoming_with_ids = None
 
-        curr_target, curr_ch = self._discover_mic_target()
+        out_ports_clean = (
+            [re.sub(r"^\d+\s+", "", p).strip() for p in out_ports_with_ids]
+            if out_ports_with_ids is not None
+            else None
+        )
+        incoming_clean = (
+            {
+                dest: {re.sub(r"^\d+\s+", "", s).strip() for s in srcs}
+                for dest, srcs in incoming_with_ids.items()
+            }
+            if incoming_with_ids is not None
+            else None
+        )
+
+        self._refresh_channel_monitors(all_ports=out_ports_with_ids, incoming_with_ids=incoming_with_ids)
+
+        curr_target, curr_ch = self._discover_mic_target(out_ports=out_ports_clean)
         with self._lock:
             need_mic_restart = (curr_target != getattr(self, "mic_target", None) or not self.mic_proc or self.mic_proc.poll() is not None)
             old_mic_proc = self.mic_proc if need_mic_restart else None
 
+        restarted_global = False
         if need_mic_restart:
             if old_mic_proc:
                 exit_status = old_mic_proc.poll()
                 if exit_status is not None:
                     log.warning("Physical microphone capture process exited with status %s; restarting", exit_status)
-                try:
-                    old_mic_proc.terminate()
-                except Exception:
-                    pass
+                self._reap_proc(old_mic_proc)
             new_mic_proc = (
                 self._open_pw_record('wave_mic_monitor', target=curr_target, channels=curr_ch)
                 if curr_target
                 else None
             )
+            restarted_global = True
             with self._lock:
                 self.mic_target = curr_target
                 self.mic_channels = curr_ch
@@ -766,24 +904,26 @@ class MultiChannelPeakMonitor:
                 self._mic_no_data_warning_emitted = False
                 self._mic_data_seen = False
 
-        curr_sink_target = self._discover_sink_target()
+        curr_sink_target = self._discover_sink_target(out_ports=out_ports_clean)
         with self._lock:
             need_sink_restart = (curr_sink_target != getattr(self, "sink_target", None) or not self.sink_proc or self.sink_proc.poll() is not None)
             old_sink_proc = self.sink_proc if need_sink_restart else None
 
         if need_sink_restart:
             if old_sink_proc:
-                try:
-                    old_sink_proc.terminate()
-                except Exception:
-                    pass
+                self._reap_proc(old_sink_proc)
             new_sink_proc = self._open_pw_record('wave_sink_monitor', target=curr_sink_target, channels=2, is_sink=True)
+            restarted_global = True
             with self._lock:
                 self.sink_target = curr_sink_target
                 self.sink_proc = new_sink_proc
 
-        self._link_mic_monitor()
-        self._link_sink_monitor()
+        if restarted_global:
+            in_ports_clean = None
+            incoming_clean = None
+
+        self._link_mic_monitor(out_ports=out_ports_clean, incoming_links=incoming_clean)
+        self._link_sink_monitor(out_ports=out_ports_clean, in_ports_all=in_ports_clean, incoming_links=incoming_clean)
 
     def _run_capture_loop(self):
         """Pure real-time 40 FPS audio capture and peak calculation loop without blocking subprocess calls."""
@@ -836,9 +976,10 @@ class MultiChannelPeakMonitor:
                 # Read per-channel monitor peaks for all active channel sinks
                 for target_node, proc in ch_items:
                     if proc and proc.poll() is None:
-                        proc_ch = self._channel_proc_channels.get(target_node, 2)
+                        with self._lock:
+                            proc_ch = self._channel_proc_channels.get(target_node, 2)
+                            cur = dict(getattr(self, "_target_peaks", {}).get(target_node, {"left": 0.0, "right": 0.0}))
                         raw_cl, raw_cr = self._drain_and_calc_peaks(proc, channels=proc_ch)
-                        cur = getattr(self, "_target_peaks", {}).get(target_node, {"left": 0.0, "right": 0.0})
                         cl = cur.get("left", 0.0)
                         cr = cur.get("right", 0.0)
 
@@ -855,22 +996,37 @@ class MultiChannelPeakMonitor:
                         val_l = 0.0 if cl < 0.002 else cl
                         val_r = 0.0 if cr < 0.002 else cr
                         peak_data = {"left": val_l, "right": val_r, "peak": max(val_l, val_r)}
-                        if not hasattr(self, "_target_peaks"):
-                            self._target_peaks = {}
-                        self._target_peaks[target_node] = peak_data
+                        with self._lock:
+                            if not hasattr(self, "_target_peaks"):
+                                self._target_peaks = {}
+                            self._target_peaks[target_node] = peak_data
 
-                # Aggregate per-channel peaks across all monitored targets
+                # Aggregate per-channel peaks across all monitored targets (normalized lowercase keys for universal device lookup)
+                with self._lock:
+                    target_peaks_snap = list(getattr(self, "_target_peaks", {}).items())
+                    target_keys_snap = dict(getattr(self, "_target_keys", {}))
+
                 new_channel_peaks = {}
-                for target_node, peak_data in getattr(self, "_target_peaks", {}).items():
-                    assoc_keys = getattr(self, "_target_keys", {}).get(target_node, set())
+                for target_node, peak_data in target_peaks_snap:
+                    assoc_keys = target_keys_snap.get(target_node, set())
                     for key in assoc_keys:
-                        if key not in new_channel_peaks:
-                            new_channel_peaks[key] = {"left": peak_data["left"], "right": peak_data["right"], "peak": peak_data["peak"]}
+                        key_low = str(key).lower().strip()
+                        if not key_low:
+                            continue
+                        if key_low not in new_channel_peaks:
+                            new_channel_peaks[key_low] = {"left": peak_data["left"], "right": peak_data["right"], "peak": peak_data["peak"]}
                         else:
-                            new_channel_peaks[key]["left"] = max(new_channel_peaks[key]["left"], peak_data["left"])
-                            new_channel_peaks[key]["right"] = max(new_channel_peaks[key]["right"], peak_data["right"])
-                            new_channel_peaks[key]["peak"] = max(new_channel_peaks[key]["peak"], peak_data["peak"])
-                    new_channel_peaks[target_node] = peak_data
+                            new_channel_peaks[key_low]["left"] = max(new_channel_peaks[key_low]["left"], peak_data["left"])
+                            new_channel_peaks[key_low]["right"] = max(new_channel_peaks[key_low]["right"], peak_data["right"])
+                            new_channel_peaks[key_low]["peak"] = max(new_channel_peaks[key_low]["peak"], peak_data["peak"])
+                    tn_low = str(target_node).lower().strip()
+                    if tn_low:
+                        if tn_low not in new_channel_peaks:
+                            new_channel_peaks[tn_low] = {"left": peak_data["left"], "right": peak_data["right"], "peak": peak_data["peak"]}
+                        else:
+                            new_channel_peaks[tn_low]["left"] = max(new_channel_peaks[tn_low]["left"], peak_data["left"])
+                            new_channel_peaks[tn_low]["right"] = max(new_channel_peaks[tn_low]["right"], peak_data["right"])
+                            new_channel_peaks[tn_low]["peak"] = max(new_channel_peaks[tn_low]["peak"], peak_data["peak"])
 
                 with self._lock:
                     self._channel_peaks = new_channel_peaks
@@ -907,7 +1063,6 @@ class MultiChannelPeakMonitor:
                 s_r = 0.0 if sink_r < 0.002 else sink_r
 
                 with self._lock:
-                    self._last_sink_peaks = {"left": s_l, "right": s_r, "peak": max(s_l, s_r)}
                     self._last_mic_peaks = {"left": m_l, "right": m_r, "peak": max(m_l, m_r)}
 
                     for channel_id in ["mic", "microphone", "elgato_wave_xlr", "wave_xlr", "input", "system_capture"]:
@@ -961,16 +1116,21 @@ class MultiChannelPeakMonitor:
                                         * max(0.0, min(1.5, master_state.get("volume", 80) / 100.0))
                                         * mix_vol_frac
                                     )
-                                    is_source = channel.get("type") == "source" or any(
-                                        token in channel_id.lower()
-                                        for token in ("mic", "microphone", "elgato_wave", "wave_xlr", "capture_mono")
-                                    )
-                                    if is_source:
-                                        c_l, c_r = m_l, m_r
-                                    else:
-                                        channel_peak = self._channel_peaks.get(channel_id, {"left": 0.0, "right": 0.0})
+                                    ch_id_low = channel_id.lower().strip()
+                                    is_primary_mic = ch_id_low in ("mic", "microphone", "elgato_wave_xlr", "wave_xlr", "input", "system_capture")
+                                    is_source = channel.get("type") == "source" or is_primary_mic
+                                    if ch_id_low in self._channel_peaks:
+                                        channel_peak = self._channel_peaks[ch_id_low]
                                         c_l = channel_peak.get("left", 0.0)
                                         c_r = channel_peak.get("right", 0.0)
+                                        if is_primary_mic and c_l <= 0.0 and c_r <= 0.0:
+                                            c_l, c_r = m_l, m_r
+                                    elif is_primary_mic:
+                                        c_l, c_r = m_l, m_r
+                                    elif is_source:
+                                        c_l, c_r = 0.0, 0.0
+                                    else:
+                                        c_l, c_r = 0.0, 0.0
                                     mix_accum_l = max(mix_accum_l, c_l * channel_scale)
                                     mix_accum_r = max(mix_accum_r, c_r * channel_scale)
 
@@ -989,9 +1149,12 @@ class MultiChannelPeakMonitor:
                     if self.pipewire_mgr:
                         for channel in getattr(self.pipewire_mgr, "channels", []):
                             channel_id = channel.get("id")
-                            if not channel_id or channel.get("type") == "source":
+                            if not channel_id:
                                 continue
-                            channel_peak = self._channel_peaks.get(channel_id, {"left": 0.0, "right": 0.0, "peak": 0.0})
+                            ch_id_low = channel_id.lower().strip()
+                            if channel.get("type") == "source" and ch_id_low in ("mic", "microphone", "elgato_wave_xlr", "wave_xlr", "input", "system_capture"):
+                                continue
+                            channel_peak = self._channel_peaks.get(ch_id_low, {"left": 0.0, "right": 0.0, "peak": 0.0})
                             self.peaks[channel_id] = channel_peak
                             self.peaks[f"wavecontroller_channel_{channel_id}"] = channel_peak
                     else:
@@ -1004,62 +1167,78 @@ class MultiChannelPeakMonitor:
             time.sleep(0.025) # 40 FPS
 
     def get_channel_stereo_peaks(self, channel_id: str) -> tuple:
-        with self._lock:
+        if os.environ.get("WAVECONTROLLER_EMU_SANDBOX") == "1" and os.environ.get("WAVECONTROLLER_EMU_SOCK"):
             ch_low = str(channel_id).lower().strip()
-
-            # 1. Primary Physical Microphone Channels & Source Channels
-            if ch_low in ("mic", "elgato_wave_xlr", "wave_xlr", "microphone", "input", "system_capture"):
-                mic_p = getattr(self, "_last_mic_peaks", {})
-                if mic_p and (mic_p.get("left", 0.0) > 0.0 or mic_p.get("right", 0.0) > 0.0):
-                    return mic_p.get("left", 0.0), mic_p.get("right", 0.0)
-
-            if self.pipewire_mgr:
-                for ch in getattr(self.pipewire_mgr, "channels", []):
-                    if ch.get("id", "").lower() == ch_low and ch.get("type") == "source":
-                        mic_p = getattr(self, "_last_mic_peaks", {})
-                        if mic_p and (mic_p.get("left", 0.0) > 0.0 or mic_p.get("right", 0.0) > 0.0):
-                            return mic_p.get("left", 0.0), mic_p.get("right", 0.0)
-
-            # 2. Per-Channel Dedicated Isolated VU Meter Process Peaks
-            if ch_low in self._channel_peaks:
-                p = self._channel_peaks[ch_low]
-                return p.get("left", 0.0), p.get("right", 0.0)
-
-            # 3. Check assigned device tokens for source channels in _channel_peaks
-            if self.pipewire_mgr:
-                assigned_devs = self.pipewire_mgr.get_assigned_apps(channel_id)
-                for dev in assigned_devs:
-                    dev_low = str(dev).lower().strip()
-                    if dev_low in self._channel_peaks:
-                        p = self._channel_peaks[dev_low]
-                        return p.get("left", 0.0), p.get("right", 0.0)
-                    tokens = self.pipewire_mgr._get_match_tokens(dev) if hasattr(self.pipewire_mgr, "_get_match_tokens") else {dev_low}
-                    for tok in tokens:
-                        if tok in self._channel_peaks:
-                            p = self._channel_peaks[tok]
-                            return p.get("left", 0.0), p.get("right", 0.0)
-
-            # 4. Fallback to _last_mic_peaks if source channel
-            if ch_low in ("mic", "elgato_wave_xlr", "wave_xlr", "microphone", "input", "system_capture"):
-                mic_p = getattr(self, "_last_mic_peaks", {})
-                if mic_p:
-                    return mic_p.get("left", 0.0), mic_p.get("right", 0.0)
-
-            # Return 0.0 for quiet, unassigned, or secondary mics — Strict Zero Cross-Bleed!
+            if ch_low in ("mic", "elgato_wave_xlr", "wave_xlr", "microphone", "input", "system_capture") or "elgato" in ch_low:
+                now = time.monotonic()
+                if (now - getattr(self, "_emu_peak_ts", 0.0)) >= 0.04:
+                    from .elgato_wave import _emu_rpc
+                    resp = _emu_rpc({"cmd": "get_sim_peak"}, timeout=0.15)
+                    self._emu_peak_val = float((resp or {}).get("peak", 0.0))
+                    self._emu_peak_ts = now
+                val = max(0.0, min(1.0, float(getattr(self, "_emu_peak_val", 0.0))))
+                return val, val
             return 0.0, 0.0
+
+        # Grab atomic snapshots under self._lock first so pipewire_mgr lookups never nest locks
+        with self._lock:
+            ch_peaks = self._channel_peaks
+            last_mic = getattr(self, "_last_mic_peaks", {})
+
+        ch_low = str(channel_id).lower().strip()
+        is_primary_mic_alias = ch_low in ("mic", "elgato_wave_xlr", "wave_xlr", "microphone", "input", "system_capture")
+
+        # 1. Per-Channel / Per-Device Dedicated Isolated VU Meter Process Peaks (checked FIRST
+        # so every USB, PCI, UCM, Elgato, and BlueZ device gets its own isolated real-time meter
+        # with strict zero cross-bleed between multiple microphones).
+        if ch_low in ch_peaks:
+            p = ch_peaks[ch_low]
+            l_val, r_val = p.get("left", 0.0), p.get("right", 0.0)
+            if l_val > 0.0 or r_val > 0.0 or not is_primary_mic_alias:
+                return l_val, r_val
+
+        # 2. Check assigned device identifiers for source channels in _channel_peaks
+        if self.pipewire_mgr:
+            from wavecontroller.engine.graph.stream_resolver import normalize_device_target
+            assigned_devs = self.pipewire_mgr.get_assigned_apps(channel_id)
+            for dev in assigned_devs:
+                dev_low = str(dev).lower().strip()
+                if dev_low in ch_peaks:
+                    p = ch_peaks[dev_low]
+                    return p.get("left", 0.0), p.get("right", 0.0)
+                norm_dev = normalize_device_target(dev_low).replace("usb-", "").strip()
+                if norm_dev and norm_dev in ch_peaks:
+                    p = ch_peaks[norm_dev]
+                    return p.get("left", 0.0), p.get("right", 0.0)
+                tokens = self.pipewire_mgr._get_match_tokens(dev) if hasattr(self.pipewire_mgr, "_get_match_tokens") else {dev_low}
+                for tok in tokens:
+                    tok_low = str(tok).lower().strip()
+                    if tok_low in ch_peaks:
+                        p = ch_peaks[tok_low]
+                        return p.get("left", 0.0), p.get("right", 0.0)
+
+        # 3. Primary Physical Microphone Fallback (wave_mic_monitor) — strictly primary mic aliases only,
+        # NEVER bleed primary mic onto secondary USB/BT mics or unassigned channels!
+        if is_primary_mic_alias:
+            if last_mic:
+                return last_mic.get("left", 0.0), last_mic.get("right", 0.0)
+
+        # Return 0.0 for quiet, unassigned, or secondary mics — Strict Zero Cross-Bleed!
+        return 0.0, 0.0
 
     def get_app_stereo_peaks(self, app_token: str) -> tuple:
         with self._lock:
-            a_low = str(app_token).lower().strip()
-            if a_low in self._channel_peaks:
-                p = self._channel_peaks[a_low]
+            ch_peaks = self._channel_peaks
+        a_low = str(app_token).lower().strip()
+        if a_low in ch_peaks:
+            p = ch_peaks[a_low]
+            return p.get("left", 0.0), p.get("right", 0.0)
+        tokens = self.pipewire_mgr._get_match_tokens(app_token) if (self.pipewire_mgr and hasattr(self.pipewire_mgr, "_get_match_tokens")) else {a_low}
+        for tok in tokens:
+            if tok in ch_peaks:
+                p = ch_peaks[tok]
                 return p.get("left", 0.0), p.get("right", 0.0)
-            tokens = self.pipewire_mgr._get_match_tokens(app_token) if (self.pipewire_mgr and hasattr(self.pipewire_mgr, "_get_match_tokens")) else {a_low}
-            for tok in tokens:
-                if tok in self._channel_peaks:
-                    p = self._channel_peaks[tok]
-                    return p.get("left", 0.0), p.get("right", 0.0)
-            return 0.0, 0.0
+        return 0.0, 0.0
 
     def get_channel_peak(self, channel_id: str) -> float:
         l, r = self.get_channel_stereo_peaks(channel_id)

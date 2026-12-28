@@ -51,6 +51,16 @@ from ..utils.logger import get_logger
 log = get_logger("UpdaterDialog")
 
 _ACTIVE_DIALOG = None
+_AUTO_UPDATE_CHECK_IN_FLIGHT = False
+_DISMISSED_VERSIONS_SESSION: set[str] = set()
+
+
+def reset_updater_session_state() -> None:
+    """Resets in-flight and per-session dismissed version state (primarily for tests)."""
+    global _ACTIVE_DIALOG, _AUTO_UPDATE_CHECK_IN_FLIGHT
+    _ACTIVE_DIALOG = None
+    _AUTO_UPDATE_CHECK_IN_FLIGHT = False
+    _DISMISSED_VERSIONS_SESSION.clear()
 
 
 def _open_external_url(url: str, parent_win: Optional[Gtk.Window] = None) -> None:
@@ -117,17 +127,39 @@ def _request_clean_restart_quit(parent_win: Optional[Gtk.Window]) -> None:
 
 def check_for_update_on_startup(parent: Gtk.Widget) -> None:
     """
-    Automatic silent startup update check: fetches the remote `version` file off-thread
+    Automatic silent startup/restore update check: fetches the remote `version` file off-thread
     and presents the enclosed updater modal only when a strictly newer release exists.
     """
+    check_for_update_with_local_version(parent, resolve_local_version())
+
+
+def check_for_update_with_local_version(
+    parent: Gtk.Widget,
+    local_ver: str,
+    force: bool = False,
+) -> None:
+    """
+    Runs an automatic update check against a specific local version string (also used by
+    `--fake-version` testing). Safe to invoke repeatedly (e.g. when restoring from system tray):
+    deduplicates in-flight checks, avoids stacking multiple modals, and skips re-opening a
+    version already dismissed in the current session.
+    """
+    global _AUTO_UPDATE_CHECK_IN_FLIGHT
+    if _ACTIVE_DIALOG is not None or _AUTO_UPDATE_CHECK_IN_FLIGHT:
+        return
+    _AUTO_UPDATE_CHECK_IN_FLIGHT = True
+
+    import os
+
+    force_test_check = force or bool(os.environ.get("WAVECONTROLLER_FAKE_VERSION", "").strip())
     repo = resolve_repo()
-    local_ver = resolve_local_version()
 
     def _worker():
         try:
             remote_ver = fetch_remote_version(repo)
         except Exception as e:
-            log.debug("Startup update check skipped (%s): %s", repo, e)
+            log.debug("Automatic update check skipped (%s): %s", repo, e)
+            GLib.idle_add(_clear_in_flight)
             return
 
         if not is_newer_version(remote_ver, local_ver):
@@ -137,6 +169,7 @@ def check_for_update_on_startup(parent: Gtk.Widget) -> None:
                 remote_ver,
                 repo,
             )
+            GLib.idle_add(_clear_in_flight)
             return
 
         log.info(
@@ -148,10 +181,24 @@ def check_for_update_on_startup(parent: Gtk.Widget) -> None:
         mode = detect_install_mode()
         changed_sys = ()
         if mode != InstallMode.SYSTEM_PACKAGE:
-            changed_sys = check_remote_system_files_changed(repo)
-        GLib.idle_add(_present_from_idle, parent, repo, local_ver, remote_ver, changed_sys)
+            changed_sys = check_remote_system_files_changed(repo, remote_version=remote_ver)
+        GLib.idle_add(
+            _present_from_idle,
+            parent,
+            repo,
+            local_ver,
+            remote_ver,
+            changed_sys,
+            force_test_check,
+        )
 
     threading.Thread(target=_worker, name="wc-startup-update-check", daemon=True).start()
+
+
+def _clear_in_flight() -> bool:
+    global _AUTO_UPDATE_CHECK_IN_FLIGHT
+    _AUTO_UPDATE_CHECK_IN_FLIGHT = False
+    return False
 
 
 def _present_from_idle(
@@ -160,7 +207,14 @@ def _present_from_idle(
     local_ver: str,
     remote_ver: str,
     changed_system_files: tuple[str, ...] = (),
+    force_test_check: bool = False,
 ) -> bool:
+    global _AUTO_UPDATE_CHECK_IN_FLIGHT
+    _AUTO_UPDATE_CHECK_IN_FLIGHT = False
+    if _ACTIVE_DIALOG is not None:
+        return False
+    if (not force_test_check) and (remote_ver in _DISMISSED_VERSIONS_SESSION):
+        return False
     parent_win = _resolve_parent_window(parent)
     if parent_win is not None and not parent_win.get_visible():
         return False
@@ -172,6 +226,22 @@ def _present_from_idle(
         changed_system_files=changed_system_files,
     )
     return False
+
+
+def _resolve_visible_parent(parent: Gtk.Widget) -> Gtk.Widget:
+    """Falls back to any visible toplevel window if `parent` closed mid-network-request."""
+    parent_win = _resolve_parent_window(parent)
+    if parent_win is not None and parent_win.get_visible():
+        return parent
+    try:
+        toplevels = Gtk.Window.get_toplevels()
+        for idx in range(toplevels.get_n_items()):
+            win = toplevels.get_item(idx)
+            if isinstance(win, Gtk.Window) and win.get_visible():
+                return win
+    except Exception:
+        pass
+    return parent
 
 
 def check_for_update_interactive(
@@ -204,7 +274,7 @@ def check_for_update_interactive(
             mode = detect_install_mode()
             changed_sys = ()
             if mode != InstallMode.SYSTEM_PACKAGE:
-                changed_sys = check_remote_system_files_changed(repo)
+                changed_sys = check_remote_system_files_changed(repo, remote_version=remote_ver)
             GLib.idle_add(
                 _deliver_manual_available, parent, on_status, repo, local_ver, remote_ver, changed_sys
             )
@@ -228,8 +298,9 @@ def _deliver_manual_available(
     changed_system_files: tuple[str, ...] = (),
 ) -> bool:
     on_status(ManualCheckStatus(ManualCheckKind.UPDATE_AVAILABLE, remote_ver))
+    target_parent = _resolve_visible_parent(parent)
     show_updater_dialog(
-        parent,
+        target_parent,
         repo,
         local_ver,
         remote_ver,
@@ -337,6 +408,8 @@ def show_updater_dialog(
         global _ACTIVE_DIALOG
         if _ACTIVE_DIALOG is dialog:
             _ACTIVE_DIALOG = None
+        if stack.get_visible_child_name() == "available":
+            _DISMISSED_VERSIONS_SESSION.add(remote_version)
 
     if use_adw_dialog:
         dialog.connect("closed", _clear_active)

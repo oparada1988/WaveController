@@ -34,8 +34,10 @@ class MixerMatrixView(Gtk.Box):
             self.pipewire_mgr.add_external_change_listener(self._on_external_sync)
         else:
             self.pipewire_mgr.on_external_change_callback = self._on_external_sync
+        self._hw_listener_cb = None
         if self.hardware_mgr and hasattr(self.hardware_mgr, "add_hardware_listener"):
-            self.hardware_mgr.add_hardware_listener(lambda curr, changed: GLib.idle_add(self._on_hardware_sync, curr, changed))
+            self._hw_listener_cb = lambda curr, changed: GLib.idle_add(self._on_hardware_sync, curr, changed)
+            self.hardware_mgr.add_hardware_listener(self._hw_listener_cb)
         
         self.set_margin_top(16)
         self.set_margin_bottom(16)
@@ -168,8 +170,38 @@ class MixerMatrixView(Gtk.Box):
         content_box.add_controller(click_away)
         self.append(content_box)
 
-        # 40 FPS Timer to refresh meter levels and sync states
-        GLib.timeout_add(25, self._on_ui_tick)
+        # 40 FPS meter/state timer runs ONLY while this view is mapped (zero tray / hidden-tab wakeups)
+        self._ui_tick_id = None
+        self.connect("map", lambda _w: self._start_ui_tick())
+        self.connect("unmap", lambda _w: self._stop_ui_tick())
+        if self.get_mapped():
+            self._start_ui_tick()
+
+    def _start_ui_tick(self):
+        if self._ui_tick_id is None:
+            self._ui_tick_id = GLib.timeout_add(25, self._on_ui_tick)
+
+    def _stop_ui_tick(self):
+        if self._ui_tick_id is not None:
+            GLib.source_remove(self._ui_tick_id)
+            self._ui_tick_id = None
+
+    def cleanup(self):
+        """Stops UI tick timer and detaches all engine listeners & child providers."""
+        self._stop_ui_tick()
+        if hasattr(self.pipewire_mgr, "remove_external_change_listener"):
+            self.pipewire_mgr.remove_external_change_listener(self._on_external_sync)
+        if self._hw_listener_cb and self.hardware_mgr and hasattr(self.hardware_mgr, "remove_hardware_listener"):
+            self.hardware_mgr.remove_hardware_listener(self._hw_listener_cb)
+            self._hw_listener_cb = None
+        if getattr(self, "balance_led_btn", None) and hasattr(self.balance_led_btn, "cleanup"):
+            self.balance_led_btn.cleanup()
+        for card in list(self.channel_cards.values()):
+            if hasattr(card, "cleanup"):
+                card.cleanup()
+        for header in list(self.mix_headers.values()):
+            if hasattr(header, "cleanup"):
+                header.cleanup()
 
     def _show_fx_sidebar(self, channel_info):
         if (
@@ -213,7 +245,9 @@ class MixerMatrixView(Gtk.Box):
         # 2. Prune removed mixes from internal dict
         for m_id in list(self.mix_headers.keys()):
             if m_id not in current_mix_ids:
-                self.mix_headers.pop(m_id, None)
+                removed_header = self.mix_headers.pop(m_id, None)
+                if removed_header and hasattr(removed_header, "cleanup"):
+                    removed_header.cleanup()
 
         # 3. Prune removed matrix cells from internal dict
         for (ch_id, m_id) in list(self.matrix_cells.keys()):
@@ -554,16 +588,8 @@ class MixerMatrixView(Gtk.Box):
         color_swatch_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
         color_swatch_box.add_css_class("color-palette-grid")
 
-        CREATE_MIX_COLORS = [
-            ("#9146ff", "Stream Purple"),
-            ("#3584e4", "Ocean Blue"),
-            ("#00e5ff", "Cyber Cyan"),
-            ("#3db356", "Emerald Green"),
-            ("#ffb703", "Amber Gold"),
-            ("#ff7800", "Sunset Orange"),
-            ("#e05252", "Crimson Red"),
-            ("#f72585", "Neon Pink")
-        ]
+        from .mix_header import AVAILABLE_MIX_COLORS, _ensure_swatch_css
+        _ensure_swatch_css()
 
         selected_color_holder = {"color": "#9146ff"}
         color_buttons = {}
@@ -576,17 +602,12 @@ class MixerMatrixView(Gtk.Box):
                 else:
                     btn.remove_css_class("selected")
 
-        for hex_code, col_name in CREATE_MIX_COLORS:
+        for hex_code, col_name in AVAILABLE_MIX_COLORS:
             c_btn = Gtk.Button()
             c_btn.add_css_class("flat")
             c_btn.add_css_class("color-palette-btn")
             c_btn.set_size_request(26, 26)
             c_btn.set_tooltip_text(col_name)
-
-            dot_css = f".mix-c-{hex_code.replace('#', '')} {{ background-color: {hex_code}; border-radius: 13px; }}"
-            c_prov = Gtk.CssProvider()
-            c_prov.load_from_data(dot_css.encode())
-            c_btn.get_style_context().add_provider(c_prov, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
             c_btn.add_css_class(f"mix-c-{hex_code.replace('#', '')}")
 
             if hex_code == selected_color_holder["color"]:
@@ -611,8 +632,13 @@ class MixerMatrixView(Gtk.Box):
             nonlocal target_dev_keys
             target_options = [("default", "Default Output"), ("none", "None (Virtual Only)")]
             if self.hardware_mgr:
-                for dev in self.hardware_mgr.get_tracked_output_devices():
-                    key = dev.get("device_key", dev.get("name", ""))
+                out_list = (
+                    self.hardware_mgr.get_tracked_output_endpoints()
+                    if hasattr(self.hardware_mgr, "get_tracked_output_endpoints")
+                    else self.hardware_mgr.get_tracked_output_devices()
+                )
+                for dev in out_list:
+                    key = dev.get("endpoint_key") or dev.get("device_key", dev.get("name", ""))
                     name = dev.get("display_name", dev.get("name", "Audio Device"))
                     target_options.append((key, name))
 
@@ -620,6 +646,8 @@ class MixerMatrixView(Gtk.Box):
             target_dev_labels = [opt[1] for opt in target_options]
             target_combo.set_model(Gtk.StringList.new(target_dev_labels))
             target_combo.set_selected(0)
+            if target_dev_labels:
+                target_combo.set_tooltip_text(target_dev_labels[0])
             update_add_btn_state()
 
         def reset_create_mix_form():
@@ -632,6 +660,13 @@ class MixerMatrixView(Gtk.Box):
             select_create_color("#9146ff")
             update_add_btn_state()
 
+        def on_create_target_changed(combo, *_args):
+            idx = combo.get_selected()
+            model = combo.get_model()
+            if model is not None and 0 <= idx < model.get_n_items():
+                combo.set_tooltip_text(model.get_string(idx))
+            update_add_btn_state()
+
         refresh_create_mix_targets()
         popover.connect("notify::visible", lambda p, *args: refresh_create_mix_targets() if p.get_visible() else None)
         self._refresh_create_mix_targets = refresh_create_mix_targets
@@ -642,7 +677,7 @@ class MixerMatrixView(Gtk.Box):
             update_add_btn_state()
 
         type_combo.connect("notify::selected", on_type_changed)
-        target_combo.connect("notify::selected", update_add_btn_state)
+        target_combo.connect("notify::selected", on_create_target_changed)
 
         def on_name_changed(entry):
             txt = entry.get_text().strip()
@@ -942,6 +977,7 @@ class MixerMatrixView(Gtk.Box):
                     item_btn = Gtk.Button()
                     item_btn.add_css_class("flat")
                     item_btn.add_css_class("wave-sidebar-row")
+                    item_btn.set_tooltip_text(f"{app_name} ({app_bin})" if app_bin and app_bin.lower() != app_name.lower() else app_name)
 
                     item_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
                     resolved_ic = self.pipewire_mgr.resolve_icon_for_app(app_name) if self.pipewire_mgr else None
@@ -1021,6 +1057,7 @@ class MixerMatrixView(Gtk.Box):
                     item_btn = Gtk.Button()
                     item_btn.add_css_class("flat")
                     item_btn.add_css_class("wave-sidebar-row")
+                    item_btn.set_tooltip_text(f"{app_name} ({app_bin})" if app_bin and app_bin.lower() != app_name.lower() else app_name)
 
                     item_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
                     g_img = Gtk.Image()
@@ -1092,44 +1129,96 @@ class MixerMatrixView(Gtk.Box):
 
         def _on_game_search_changed(entry):
             nonlocal game_search_timer
-            if game_search_timer:
+            if game_search_timer is not None:
                 GLib.source_remove(game_search_timer)
+                game_search_timer = None
             text = entry.get_text()
-            game_search_timer = GLib.timeout_add(120, lambda: (populate_game_rows(text), False)[1])
 
+            def _run_search():
+                nonlocal game_search_timer
+                game_search_timer = None
+                populate_game_rows(text)
+                return False
+
+            game_search_timer = GLib.timeout_add(120, _run_search)
+
+        def _on_popover_closed(_p):
+            nonlocal game_search_timer
+            if game_search_timer is not None:
+                GLib.source_remove(game_search_timer)
+                game_search_timer = None
+
+        popover.connect("closed", _on_popover_closed)
         game_search_entry.connect("search-changed", _on_game_search_changed)
 
         def show_device_page(b=None):
             while dev_list_container.get_first_child():
                 dev_list_container.remove(dev_list_container.get_first_child())
 
-            input_devs = self.hardware_mgr.get_tracked_input_devices() if self.hardware_mgr else []
+            if self.hardware_mgr and hasattr(self.hardware_mgr, "get_tracked_input_endpoints"):
+                input_devs = self.hardware_mgr.get_tracked_input_endpoints()
+            else:
+                input_devs = self.hardware_mgr.get_tracked_input_devices() if self.hardware_mgr else []
             if not input_devs and self.hardware_mgr:
                 self.hardware_mgr.detect_connected_hardware()
-                input_devs = self.hardware_mgr.get_tracked_input_devices() or self.hardware_mgr.input_devices
-            
-            # Filter out hardware devices already configured as channels
-            configured_dev_names = {c.get("name", "").lower() for c in self.pipewire_mgr.channels}
-            for ch in self.pipewire_mgr.channels:
-                configured_dev_names.add(ch.get("id", "").lower())
+                if hasattr(self.hardware_mgr, "get_tracked_input_endpoints"):
+                    input_devs = self.hardware_mgr.get_tracked_input_endpoints() or self.hardware_mgr.input_devices
+                else:
+                    input_devs = self.hardware_mgr.get_tracked_input_devices() or self.hardware_mgr.input_devices
 
-            available_devs = [
-                d for d in input_devs
-                if self.hardware_mgr.get_device_display_name(d).lower() not in configured_dev_names
-                and not any(c in self.hardware_mgr.get_device_display_name(d).lower() for c in configured_dev_names if len(c) > 3)
-            ]
+            # Filter out hardware endpoints already configured as channels (supports multi-input interfaces!)
+            configured_names = {str(c.get("name", "")).lower().strip() for c in self.pipewire_mgr.channels}
+            configured_ids = {str(c.get("id", "")).lower().strip() for c in self.pipewire_mgr.channels}
+            configured_multi_pairs = {
+                (str(c.get("name", "")).lower().strip(), str(c.get("subtitle", "")).lower().strip())
+                for c in self.pipewire_mgr.channels
+                if str(c.get("subtitle", "")).strip()
+            }
+            configured_assigned = set()
+            for ch in self.pipewire_mgr.channels:
+                for a in (self.pipewire_mgr.get_assigned_apps(ch["id"]) if hasattr(self.pipewire_mgr, "get_assigned_apps") else []):
+                    configured_assigned.add(str(a).lower().strip())
+
+            def _is_endpoint_already_added(d: dict) -> bool:
+                ep_key = str(d.get("endpoint_key") or d.get("device_key") or "").lower().strip()
+                ep_node = str(d.get("node_name") or "").lower().strip()
+                ep_disp = str(d.get("display_name") or (self.hardware_mgr.get_device_display_name(d) if self.hardware_mgr else d.get("name", ""))).lower().strip()
+                if ep_key and ep_key in configured_assigned:
+                    return True
+                if ep_node and ep_node in configured_assigned:
+                    return True
+                if d.get("is_multi", False):
+                    card_low = str(d.get("card_name") or "").lower().strip()
+                    comp_low = str(d.get("compact_label") or d.get("short_label") or "").lower().strip()
+                    if card_low and comp_low and (card_low, comp_low) in configured_multi_pairs:
+                        return True
+                    if ep_disp and (ep_disp in configured_names or ep_disp in configured_assigned):
+                        return True
+                    return False
+                if ep_disp and (ep_disp in configured_names or ep_disp in configured_assigned):
+                    return True
+                if ep_disp:
+                    if any(cid in ep_disp for cid in configured_ids if len(cid) > 3 and cid != "mic"):
+                        return True
+                return False
+
+            available_devs = [d for d in input_devs if not _is_endpoint_already_added(d)]
 
             if available_devs:
                 for dev_info in available_devs:
-                    dev_name = self.hardware_mgr.get_device_display_name(dev_info)
+                    dev_name = dev_info.get("display_name") or (self.hardware_mgr.get_device_display_name(dev_info) if self.hardware_mgr else dev_info.get("name", "Input"))
                     dev_icon = dev_info.get("icon", "")
                     if not dev_icon or dev_icon == "network-offline-symbolic":
-                        dev_icon = self.hardware_mgr.get_device_icon(dev_info.get("device_key", dev_name))
+                        dev_icon = self.hardware_mgr.get_device_icon(dev_info.get("card_key") or dev_info.get("device_key", dev_name))
                     is_connected = dev_info.get("connected", True)
 
                     dev_item_btn = Gtk.Button()
                     dev_item_btn.add_css_class("flat")
                     dev_item_btn.add_css_class("wave-sidebar-row")
+                    tooltip_parts = [dev_name]
+                    if not is_connected:
+                        tooltip_parts.append("(Offline — will reconnect automatically when plugged in)")
+                    dev_item_btn.set_tooltip_text(" ".join(tooltip_parts))
 
                     d_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
                     d_img = Gtk.Image.new_from_icon_name(dev_icon)
@@ -1137,13 +1226,31 @@ class MixerMatrixView(Gtk.Box):
                     if not is_connected:
                         d_img.set_opacity(0.55)
 
-                    d_lbl = Gtk.Label(label=dev_name)
-                    d_lbl.set_hexpand(True)
-                    d_lbl.set_halign(Gtk.Align.START)
-                    d_lbl.set_ellipsize(Pango.EllipsizeMode.END)
-
                     d_row.append(d_img)
-                    d_row.append(d_lbl)
+
+                    if dev_info.get("is_multi"):
+                        d_text_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
+                        d_text_box.set_hexpand(True)
+                        d_text_box.set_valign(Gtk.Align.CENTER)
+
+                        d_primary = Gtk.Label(label=str(dev_info.get("short_label") or dev_name))
+                        d_primary.set_halign(Gtk.Align.START)
+                        d_primary.set_ellipsize(Pango.EllipsizeMode.END)
+                        d_text_box.append(d_primary)
+
+                        d_card = Gtk.Label(label=str(dev_info.get("card_name") or ""))
+                        d_card.add_css_class("mix-header-subtitle")
+                        d_card.set_halign(Gtk.Align.START)
+                        d_card.set_ellipsize(Pango.EllipsizeMode.END)
+                        d_text_box.append(d_card)
+
+                        d_row.append(d_text_box)
+                    else:
+                        d_lbl = Gtk.Label(label=dev_name)
+                        d_lbl.set_hexpand(True)
+                        d_lbl.set_halign(Gtk.Align.START)
+                        d_lbl.set_ellipsize(Pango.EllipsizeMode.END)
+                        d_row.append(d_lbl)
 
                     if not is_connected:
                         badge_lbl = Gtk.Label(label="Offline")
@@ -1160,14 +1267,26 @@ class MixerMatrixView(Gtk.Box):
 
                     def make_dev_click_handler(name, icon, d_info):
                         def handler(btn):
-                            dev_k = d_info.get("device_key", "")
+                            ep_k = d_info.get("endpoint_key") or d_info.get("device_key", "")
+                            ep_node = d_info.get("node_name", "")
                             dev_raw_name = d_info.get("name", "")
-                            assigned = [name]
-                            if dev_k and dev_k not in assigned:
-                                assigned.append(dev_k)
-                            if dev_raw_name and dev_raw_name not in assigned:
-                                assigned.append(dev_raw_name)
-                            self.pipewire_mgr.add_channel(name, icon=icon, ch_type="source", assigned_apps=assigned)
+                            assigned = []
+                            for item in (ep_k, ep_node, name, dev_raw_name):
+                                if item and item not in assigned:
+                                    assigned.append(item)
+                            if d_info.get("is_multi"):
+                                ch_title = d_info.get("card_name") or name
+                                ch_sub = d_info.get("compact_label") or d_info.get("short_label") or None
+                            else:
+                                ch_title = name
+                                ch_sub = None
+                            self.pipewire_mgr.add_channel(
+                                ch_title,
+                                icon=icon,
+                                ch_type="source",
+                                assigned_apps=assigned,
+                                subtitle=ch_sub,
+                            )
                             popover.popdown()
                             GLib.idle_add(self._rebuild_grid)
                             self._notify_channel_list_changed()
@@ -1285,7 +1404,7 @@ class MixerMatrixView(Gtk.Box):
 
         game_page_box.append(game_search_entry)
 
-        game_sub_lbl = Gtk.Label(label="Running &amp; installed games:")
+        game_sub_lbl = Gtk.Label(label="Running & installed games:")
         game_sub_lbl.add_css_class("mix-header-subtitle")
         game_sub_lbl.set_halign(Gtk.Align.START)
         game_page_box.append(game_sub_lbl)
@@ -1338,7 +1457,7 @@ class MixerMatrixView(Gtk.Box):
         dev_page_box.set_margin_bottom(12)
         dev_page_box.set_margin_start(12)
         dev_page_box.set_margin_end(12)
-        dev_page_box.set_size_request(270, -1)
+        dev_page_box.set_size_request(300, -1)
 
         dev_top_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
         back_dev_btn = Gtk.Button.new_from_icon_name("go-previous-symbolic")
@@ -1932,9 +2051,12 @@ class MixerMatrixView(Gtk.Box):
                 card.refresh_name()
 
     def _on_ui_tick(self) -> bool:
+        if self._ui_tick_id is None:
+            return False
         # Visibility Guard: Drop background render cycles when hidden / minimized / in other tabs
         if not self.get_mapped():
-            return True
+            self._ui_tick_id = None
+            return False
 
         # 1. Periodically verify physical hardware connectivity and mute state (~1s interval)
         self._hw_tick_counter = getattr(self, "_hw_tick_counter", 0) + 1

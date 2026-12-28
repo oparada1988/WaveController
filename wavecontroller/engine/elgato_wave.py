@@ -12,8 +12,11 @@ interrupting audio capture or playback.
 
 import ctypes
 import ctypes.util
+import json
 import math
+import os
 import re
+import socket
 import struct
 import threading
 import time
@@ -22,6 +25,33 @@ from typing import Optional, Dict, Any, Tuple
 from wavecontroller.utils.logger import get_logger
 
 log = get_logger("ElgatoWave")
+
+
+def _get_emu_sock() -> str:
+    return os.environ.get("WAVECONTROLLER_EMU_SOCK", "").strip()
+
+
+def _emu_rpc(payload: Dict[str, Any], timeout: float = 1.0) -> Optional[Dict[str, Any]]:
+    """Opt-in Unix-socket transport for the standalone Elgato hardware simulator (dormant unless WAVECONTROLLER_EMU_SOCK is set)."""
+    sock_path = _get_emu_sock()
+    if not sock_path:
+        return None
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(timeout)
+            s.connect(sock_path)
+            s.sendall((json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8"))
+            buf = b""
+            while b"\n" not in buf:
+                chunk = s.recv(65536)
+                if not chunk:
+                    break
+                buf += chunk
+            if not buf.strip():
+                return None
+            return json.loads(buf.decode("utf-8").splitlines()[0])
+    except Exception:
+        return None
 
 # USB Protocol Constants (Gen 1 Class Control)
 BREQUEST_READ = 0x85
@@ -305,6 +335,11 @@ class ElgatoProfile:
     symbolic_icon: str = "elgato-wave-xlr-symbolic"
     windex_candidates: Tuple[int, ...] = (0x3303,)
     input_channels: int = 1
+    output_channels: int = 1
+    input_bus_labels: Tuple[str, ...] = ()
+    output_bus_labels: Tuple[str, ...] = ()
+    sample_rate_spec: str = "24-bit / 48 kHz"
+    dynamic_range_spec: str = ""
     supports_hw_dsp: bool = False
     protocol: str = "mk1"
     retains_settings: bool = False
@@ -328,6 +363,11 @@ class ElgatoProfile:
             "has_rgb_led": self.off_rgb_ring is not None,
             "has_dial_modes": self.off_vol_select is not None,
             "input_channels": int(self.input_channels),
+            "output_channels": int(self.output_channels),
+            "input_bus_labels": list(self.input_bus_labels),
+            "output_bus_labels": list(self.output_bus_labels),
+            "sample_rate_spec": self.sample_rate_spec,
+            "dynamic_range_spec": self.dynamic_range_spec,
             "supports_hw_dsp": bool(self.supports_hw_dsp),
             "has_wave_fx_dsp": is_mk2_fx,
             "has_expander": is_mk2_fx,
@@ -376,6 +416,9 @@ PROFILE_WAVE_XLR = ElgatoProfile(
     symbolic_icon="elgato-wave-xlr-symbolic",
     windex_candidates=(0x3303, 0x0000),
     input_channels=1,
+    output_channels=1,
+    sample_rate_spec="24-bit / 48–96 kHz",
+    dynamic_range_spec="120 dB (Clipguard) • -130 dBV EIN",
     supports_hw_dsp=False,
 )
 
@@ -417,6 +460,9 @@ PROFILE_WAVE_XLR_MK2 = ElgatoProfile(
     symbolic_icon="elgato-wave-xlr-mk2-symbolic",
     windex_candidates=(0x0203, 0x0103),
     input_channels=1,
+    output_channels=1,
+    sample_rate_spec="24-bit / 48 kHz",
+    dynamic_range_spec="135 dB (Clipguard 2.0) • -130 dB EIN",
     supports_hw_dsp=True,
     protocol="mk2_wavefx",
     retains_settings=True,
@@ -427,40 +473,47 @@ PROFILE_WAVE_XLR_PRO = ElgatoProfile(
     display_name="Wave XLR Pro",
     vid=0x0FD9,
     pid=0x00B4,
-    wvalue_config=0x0000,
-    wvalue_meter=0x0001,
-    wvalue_devinfo=0x000A,
-    windex=0x3303,
-    config_len=34,
-    meter_len=10,
-    devinfo_len=51,
+    wvalue_config=0x0004,
+    wvalue_meter=0x0002,
+    wvalue_devinfo=0x0000,
+    windex=0x0203,
+    config_len=38,
+    meter_len=21,
+    devinfo_len=117,
     devinfo_api=(0, 1),
-    devinfo_fw=(6, 7, 8),
-    devinfo_serial=(27, 47),
+    devinfo_fw=(5, 6, 7),
+    devinfo_serial=(35, 51),
     off_gain=0,
     gain_max_db=80.0,
-    gain_raw_max=0x5000,
-    gain_scale=256.0,
-    off_mute=4,
-    off_phantom=6,
-    off_clipguard=7,
-    off_low_cut=8,
-    off_hp_vol=9,
-    hp_fmt="<h",
-    hp_scale=256.0,
+    gain_raw_max=80,
+    gain_scale=1.0,
+    off_mute=1,
+    off_phantom=1,
+    off_clipguard=2,
+    off_low_cut=1,
+    off_hp_vol=0,
+    hp_fmt="B",
+    hp_scale=4.0,
     off_vol_select=14,
     vol_select_map={0x01: "gain", 0x02: "hp", 0x03: "mix"},
-    off_low_z=33,
-    off_monitor_mix=12,
-    mix_max=0x6400,
-    off_rgb_mute=15,
-    off_rgb_ring=18,
+    off_low_z=1,
+    off_monitor_mix=0,
+    mix_max=200,
+    off_rgb_mute=None,
+    off_rgb_ring=None,
     claim_interface=3,
-    icon_name="ElgatoWaveXLRMK2.png",
-    symbolic_icon="elgato-wave-xlr-mk2-symbolic",
-    windex_candidates=(0x3303, 0x0003, 0x0002, 0x0000),
+    icon_name="ElgatoWaveXLRPro.png",
+    symbolic_icon="elgato-wave-xlr-pro-symbolic",
+    windex_candidates=(0x0203, 0x0103),
     input_channels=2,
+    output_channels=4,
+    input_bus_labels=("Microphone 1 (XLR)", "Microphone 2 (XLR)", "Line Input (3.5mm)", "Aux Input (USB-C)"),
+    output_bus_labels=("Headphone 1", "Headphone 2", "Line Output (3.5mm)", "Aux Output (USB-C)"),
+    sample_rate_spec="24-bit / 48 kHz (32-bit HP DAC)",
+    dynamic_range_spec="135 dB (Clipguard 2.0) • -130 dBV(A) EIN",
     supports_hw_dsp=True,
+    protocol="mk2_wavefx",
+    retains_settings=True,
 )
 
 PROFILE_WAVE_3 = ElgatoProfile(
@@ -501,14 +554,63 @@ PROFILE_WAVE_3 = ElgatoProfile(
     symbolic_icon="elgato-wave-3-symbolic",
     windex_candidates=(0x3303, 0x0003, 0x0002, 0x0000, 0x0200),
     input_channels=1,
+    output_channels=1,
+    sample_rate_spec="24-bit / 48–96 kHz",
+    dynamic_range_spec="115 dB (Clipguard) • 0–40 dB",
     supports_hw_dsp=False,
+)
+
+PROFILE_WAVE_3_MK2 = ElgatoProfile(
+    key="wave3_mk2",
+    display_name="Wave:3 MK.2",
+    vid=0x0FD9,
+    pid=0x00CA,
+    wvalue_config=0x0004,
+    wvalue_meter=0x0002,
+    wvalue_devinfo=0x0000,
+    windex=0x0203,
+    config_len=38,
+    meter_len=21,
+    devinfo_len=117,
+    devinfo_api=(0, 1),
+    devinfo_fw=(5, 6, 7),
+    devinfo_serial=(35, 51),
+    off_gain=0,
+    gain_max_db=40.0,
+    gain_raw_max=40,
+    gain_scale=1.0,
+    off_mute=1,
+    off_phantom=None,
+    off_clipguard=2,
+    off_low_cut=1,
+    off_hp_vol=0,
+    hp_fmt="B",
+    hp_scale=4.0,
+    off_vol_select=14,
+    vol_select_map={0x01: "gain", 0x02: "hp", 0x03: "mix"},
+    off_low_z=None,
+    off_monitor_mix=0,
+    mix_max=200,
+    off_rgb_mute=None,
+    off_rgb_ring=None,
+    claim_interface=3,
+    icon_name="ElgatoWave3MK2.png",
+    symbolic_icon="elgato-wave-3-mk2-symbolic",
+    windex_candidates=(0x0203, 0x0103),
+    input_channels=1,
+    output_channels=1,
+    sample_rate_spec="24-bit / 48 kHz",
+    dynamic_range_spec="110 dB (Clipguard 2.0) • 0–40 dB",
+    supports_hw_dsp=True,
+    protocol="mk2_wavefx",
+    retains_settings=True,
 )
 
 PROFILE_WAVE_1 = ElgatoProfile(
     key="wave1",
     display_name="Wave:1",
     vid=0x0FD9,
-    pid=0x0088,
+    pid=0x006E,
     wvalue_config=0x0000,
     wvalue_meter=0x0001,
     wvalue_devinfo=0x000A,
@@ -538,10 +640,57 @@ PROFILE_WAVE_1 = ElgatoProfile(
     off_rgb_mute=None,
     off_rgb_ring=None,
     claim_interface=None,
-    icon_name="ElgatoWave3.png",
-    symbolic_icon="elgato-wave-3-symbolic",
+    icon_name="ElgatoWave1.png",
+    symbolic_icon="elgato-wave-1-symbolic",
     windex_candidates=(0x3303, 0x0003, 0x0002, 0x0000, 0x0200),
     input_channels=1,
+    output_channels=1,
+    sample_rate_spec="24-bit / 48 kHz",
+    dynamic_range_spec="115 dB (Clipguard) • 0–40 dB",
+    supports_hw_dsp=False,
+)
+
+PROFILE_WAVE_NEO = ElgatoProfile(
+    key="wave_neo",
+    display_name="Wave Neo",
+    vid=0x0FD9,
+    pid=0x0098,
+    wvalue_config=0x0000,
+    wvalue_meter=0x0001,
+    wvalue_devinfo=0x000A,
+    windex=0x3303,
+    config_len=16,
+    meter_len=8,
+    devinfo_len=64,
+    devinfo_api=(0, 1),
+    devinfo_fw=(21, 22, 23),
+    devinfo_serial=(36, 48),
+    off_gain=0,
+    gain_max_db=30.0,
+    gain_raw_max=0x1E00,
+    gain_scale=256.0,
+    off_mute=4,
+    off_phantom=None,
+    off_clipguard=None,
+    off_low_cut=None,
+    off_hp_vol=7,
+    hp_fmt="<h",
+    hp_scale=256.0,
+    off_vol_select=None,
+    vol_select_map={},
+    off_low_z=None,
+    off_monitor_mix=None,
+    mix_max=0x6400,
+    off_rgb_mute=None,
+    off_rgb_ring=None,
+    claim_interface=None,
+    icon_name="ElgatoWaveNeo.png",
+    symbolic_icon="elgato-wave-neo-symbolic",
+    windex_candidates=(0x0000, 0x3303),
+    input_channels=1,
+    output_channels=1,
+    sample_rate_spec="24-bit / 48–96 kHz",
+    dynamic_range_spec="0–30 dB (-23 to +7 dBFS)",
     supports_hw_dsp=False,
 )
 
@@ -583,6 +732,9 @@ PROFILE_XLR_DOCK = ElgatoProfile(
     symbolic_icon="elgato-xlr-dock-symbolic",
     windex_candidates=(0x3303, 0x0003, 0x0002, 0x0000),
     input_channels=1,
+    output_channels=1,
+    sample_rate_spec="24-bit / 48 kHz",
+    dynamic_range_spec="120 dB (Clipguard) • -130 dBV EIN",
     supports_hw_dsp=False,
 )
 
@@ -624,6 +776,9 @@ PROFILE_XLR_DOCK_MK2 = ElgatoProfile(
     symbolic_icon="elgato-xlr-dock-mk2-symbolic",
     windex_candidates=(0x0203, 0x0103),
     input_channels=1,
+    output_channels=1,
+    sample_rate_spec="24-bit / 48 kHz",
+    dynamic_range_spec="137 dB (Clipguard 2.0)",
     supports_hw_dsp=True,
     protocol="mk2_wavefx",
     retains_settings=True,
@@ -634,19 +789,25 @@ ELGATO_PROFILES = [
     PROFILE_WAVE_XLR_MK2,
     PROFILE_WAVE_XLR_PRO,
     PROFILE_WAVE_3,
+    PROFILE_WAVE_3_MK2,
     PROFILE_WAVE_1,
+    PROFILE_WAVE_NEO,
     PROFILE_XLR_DOCK,
     PROFILE_XLR_DOCK_MK2,
 ]
 
 ELGATO_PROFILES_BY_PID = {p.pid: p for p in ELGATO_PROFILES}
-ELGATO_PROFILES_BY_KEY = {p.key: p for p in ELGATO_PROFILES}
 ELGATO_SYMBOLIC_ICONS = (
     "elgato-wave-xlr-symbolic",
     "elgato-wave-xlr-mk2-symbolic",
+    "elgato-wave-xlr-pro-symbolic",
     "elgato-xlr-dock-symbolic",
     "elgato-xlr-dock-mk2-symbolic",
     "elgato-wave-3-symbolic",
+    "elgato-wave-3-mk2-symbolic",
+    "elgato-wave-1-symbolic",
+    "elgato-wave-neo-symbolic",
+    "elgato-wave-go-symbolic",
 )
 
 
@@ -679,6 +840,8 @@ def identify_elgato_profile(hint: str = "", pid: Optional[int] = None) -> Option
             PROFILE_WAVE_XLR_PRO,
             PROFILE_WAVE_XLR_MK2,
             PROFILE_WAVE_XLR,
+            PROFILE_WAVE_3_MK2,
+            PROFILE_WAVE_NEO,
             PROFILE_WAVE_1,
             PROFILE_WAVE_3,
         ):
@@ -697,10 +860,27 @@ def identify_elgato_profile(hint: str = "", pid: Optional[int] = None) -> Option
         return PROFILE_WAVE_XLR_MK2
     if "wave xlr" in norm:
         return PROFILE_WAVE_XLR
+    if "wave 3 mk 2" in norm or "wave 3 mk2" in norm or "wave3 mk 2" in norm or "wave3 mk2" in norm:
+        return PROFILE_WAVE_3_MK2
+    if "wave neo" in norm:
+        return PROFILE_WAVE_NEO
     if re.search(r"\bwave\s*1\b", norm) or "wave1" in norm:
         return PROFILE_WAVE_1
-    if re.search(r"\bwave\s*3\b", norm) or "wave3" in norm or "wave neo" in norm:
+    if re.search(r"\bwave\s*3\b", norm) or "wave3" in norm:
         return PROFILE_WAVE_3
+    return None
+
+
+def identify_elgato_symbolic_icon(hint: str = "", pid: Optional[int] = None) -> Optional[str]:
+    """Returns the dedicated symbolic sidebar icon for any Elgato Wave or Corsair Voxara device."""
+    prof = identify_elgato_profile(hint, pid=pid)
+    if prof is not None:
+        return prof.symbolic_icon
+    norm = re.sub(r"[^a-z0-9]+", " ", str(hint or "").lower()).strip()
+    if "wave go" in norm or "wavego" in norm:
+        return "elgato-wave-go-symbolic"
+    if "voxara" in norm:
+        return "corsair-voxara-symbolic"
     return None
 
 
@@ -722,6 +902,7 @@ class ElgatoWaveDevice:
     def __init__(self, profile: ElgatoProfile):
         self.profile = profile
         self._handle = None
+        self._emu_mode: bool = False
         self._lock = threading.RLock()
         self._last_state: Dict[str, Any] = {}
         self.dev_info: Dict[str, str] = {}
@@ -729,7 +910,6 @@ class ElgatoWaveDevice:
         self._steady_gain_db: float = 45.0
         self._steady_hp_pct: int = 70
         self._steady_mix_pct: int = 50
-        self._is_streaming_vu: bool = False
         self._is_peeking: bool = False
         self._peek_mode: Optional[str] = None
         self._revert_timer: Optional[threading.Timer] = None
@@ -740,21 +920,32 @@ class ElgatoWaveDevice:
             "mix": "#FF9500",
             "mute": "#FF0000"
         }
-        self._user_interacting: bool = False
-        self._interaction_timer: Optional[threading.Timer] = None
-        self._last_vu_time: float = 0.0
-        self._vu_ballistics_level: float = 0.0
         self._last_raw_hw_mute: Optional[bool] = None
-        
-        # Anti-Flooding Circuit Breaker
         self._consecutive_errors: int = 0
         self._backoff_until: float = 0.0
         self._active_windex: int = self.profile.windex
 
     def is_connected(self) -> bool:
-        return self._handle is not None
+        return self._handle is not None or self._emu_mode
 
     def connect(self) -> bool:
+        if _get_emu_sock():
+            with self._lock:
+                if self._emu_mode:
+                    return True
+                resp = _emu_rpc({"cmd": "open", "vid": self.profile.vid, "pid": self.profile.pid})
+                if resp and resp.get("ok"):
+                    self._emu_mode = True
+                    if not self._read_initial_info():
+                        self.disconnect()
+                        return False
+                    log.info(
+                        f"Successfully connected to Emulated Elgato {self.profile.display_name} "
+                        f"(0x{self.profile.vid:04X}:0x{self.profile.pid:04X})"
+                    )
+                    return True
+            return False
+
         lib = _init_libusb()
         if not lib or not _lib_ctx:
             return False
@@ -794,6 +985,12 @@ class ElgatoWaveDevice:
 
     def disconnect(self):
         with self._lock:
+            if self._emu_mode:
+                _emu_rpc({"cmd": "close"})
+                self._emu_mode = False
+                self._consecutive_errors = 0
+                self._backoff_until = 0.0
+                return
             if self._handle and _lib:
                 if self.profile.claim_interface is not None:
                     try:
@@ -811,6 +1008,9 @@ class ElgatoWaveDevice:
     def reset_usb(self) -> bool:
         """Resets the USB device so its kernel audio endpoints are reopened."""
         with self._lock:
+            if self._emu_mode:
+                resp = _emu_rpc({"cmd": "reset"})
+                return bool(resp and resp.get("ok"))
             if not self._handle or not _lib or not hasattr(_lib, "libusb_reset_device"):
                 return False
             try:
@@ -820,12 +1020,35 @@ class ElgatoWaveDevice:
                 return False
 
     def _ctrl_read(self, wValue: int, length: int, is_probing: bool = False) -> bytearray:
-        if not self._handle or not _lib:
+        if not self._emu_mode and (not self._handle or not _lib):
             raise RuntimeError("Device not connected")
         
         now = time.time()
         if now < self._backoff_until and not is_probing:
             raise RuntimeError(f"USB circuit breaker backoff active ({self._backoff_until - now:.1f}s remaining)")
+
+        if self._emu_mode:
+            resp = _emu_rpc({
+                "cmd": "control_transfer",
+                "rt": RT_CLASS_IN,
+                "req": BREQUEST_READ,
+                "wvalue": wValue,
+                "windex": self._active_windex,
+                "length": length,
+                "data_hex": "",
+            })
+            ret = int(resp.get("ret", -4)) if resp else -4
+            raw = bytes.fromhex(resp.get("data_hex", "")) if (resp and ret >= 0) else b""
+            if ret < 0:
+                if not is_probing:
+                    self._consecutive_errors += 1
+                    if self._consecutive_errors >= 2 or ret in (-4, -99):
+                        self.disconnect()
+                        raise RuntimeError(f"USB connection lost (error {ret})")
+                raise RuntimeError(f"USB control read failed (error {ret})")
+            self._consecutive_errors = 0
+            self._backoff_until = 0.0
+            return bytearray(raw[:ret])
 
         buf = (ctypes.c_ubyte * length)()
         with self._lock:
@@ -849,12 +1072,33 @@ class ElgatoWaveDevice:
         return bytearray(buf[:ret])
 
     def _ctrl_write(self, wValue: int, data: bytes):
-        if not self._handle or not _lib:
+        if not self._emu_mode and (not self._handle or not _lib):
             raise RuntimeError("Device not connected")
 
         now = time.time()
         if now < self._backoff_until:
             raise RuntimeError(f"USB circuit breaker backoff active ({self._backoff_until - now:.1f}s remaining)")
+
+        if self._emu_mode:
+            resp = _emu_rpc({
+                "cmd": "control_transfer",
+                "rt": RT_CLASS_OUT,
+                "req": BREQUEST_WRITE,
+                "wvalue": wValue,
+                "windex": self._active_windex,
+                "length": len(data),
+                "data_hex": bytes(data).hex(),
+            })
+            ret = int(resp.get("ret", -4)) if resp else -4
+            if ret < 0:
+                self._consecutive_errors += 1
+                if self._consecutive_errors >= 2 or ret in (-4, -99):
+                    self.disconnect()
+                    raise RuntimeError(f"USB connection lost (error {ret})")
+                raise RuntimeError(f"USB control write failed (error {ret})")
+            self._consecutive_errors = 0
+            self._backoff_until = 0.0
+            return
 
         buf = (ctypes.c_ubyte * len(data))(*data)
         with self._lock:
@@ -883,7 +1127,7 @@ class ElgatoWaveDevice:
 
         data = None
         for candidate_windex in windex_candidates:
-            if not self._handle:
+            if not self.is_connected():
                 break
             self._active_windex = candidate_windex
             self._consecutive_errors = 0
@@ -943,7 +1187,7 @@ class ElgatoWaveDevice:
             self._last_raw_hw_mute = bool(config[self.profile.off_mute])
 
     # --- Gain (0 to 75 dB) ---
-    def get_gain_db(self) -> float:
+    def get_gain_db(self, input_idx: int = 0) -> float:
         try:
             cfg = self.read_config()
             raw = struct.unpack_from("<H", cfg, self.profile.off_gain)[0]
@@ -952,11 +1196,14 @@ class ElgatoWaveDevice:
         except Exception:
             return 45.0
 
-    def set_gain_db(self, gain_db: float, transient: bool = False):
+    def _dial_mode_from_cfg(self, cfg: bytearray) -> str:
+        if self.profile.off_vol_select is None or len(cfg) <= self.profile.off_vol_select:
+            return "gain"
+        return self.profile.vol_select_map.get(cfg[self.profile.off_vol_select], "gain")
+
+    def set_gain_db(self, gain_db: float, transient: bool = False, input_idx: int = 0):
         try:
             self._steady_gain_db = float(gain_db)
-            self._is_streaming_vu = False
-            self.notify_user_interaction("gain")
             gain_db = max(0.0, min(self.profile.gain_max_db, float(gain_db)))
             scale = getattr(self.profile, "gain_scale", 256.0)
             raw = int(round(gain_db * scale))
@@ -965,7 +1212,7 @@ class ElgatoWaveDevice:
             if transient:
                 self._trigger_transient_peek("gain", cfg)
             else:
-                curr_mode = self.get_dial_mode()
+                curr_mode = self._dial_mode_from_cfg(cfg)
                 cfg[self.profile.off_mute] = self._calc_hw_mute_byte(curr_mode)
                 self._apply_led_colors_to_config(cfg, active_mode=curr_mode)
                 self.write_config(cfg)
@@ -990,18 +1237,17 @@ class ElgatoWaveDevice:
             return bool(self._mode_mutes.get("gain", False) and self._mode_mutes.get("hp", False))
         return bool(self._mode_mutes.get(mode, False))
 
-    def set_mode_mute(self, mode: str, muted: bool, transient: bool = False):
+    def set_mode_mute(self, mode: str, muted: bool, transient: bool = False, input_idx: int = 0):
         self._mode_mutes[mode] = bool(muted)
         if mode == "mix":
             self._mode_mutes["gain"] = bool(muted)
             self._mode_mutes["hp"] = bool(muted)
 
-        curr_mode = self.get_dial_mode()
         try:
             cfg = self.read_config()
+            curr_mode = self._dial_mode_from_cfg(cfg)
             curr_mode_muted = self.get_mode_mute(curr_mode)
             if transient:
-                self.notify_user_interaction(mode)
                 self._trigger_transient_peek(mode, cfg)
             else:
                 cfg[self.profile.off_mute] = self._calc_hw_mute_byte(curr_mode)
@@ -1013,7 +1259,7 @@ class ElgatoWaveDevice:
             log.warning(f"Failed to set hardware mute for mode {mode}: {e}")
 
     # --- 48V Phantom Power ---
-    def get_phantom_power(self) -> bool:
+    def get_phantom_power(self, input_idx: int = 0) -> bool:
         if self.profile.off_phantom is None:
             return False
         try:
@@ -1022,7 +1268,7 @@ class ElgatoWaveDevice:
         except Exception:
             return False
 
-    def set_phantom_power(self, enabled: bool):
+    def set_phantom_power(self, enabled: bool, input_idx: int = 0):
         if self.profile.off_phantom is None:
             return
         try:
@@ -1035,7 +1281,7 @@ class ElgatoWaveDevice:
             log.warning(f"Failed to set 48V phantom power: {e}")
 
     # --- Clipguard Dual-Stage Limiter ---
-    def get_clipguard(self) -> bool:
+    def get_clipguard(self, input_idx: int = 0) -> bool:
         if self.profile.off_clipguard is None:
             return True
         try:
@@ -1044,7 +1290,7 @@ class ElgatoWaveDevice:
         except Exception:
             return True
 
-    def set_clipguard(self, enabled: bool):
+    def set_clipguard(self, enabled: bool, input_idx: int = 0):
         if self.profile.off_clipguard is None:
             return
         try:
@@ -1056,7 +1302,7 @@ class ElgatoWaveDevice:
             log.warning(f"Failed to set Clipguard: {e}")
 
     # --- Enhanced Low-Cut Filter ---
-    def get_low_cut(self) -> str:
+    def get_low_cut(self, input_idx: int = 0) -> str:
         if self.profile.off_low_cut is None:
             return "Off"
         try:
@@ -1066,7 +1312,7 @@ class ElgatoWaveDevice:
         except Exception:
             return "80Hz"
 
-    def set_low_cut(self, mode: str):
+    def set_low_cut(self, mode: str, input_idx: int = 0):
         if self.profile.off_low_cut is None:
             return
         try:
@@ -1092,8 +1338,6 @@ class ElgatoWaveDevice:
     def set_headphone_volume_pct(self, pct: int, transient: bool = False):
         try:
             self._steady_hp_pct = int(pct)
-            self._is_streaming_vu = False
-            self.notify_user_interaction("hp")
             pct = max(0, min(100, pct))
             db = (pct / 100.0 * 60.0) - 60.0
             raw = int(db * self.profile.hp_scale)
@@ -1102,7 +1346,7 @@ class ElgatoWaveDevice:
             if transient:
                 self._trigger_transient_peek("hp", cfg)
             else:
-                curr_mode = self.get_dial_mode()
+                curr_mode = self._dial_mode_from_cfg(cfg)
                 cfg[self.profile.off_mute] = self._calc_hw_mute_byte(curr_mode)
                 self._apply_led_colors_to_config(cfg, active_mode=curr_mode)
                 self.write_config(cfg)
@@ -1130,8 +1374,6 @@ class ElgatoWaveDevice:
             return
         try:
             self._steady_mix_pct = int(pct)
-            self._is_streaming_vu = False
-            self.notify_user_interaction("mix")
             pct = max(0, min(100, int(pct)))
             hw_pct = 100 - pct
             raw = hw_pct << 8
@@ -1140,7 +1382,7 @@ class ElgatoWaveDevice:
             if transient:
                 self._trigger_transient_peek("mix", cfg)
             else:
-                curr_mode = self.get_dial_mode()
+                curr_mode = self._dial_mode_from_cfg(cfg)
                 cfg[self.profile.off_mute] = self._calc_hw_mute_byte(curr_mode)
                 self._apply_led_colors_to_config(cfg, active_mode=curr_mode)
                 self.write_config(cfg)
@@ -1280,11 +1522,6 @@ class ElgatoWaveDevice:
         before system suspend so the device remains dark during sleep when USB standby power is active.
         """
         self._cancel_revert_timer()
-        timer = getattr(self, "_interaction_timer", None)
-        if timer and timer.is_alive():
-            timer.cancel()
-        self._interaction_timer = None
-        self._user_interacting = False
         self._is_peeking = False
 
         try:
@@ -1474,29 +1711,6 @@ class ElgatoWaveDevice:
             log.warning(f"Failed to apply full config atomically: {e}")
             return False
 
-    # --- Live Hardware VU Meter & Interaction State ---
-    def notify_user_interaction(self, mode: str = None):
-        """Notifies driver that user is actively adjusting a knob/slider, pausing VU meter for 1.8s."""
-        self._user_interacting = True
-        if self._interaction_timer and self._interaction_timer.is_alive():
-            self._interaction_timer.cancel()
-        self._interaction_timer = threading.Timer(1.8, self._on_interaction_timeout)
-        self._interaction_timer.daemon = True
-        self._interaction_timer.start()
-
-    def _on_interaction_timeout(self):
-        self._user_interacting = False
-        self._is_streaming_vu = False
-        try:
-            if not getattr(self, "_is_peeking", False):
-                curr_mode = self.get_dial_mode()
-                self.apply_mode_color(curr_mode)
-        except Exception:
-            pass
-
-    def is_user_interacting(self) -> bool:
-        return self._user_interacting
-
     def get_all_state(self) -> Dict[str, Any]:
         try:
             cfg = self.read_config()
@@ -1604,6 +1818,27 @@ class ElgatoWaveFxMk2Device(ElgatoWaveDevice):
         self._hw_gain_lock: bool = False
 
     def _vendor_transfer(self, rt: int, wvalue: int, buf, length: int, timeout_ms: int = 800) -> int:
+        if self._emu_mode:
+            out_hex = bytes(buf[:length]).hex() if rt == RT_VENDOR_OUT else ""
+            resp = _emu_rpc({
+                "cmd": "control_transfer",
+                "rt": rt,
+                "req": VREQ_MK2,
+                "wvalue": wvalue,
+                "windex": self._active_windex,
+                "length": length,
+                "data_hex": out_hex,
+            })
+            if not resp:
+                return -4
+            ret = int(resp.get("ret", -4))
+            if ret >= 0 and rt == RT_VENDOR_IN:
+                raw = bytes.fromhex(resp.get("data_hex", ""))
+                n = min(ret, length, len(raw))
+                for i in range(n):
+                    buf[i] = raw[i]
+                return n
+            return ret
         if not self._handle or not _lib:
             raise RuntimeError("Device not connected")
         with self._lock:
@@ -1744,195 +1979,280 @@ class ElgatoWaveFxMk2Device(ElgatoWaveDevice):
         db = (pct / 100.0 * 60.0) - 60.0  # -60.0 .. 0.0 dB
         return max(0, min(240, int(round(-db * 4.0))))
 
-    def get_gain_db(self) -> float:
+    def _settings_block_for_input(self, input_idx: int = 0) -> int:
+        idx = max(0, int(input_idx or 0))
+        if idx > 0 and idx < int(getattr(self.profile, "input_channels", 1)):
+            return MK2_BLOCK_SETTINGS + (idx << 4)
+        return MK2_BLOCK_SETTINGS
+
+    def _decode_settings_block(self, s: bytearray) -> Dict[str, Any]:
+        cg_mask = MK2_LIMITER_OFF_MASK if self._limiter_mode else MK2_CLIPGUARD_OFF_LEGACY
+        eq_data = decode_mk2_eq(s) if len(s) >= MK2_SETTINGS_LEN else {"enabled": False, "bands": []}
+        dyn_data = decode_mk2_dynamics(s) if len(s) >= 18 else {"expander": {}, "compressor": {}}
+        return {
+            "gain_db": float(s[0]),
+            "mute": bool(s[1] & MK2_FLAG_MUTE),
+            "phantom_power": bool(s[1] & MK2_FLAG_PHANTOM) if self.profile.off_phantom is not None else False,
+            "low_cut": "80Hz" if bool(s[1] & self._low_cut_flag()) else "Off",
+            "clipguard": (s[2] & cg_mask) == 0,
+            "expander": bool(s[1] & MK2_FLAG_EXPANDER),
+            "voice_tune": bool(s[1] & MK2_FLAG_VOICE_TUNE),
+            "voice_tune_strength": int(s[10]),
+            "compressor": bool(s[1] & MK2_FLAG_COMPRESSOR),
+            "hw_gain_lock": bool(s[2] & MK2_GAIN_LOCK_MASK) if self._limiter_mode else False,
+            "hw_eq_enabled": bool(eq_data.get("enabled", False)),
+            "hw_eq_bands": eq_data.get("bands", []),
+            "hw_expander_params": dyn_data.get("expander", {}),
+            "hw_compressor_params": dyn_data.get("compressor", {}),
+        }
+
+    def get_gain_db(self, input_idx: int = 0) -> float:
         try:
-            s = self._read_block(MK2_BLOCK_SETTINGS, MK2_SETTINGS_LEN, min_used=11)
+            blk = self._settings_block_for_input(input_idx)
+            s = self._read_block(blk, MK2_SETTINGS_LEN, min_used=11)
             return float(s[0])
         except Exception:
             return float(self._steady_gain_db)
 
-    def set_gain_db(self, gain_db: float, transient: bool = False):
+    def set_gain_db(self, gain_db: float, transient: bool = False, input_idx: int = 0):
         try:
             val = max(0, min(int(round(self.profile.gain_max_db)), int(round(float(gain_db)))))
-            self._steady_gain_db = float(val)
-            self.notify_user_interaction("gain")
-            self._modify_block(MK2_BLOCK_SETTINGS, MK2_SETTINGS_LEN, 11, lambda b: b.__setitem__(0, val))
-            self._last_state["gain_db"] = float(val)
+            idx = max(0, int(input_idx or 0))
+            if idx == 0:
+                self._steady_gain_db = float(val)
+            blk = self._settings_block_for_input(idx)
+            self._modify_block(blk, MK2_SETTINGS_LEN, 11, lambda b: b.__setitem__(0, val))
+            if idx == 0:
+                self._last_state["gain_db"] = float(val)
         except Exception as e:
-            log.warning(f"Failed to set MK.2 hardware gain: {e}")
+            log.warning(f"Failed to set MK.2 hardware gain (input {input_idx}): {e}")
 
-    def set_mode_mute(self, mode: str, muted: bool, transient: bool = False):
-        self._mode_mutes[mode] = bool(muted)
+    def set_mode_mute(self, mode: str, muted: bool, transient: bool = False, input_idx: int = 0):
+        idx = max(0, int(input_idx or 0))
+        if idx == 0:
+            self._mode_mutes[mode] = bool(muted)
         if mode in ("gain", "mix"):
             try:
                 def _mut(b):
                     b[1] = (b[1] | MK2_FLAG_MUTE) if muted else (b[1] & ~MK2_FLAG_MUTE)
-                self._modify_block(MK2_BLOCK_SETTINGS, MK2_SETTINGS_LEN, 11, _mut)
-                self._last_raw_hw_mute = bool(muted)
-                self._last_state["mute"] = bool(muted)
+                blk = self._settings_block_for_input(idx)
+                self._modify_block(blk, MK2_SETTINGS_LEN, 11, _mut)
+                if idx == 0:
+                    self._last_raw_hw_mute = bool(muted)
+                    self._last_state["mute"] = bool(muted)
             except Exception as e:
-                log.warning(f"Failed to set MK.2 mute: {e}")
+                log.warning(f"Failed to set MK.2 mute (input {idx}): {e}")
 
-    def get_phantom_power(self) -> bool:
+    def _low_cut_flag(self) -> int:
+        # On Wave:3 MK.2 (no 48V phantom power), the low-cut bit sits at bit 0x02 (MK2_FLAG_PHANTOM).
+        if self.profile.key == "wave3_mk2":
+            return MK2_FLAG_PHANTOM
+        return MK2_FLAG_LOW_CUT
+
+    def get_phantom_power(self, input_idx: int = 0) -> bool:
+        if self.profile.off_phantom is None:
+            return False
         try:
-            s = self._read_block(MK2_BLOCK_SETTINGS, MK2_SETTINGS_LEN, min_used=11)
+            blk = self._settings_block_for_input(input_idx)
+            s = self._read_block(blk, MK2_SETTINGS_LEN, min_used=11)
             return bool(s[1] & MK2_FLAG_PHANTOM)
         except Exception:
             return False
 
-    def set_phantom_power(self, enabled: bool):
+    def set_phantom_power(self, enabled: bool, input_idx: int = 0):
+        if self.profile.off_phantom is None:
+            return
+        idx = max(0, int(input_idx or 0))
         try:
             def _mut(b):
                 b[1] = (b[1] | MK2_FLAG_PHANTOM) if enabled else (b[1] & ~MK2_FLAG_PHANTOM)
-            self._modify_block(MK2_BLOCK_SETTINGS, MK2_SETTINGS_LEN, 11, _mut)
-            self._last_state["phantom_power"] = bool(enabled)
-            log.info(f"Elgato {self.profile.display_name} 48V Phantom Power set to {'ON' if enabled else 'OFF'}")
+            blk = self._settings_block_for_input(idx)
+            self._modify_block(blk, MK2_SETTINGS_LEN, 11, _mut)
+            if idx == 0:
+                self._last_state["phantom_power"] = bool(enabled)
+            log.info(
+                f"Elgato {self.profile.display_name} Input {idx + 1} 48V Phantom Power set to {'ON' if enabled else 'OFF'}"
+            )
         except Exception as e:
-            log.warning(f"Failed to set MK.2 48V phantom power: {e}")
+            log.warning(f"Failed to set MK.2 48V phantom power (input {idx}): {e}")
 
-    def get_clipguard(self) -> bool:
+    def get_clipguard(self, input_idx: int = 0) -> bool:
         try:
-            s = self._read_block(MK2_BLOCK_SETTINGS, MK2_SETTINGS_LEN, min_used=11)
+            blk = self._settings_block_for_input(input_idx)
+            s = self._read_block(blk, MK2_SETTINGS_LEN, min_used=11)
             mask = MK2_LIMITER_OFF_MASK if self._limiter_mode else MK2_CLIPGUARD_OFF_LEGACY
             return (s[2] & mask) == 0
         except Exception:
             return True
 
-    def set_clipguard(self, enabled: bool):
+    def set_clipguard(self, enabled: bool, input_idx: int = 0):
+        idx = max(0, int(input_idx or 0))
         try:
             def _mut(b):
                 if self._limiter_mode:
-                    val = b[2] & ~(MK2_LIMITER_MODE_MASK | MK2_GAIN_LOCK_MASK)
-                    if self._hw_gain_lock:
-                        val |= MK2_GAIN_LOCK_MASK
+                    # Preserve this input block's existing MK2_GAIN_LOCK_MASK bit
+                    val = b[2] & ~MK2_LIMITER_MODE_MASK
                     if not enabled:
                         val |= MK2_LIMITER_OFF_MASK
                     b[2] = val
                 else:
                     b[2] = (b[2] & ~MK2_CLIPGUARD_OFF_LEGACY) if enabled else (b[2] | MK2_CLIPGUARD_OFF_LEGACY)
-            self._modify_block(MK2_BLOCK_SETTINGS, MK2_SETTINGS_LEN, 11, _mut)
-            self._last_state["clipguard"] = bool(enabled)
+            blk = self._settings_block_for_input(idx)
+            self._modify_block(blk, MK2_SETTINGS_LEN, 11, _mut)
+            if idx == 0:
+                self._last_state["clipguard"] = bool(enabled)
         except Exception as e:
-            log.warning(f"Failed to set MK.2 ClipGuard: {e}")
+            log.warning(f"Failed to set MK.2 ClipGuard (input {idx}): {e}")
 
-    def get_low_cut(self) -> str:
+    def get_low_cut(self, input_idx: int = 0) -> str:
         try:
-            s = self._read_block(MK2_BLOCK_SETTINGS, MK2_SETTINGS_LEN, min_used=11)
-            return "80Hz" if bool(s[1] & MK2_FLAG_LOW_CUT) else "Off"
+            blk = self._settings_block_for_input(input_idx)
+            s = self._read_block(blk, MK2_SETTINGS_LEN, min_used=11)
+            return "80Hz" if bool(s[1] & self._low_cut_flag()) else "Off"
         except Exception:
             return "Off"
 
-    def set_low_cut(self, mode: str):
+    def set_low_cut(self, mode: str, input_idx: int = 0):
         enabled = str(mode).strip().lower() not in ("off", "0", "false", "")
+        lc_flag = self._low_cut_flag()
+        idx = max(0, int(input_idx or 0))
         try:
             def _mut(b):
-                b[1] = (b[1] | MK2_FLAG_LOW_CUT) if enabled else (b[1] & ~MK2_FLAG_LOW_CUT)
-            self._modify_block(MK2_BLOCK_SETTINGS, MK2_SETTINGS_LEN, 11, _mut)
-            self._last_state["low_cut"] = "80Hz" if enabled else "Off"
+                b[1] = (b[1] | lc_flag) if enabled else (b[1] & ~lc_flag)
+            blk = self._settings_block_for_input(idx)
+            self._modify_block(blk, MK2_SETTINGS_LEN, 11, _mut)
+            if idx == 0:
+                self._last_state["low_cut"] = "80Hz" if enabled else "Off"
         except Exception as e:
-            log.warning(f"Failed to set MK.2 Low-Cut filter: {e}")
+            log.warning(f"Failed to set MK.2 Low-Cut filter (input {idx}): {e}")
 
     # --- Wave FX Onboard DSP Controls (MK.2 Exclusive) ---
-    def set_expander(self, enabled: bool):
+    def set_expander(self, enabled: bool, input_idx: int = 0):
+        idx = max(0, int(input_idx or 0))
         try:
             def _mut(b):
                 b[1] = (b[1] | MK2_FLAG_EXPANDER) if enabled else (b[1] & ~MK2_FLAG_EXPANDER)
-            self._modify_block(MK2_BLOCK_SETTINGS, MK2_SETTINGS_LEN, 11, _mut)
-            self._last_state["expander"] = bool(enabled)
+            blk = self._settings_block_for_input(idx)
+            self._modify_block(blk, MK2_SETTINGS_LEN, 11, _mut)
+            if idx == 0:
+                self._last_state["expander"] = bool(enabled)
         except Exception as e:
-            log.warning(f"Failed to set MK.2 Expander: {e}")
+            log.warning(f"Failed to set MK.2 Expander (input {idx}): {e}")
 
-    def set_voice_tune(self, enabled: bool):
+    def set_voice_tune(self, enabled: bool, input_idx: int = 0):
+        idx = max(0, int(input_idx or 0))
         try:
             def _mut(b):
                 b[1] = (b[1] | MK2_FLAG_VOICE_TUNE) if enabled else (b[1] & ~MK2_FLAG_VOICE_TUNE)
-            self._modify_block(MK2_BLOCK_SETTINGS, MK2_SETTINGS_LEN, 11, _mut)
-            self._last_state["voice_tune"] = bool(enabled)
+            blk = self._settings_block_for_input(idx)
+            self._modify_block(blk, MK2_SETTINGS_LEN, 11, _mut)
+            if idx == 0:
+                self._last_state["voice_tune"] = bool(enabled)
         except Exception as e:
-            log.warning(f"Failed to set MK.2 Voice Tune: {e}")
+            log.warning(f"Failed to set MK.2 Voice Tune (input {idx}): {e}")
 
-    def set_voice_tune_strength(self, strength: int):
+    def set_voice_tune_strength(self, strength: int, input_idx: int = 0):
         val = max(0, min(100, int(round(strength))))
+        idx = max(0, int(input_idx or 0))
         try:
-            self._modify_block(MK2_BLOCK_SETTINGS, MK2_SETTINGS_LEN, 11, lambda b: b.__setitem__(10, val))
-            self._last_state["voice_tune_strength"] = val
+            blk = self._settings_block_for_input(idx)
+            self._modify_block(blk, MK2_SETTINGS_LEN, 11, lambda b: b.__setitem__(10, val))
+            if idx == 0:
+                self._last_state["voice_tune_strength"] = val
         except Exception as e:
-            log.warning(f"Failed to set MK.2 Voice Tune strength: {e}")
+            log.warning(f"Failed to set MK.2 Voice Tune strength (input {idx}): {e}")
 
-    def set_compressor(self, enabled: bool):
+    def set_compressor(self, enabled: bool, input_idx: int = 0):
+        idx = max(0, int(input_idx or 0))
         try:
             def _mut(b):
                 b[1] = (b[1] | MK2_FLAG_COMPRESSOR) if enabled else (b[1] & ~MK2_FLAG_COMPRESSOR)
-            self._modify_block(MK2_BLOCK_SETTINGS, MK2_SETTINGS_LEN, 11, _mut)
-            self._last_state["compressor"] = bool(enabled)
+            blk = self._settings_block_for_input(idx)
+            self._modify_block(blk, MK2_SETTINGS_LEN, 11, _mut)
+            if idx == 0:
+                self._last_state["compressor"] = bool(enabled)
         except Exception as e:
-            log.warning(f"Failed to set MK.2 Compressor: {e}")
+            log.warning(f"Failed to set MK.2 Compressor (input {idx}): {e}")
 
-    def set_hardware_gain_lock(self, enabled: bool):
+    def set_hardware_gain_lock(self, enabled: bool, input_idx: int = 0):
         self._hw_gain_lock = bool(enabled)
         if not self._limiter_mode:
             return
+        idx = max(0, int(input_idx or 0))
         try:
             def _mut(b):
                 b[2] = (b[2] | MK2_GAIN_LOCK_MASK) if enabled else (b[2] & ~MK2_GAIN_LOCK_MASK)
-            self._modify_block(MK2_BLOCK_SETTINGS, MK2_SETTINGS_LEN, 11, _mut)
-            self._last_state["hw_gain_lock"] = bool(enabled)
+            blk = self._settings_block_for_input(idx)
+            self._modify_block(blk, MK2_SETTINGS_LEN, 11, _mut)
+            if idx == 0:
+                self._last_state["hw_gain_lock"] = bool(enabled)
         except Exception as e:
-            log.warning(f"Failed to set MK.2 Hardware Gain Lock: {e}")
+            log.warning(f"Failed to set MK.2 Hardware Gain Lock (input {idx}): {e}")
 
     # --- Wave FX Onboard 4-Band Parametric EQ & Dynamics (FW >= 1.0.15) ---
-    def get_eq(self) -> Dict[str, Any]:
+    def get_eq(self, input_idx: int = 0) -> Dict[str, Any]:
         try:
-            s = self._read_block(MK2_BLOCK_SETTINGS, MK2_SETTINGS_LEN, min_used=MK2_SETTINGS_LEN)
+            blk = self._settings_block_for_input(input_idx)
+            s = self._read_block(blk, MK2_SETTINGS_LEN, min_used=MK2_SETTINGS_LEN)
             return decode_mk2_eq(s)
         except Exception as e:
             log.debug(f"Failed to read MK.2 EQ: {e}")
             return {"enabled": False, "bands": []}
 
-    def set_eq(self, enabled: Optional[bool] = None, bands: Optional[list] = None):
+    def set_eq(self, enabled: Optional[bool] = None, bands: Optional[list] = None, input_idx: int = 0):
         if not self._limiter_mode:
             return
+        idx = max(0, int(input_idx or 0))
         try:
             def _mut(b):
                 encode_mk2_eq(b, enabled=enabled, bands=bands)
-            updated = self._modify_block(MK2_BLOCK_SETTINGS, MK2_SETTINGS_LEN, MK2_SETTINGS_LEN, _mut)
+            blk = self._settings_block_for_input(idx)
+            updated = self._modify_block(blk, MK2_SETTINGS_LEN, MK2_SETTINGS_LEN, _mut)
             decoded = decode_mk2_eq(updated)
-            self._last_state["hw_eq_enabled"] = decoded["enabled"]
-            self._last_state["hw_eq_bands"] = decoded["bands"]
+            if idx == 0:
+                self._last_state["hw_eq_enabled"] = decoded["enabled"]
+                self._last_state["hw_eq_bands"] = decoded["bands"]
         except Exception as e:
-            log.warning(f"Failed to set MK.2 EQ: {e}")
+            log.warning(f"Failed to set MK.2 EQ (input {idx}): {e}")
 
-    def get_dynamics(self) -> Dict[str, Any]:
+    def get_dynamics(self, input_idx: int = 0) -> Dict[str, Any]:
         try:
-            s = self._read_block(MK2_BLOCK_SETTINGS, MK2_SETTINGS_LEN, min_used=MK2_SETTINGS_LEN)
+            blk = self._settings_block_for_input(input_idx)
+            s = self._read_block(blk, MK2_SETTINGS_LEN, min_used=MK2_SETTINGS_LEN)
             return decode_mk2_dynamics(s)
         except Exception as e:
             log.debug(f"Failed to read MK.2 dynamics: {e}")
             return {"expander": {}, "compressor": {}}
 
-    def set_expander_params(self, params: Dict[str, Any]):
+    def set_expander_params(self, params: Dict[str, Any], input_idx: int = 0):
         if not self._limiter_mode or not params:
             return
+        idx = max(0, int(input_idx or 0))
         try:
+            blk = self._settings_block_for_input(idx)
             updated = self._modify_block(
-                MK2_BLOCK_SETTINGS, MK2_SETTINGS_LEN, MK2_SETTINGS_LEN,
+                blk, MK2_SETTINGS_LEN, MK2_SETTINGS_LEN,
                 lambda b: encode_mk2_dynamics(b, expander=params),
             )
-            self._last_state["hw_expander_params"] = decode_mk2_dynamics(updated)["expander"]
+            if idx == 0:
+                self._last_state["hw_expander_params"] = decode_mk2_dynamics(updated)["expander"]
         except Exception as e:
-            log.warning(f"Failed to set MK.2 Expander params: {e}")
+            log.warning(f"Failed to set MK.2 Expander params (input {idx}): {e}")
 
-    def set_compressor_params(self, params: Dict[str, Any]):
+    def set_compressor_params(self, params: Dict[str, Any], input_idx: int = 0):
         if not self._limiter_mode or not params:
             return
+        idx = max(0, int(input_idx or 0))
         try:
+            blk = self._settings_block_for_input(idx)
             updated = self._modify_block(
-                MK2_BLOCK_SETTINGS, MK2_SETTINGS_LEN, MK2_SETTINGS_LEN,
+                blk, MK2_SETTINGS_LEN, MK2_SETTINGS_LEN,
                 lambda b: encode_mk2_dynamics(b, compressor=params),
             )
-            self._last_state["hw_compressor_params"] = decode_mk2_dynamics(updated)["compressor"]
+            if idx == 0:
+                self._last_state["hw_compressor_params"] = decode_mk2_dynamics(updated)["compressor"]
         except Exception as e:
-            log.warning(f"Failed to set MK.2 Compressor params: {e}")
+            log.warning(f"Failed to set MK.2 Compressor params (input {idx}): {e}")
 
     # --- Headphone Volume & Low-Impedance Mode (Block 0x0005) ---
     def get_headphone_volume_pct(self) -> int:
@@ -1946,7 +2266,6 @@ class ElgatoWaveFxMk2Device(ElgatoWaveDevice):
         try:
             pct = max(0, min(100, int(round(pct))))
             self._steady_hp_pct = pct
-            self.notify_user_interaction("hp")
             raw = self._pct_to_hp_byte(pct)
             self._modify_block(MK2_BLOCK_HP, MK2_HP_LEN, 2, lambda b: b.__setitem__(0, raw))
             self._last_state["hp_volume_pct"] = pct
@@ -1955,6 +2274,8 @@ class ElgatoWaveFxMk2Device(ElgatoWaveDevice):
             log.warning(f"Failed to set MK.2 headphone volume: {e}")
 
     def get_low_impedance(self) -> bool:
+        if self.profile.off_low_z is None:
+            return False
         try:
             hp = self._read_block(MK2_BLOCK_HP, MK2_HP_LEN, min_used=2)
             return bool(hp[1] & MK2_FLAG_LOW_Z)
@@ -1962,6 +2283,8 @@ class ElgatoWaveFxMk2Device(ElgatoWaveDevice):
             return False
 
     def set_low_impedance(self, enabled: bool):
+        if self.profile.off_low_z is None:
+            return
         try:
             def _mut(b):
                 b[1] = (b[1] | MK2_FLAG_LOW_Z) if enabled else (b[1] & ~MK2_FLAG_LOW_Z)
@@ -1983,7 +2306,6 @@ class ElgatoWaveFxMk2Device(ElgatoWaveDevice):
         try:
             pct = max(0, min(100, int(round(pct))))
             self._steady_mix_pct = pct
-            self.notify_user_interaction("mix")
             raw = max(0, min(200, int(round(pct * 2.0))))
             self._modify_block(MK2_BLOCK_CROSSFADE, MK2_CROSSFADE_LEN, 1, lambda b: b.__setitem__(0, raw))
             self._last_state["monitor_mix_pct"] = pct
@@ -2021,11 +2343,12 @@ class ElgatoWaveFxMk2Device(ElgatoWaveDevice):
                 s[0] = gain
                 self._steady_gain_db = float(gain)
 
-            if "phantom_power" in hw_settings:
+            if "phantom_power" in hw_settings and self.profile.off_phantom is not None:
                 s[1] = (s[1] | MK2_FLAG_PHANTOM) if hw_settings["phantom_power"] else (s[1] & ~MK2_FLAG_PHANTOM)
             if "low_cut" in hw_settings:
                 lc_on = str(hw_settings["low_cut"]).strip().lower() not in ("off", "0", "false", "")
-                s[1] = (s[1] | MK2_FLAG_LOW_CUT) if lc_on else (s[1] & ~MK2_FLAG_LOW_CUT)
+                lc_flag = self._low_cut_flag()
+                s[1] = (s[1] | lc_flag) if lc_on else (s[1] & ~lc_flag)
             if "expander" in hw_settings:
                 s[1] = (s[1] | MK2_FLAG_EXPANDER) if hw_settings["expander"] else (s[1] & ~MK2_FLAG_EXPANDER)
             if "voice_tune" in hw_settings:
@@ -2037,13 +2360,12 @@ class ElgatoWaveFxMk2Device(ElgatoWaveDevice):
 
             if "exclusive_mic_lock" in hw_settings and self._limiter_mode:
                 self._hw_gain_lock = bool(hw_settings["exclusive_mic_lock"])
+                s[2] = (s[2] | MK2_GAIN_LOCK_MASK) if self._hw_gain_lock else (s[2] & ~MK2_GAIN_LOCK_MASK)
 
             if "clipguard" in hw_settings:
                 cg_on = bool(hw_settings["clipguard"])
                 if self._limiter_mode:
-                    val = s[2] & ~(MK2_LIMITER_MODE_MASK | MK2_GAIN_LOCK_MASK)
-                    if self._hw_gain_lock:
-                        val |= MK2_GAIN_LOCK_MASK
+                    val = s[2] & ~MK2_LIMITER_MODE_MASK
                     if not cg_on:
                         val |= MK2_LIMITER_OFF_MASK
                     s[2] = val
@@ -2057,7 +2379,7 @@ class ElgatoWaveFxMk2Device(ElgatoWaveDevice):
                 hp_pct = max(0, min(100, int(round(float(hw_settings["headphone_volume"])))))
                 hp[0] = self._pct_to_hp_byte(hp_pct)
                 self._steady_hp_pct = hp_pct
-            if "low_impedance" in hw_settings:
+            if "low_impedance" in hw_settings and self.profile.off_low_z is not None:
                 hp[1] = (hp[1] | MK2_FLAG_LOW_Z) if hw_settings["low_impedance"] else (hp[1] & ~MK2_FLAG_LOW_Z)
             self._write_block(MK2_BLOCK_HP, bytes(hp))
 
@@ -2083,63 +2405,82 @@ class ElgatoWaveFxMk2Device(ElgatoWaveDevice):
             hp = self._read_block(MK2_BLOCK_HP, MK2_HP_LEN, min_used=2)
             xf = self._read_block(MK2_BLOCK_CROSSFADE, MK2_CROSSFADE_LEN, min_used=1)
 
-            gain_db = float(s[0])
-            mute = bool(s[1] & MK2_FLAG_MUTE)
-            phantom = bool(s[1] & MK2_FLAG_PHANTOM)
-            low_cut = "80Hz" if bool(s[1] & MK2_FLAG_LOW_CUT) else "Off"
-            expander = bool(s[1] & MK2_FLAG_EXPANDER)
-            voice_tune = bool(s[1] & MK2_FLAG_VOICE_TUNE)
-            compressor = bool(s[1] & MK2_FLAG_COMPRESSOR)
-            voice_tune_strength = int(s[10])
+            num_inputs = max(1, int(getattr(self.profile, "input_channels", 1)))
+            extra_blocks = []
+            for ch_idx in range(1, num_inputs):
+                try:
+                    extra_blocks.append(
+                        self._read_block(self._settings_block_for_input(ch_idx), MK2_SETTINGS_LEN, min_used=11)
+                    )
+                except Exception:
+                    extra_blocks.append(None)
 
-            cg_mask = MK2_LIMITER_OFF_MASK if self._limiter_mode else MK2_CLIPGUARD_OFF_LEGACY
-            clipguard = (s[2] & cg_mask) == 0
-            hw_gain_lock = bool(s[2] & MK2_GAIN_LOCK_MASK) if self._limiter_mode else False
+            raw_sig = (
+                bytes(s),
+                bytes(hp),
+                bytes(xf),
+                tuple(bytes(b) if b is not None else None for b in extra_blocks),
+                self._limiter_mode,
+            )
+            cached_sig = getattr(self, "_last_mk2_raw_sig", None)
+            cached_res = getattr(self, "_last_mk2_decoded_state", None)
+            if cached_res is not None and cached_sig == raw_sig:
+                return cached_res
 
+            ch0 = self._decode_settings_block(s)
             hp_pct = self._hp_byte_to_pct(hp[0])
-            low_z = bool(hp[1] & MK2_FLAG_LOW_Z)
+            low_z = bool(hp[1] & MK2_FLAG_LOW_Z) if self.profile.off_low_z is not None else False
             monitor_mix = max(0, min(100, int(round(xf[0] / 2.0))))
 
-            self._last_raw_hw_mute = mute
-            self._mode_mutes["gain"] = mute
+            self._last_raw_hw_mute = ch0["mute"]
+            self._mode_mutes["gain"] = ch0["mute"]
 
             caps = dict(self.profile.capabilities)
             caps["has_hw_gain_lock"] = bool(self._limiter_mode)
             caps["has_hw_eq"] = bool(self._limiter_mode)
             caps["has_hw_dynamics_params"] = bool(self._limiter_mode)
 
-            eq_data = decode_mk2_eq(s) if len(s) >= MK2_SETTINGS_LEN else {"enabled": False, "bands": []}
-            dyn_data = decode_mk2_dynamics(s) if len(s) >= 18 else {"expander": {}, "compressor": {}}
+            input_channels_state = [ch0]
+            for s_extra in extra_blocks:
+                if s_extra is not None:
+                    input_channels_state.append(self._decode_settings_block(s_extra))
+                else:
+                    input_channels_state.append(dict(ch0))
 
-            return {
+            res = {
                 "connected": True,
                 "name": self.profile.display_name,
                 "profile_key": self.profile.key,
                 "gain_max_db": float(self.profile.gain_max_db),
                 "capabilities": caps,
-                "gain_db": gain_db,
-                "mute": mute,
-                "phantom_power": phantom,
-                "clipguard": clipguard,
-                "low_cut": low_cut,
+                "gain_db": ch0["gain_db"],
+                "mute": ch0["mute"],
+                "phantom_power": ch0["phantom_power"],
+                "clipguard": ch0["clipguard"],
+                "low_cut": ch0["low_cut"],
                 "hp_volume_pct": hp_pct,
                 "monitor_mix_pct": monitor_mix,
                 "dial_mode": "gain",
                 "low_impedance": low_z,
-                "expander": expander,
-                "voice_tune": voice_tune,
-                "voice_tune_strength": voice_tune_strength,
-                "compressor": compressor,
-                "hw_gain_lock": hw_gain_lock,
-                "hw_eq_enabled": bool(eq_data.get("enabled", False)),
-                "hw_eq_bands": eq_data.get("bands", []),
-                "hw_expander_params": dyn_data.get("expander", {}),
-                "hw_compressor_params": dyn_data.get("compressor", {}),
+                "expander": ch0["expander"],
+                "voice_tune": ch0["voice_tune"],
+                "voice_tune_strength": ch0["voice_tune_strength"],
+                "compressor": ch0["compressor"],
+                "hw_gain_lock": ch0["hw_gain_lock"],
+                "hw_eq_enabled": ch0["hw_eq_enabled"],
+                "hw_eq_bands": ch0["hw_eq_bands"],
+                "hw_expander_params": ch0["hw_expander_params"],
+                "hw_compressor_params": ch0["hw_compressor_params"],
                 "led_colors": dict(self._led_colors),
                 "mode_mutes": dict(self._mode_mutes),
                 "serial": self.dev_info.get("serial", ""),
                 "fw_version": self.dev_info.get("fw_version", ""),
             }
+            if num_inputs > 1:
+                res["input_channels"] = input_channels_state
+            self._last_mk2_raw_sig = raw_sig
+            self._last_mk2_decoded_state = res
+            return res
         except Exception as e:
             log.debug(f"[ElgatoWave.MK2] get_all_state failed: {e}")
             return {"connected": False}
@@ -2150,6 +2491,7 @@ class ElgatoManager:
 
     def __init__(self):
         self.active_device: Optional[ElgatoWaveDevice] = None
+        self.last_state: Dict[str, Any] = {}
         self._stop_poll = False
         self._is_sleeping = False
         self._poll_thread: Optional[threading.Thread] = None
@@ -2164,13 +2506,26 @@ class ElgatoManager:
         # Per-PID probe backoff to prevent rapid retry log spam when an unexpected/busy USB device fails init
         self._probe_backoff_until: Dict[int, float] = {}
         self._probe_fail_count: Dict[int, int] = {}
+        self._last_negative_probe_ts: float = 0.0
+
+    @property
+    def active_connected_device(self) -> Optional[ElgatoWaveDevice]:
+        """Non-probing accessor returning the active connected device (never triggers USB bus scans)."""
+        if self._is_sleeping:
+            return None
+        dev = self.active_device
+        return dev if (dev and dev.is_connected()) else None
+
+    def invalidate_negative_probe(self):
+        """Clears negative-probe cooldown (call on USB hotplug or resume)."""
+        self._last_negative_probe_ts = 0.0
 
     def _create_device(self, profile: ElgatoProfile) -> ElgatoWaveDevice:
         if getattr(profile, "protocol", "mk1") == "mk2_wavefx":
             return ElgatoWaveFxMk2Device(profile)
         return ElgatoWaveDevice(profile)
 
-    def detect_device(self) -> Optional[ElgatoWaveDevice]:
+    def detect_device(self, force: bool = False) -> Optional[ElgatoWaveDevice]:
         if self._is_sleeping:
             return None
         with self._detect_lock:
@@ -2179,6 +2534,14 @@ class ElgatoManager:
             if self.active_device and self.active_device.is_connected():
                 return self.active_device
             now = time.monotonic()
+            # Avoid hammering 9x libusb bus scans per slider tick when no Elgato is attached
+            if (
+                not force
+                and not _get_emu_sock()
+                and self._last_negative_probe_ts > 0.0
+                and (now - self._last_negative_probe_ts) < 2.5
+            ):
+                return None
             for p in ELGATO_PROFILES:
                 if now < self._probe_backoff_until.get(p.pid, 0.0):
                     continue
@@ -2186,6 +2549,7 @@ class ElgatoManager:
                 if dev.connect():
                     self._probe_fail_count.pop(p.pid, None)
                     self._probe_backoff_until.pop(p.pid, None)
+                    self._last_negative_probe_ts = 0.0
                     self.active_device = dev
                     self._start_sync_loop()
                     return dev
@@ -2196,6 +2560,7 @@ class ElgatoManager:
                     self._probe_fail_count[p.pid] = fails
                     delay = min(30.0, 2.0 * (2 ** min(fails - 1, 4)))
                     self._probe_backoff_until[p.pid] = now + delay
+            self._last_negative_probe_ts = now
         return None
 
     def get_device(self) -> Optional[ElgatoWaveDevice]:
@@ -2204,12 +2569,6 @@ class ElgatoManager:
         if self.active_device and self.active_device.is_connected():
             return self.active_device
         return self.detect_device()
-
-    def get_profile_by_pid(self, pid: int) -> Optional[ElgatoProfile]:
-        return ELGATO_PROFILES_BY_PID.get(int(pid))
-
-    def list_supported_profiles(self) -> list:
-        return [p.capabilities for p in ELGATO_PROFILES]
 
     def recover_audio_capture(self) -> bool:
         """Recovers a connected device whose USB audio capture endpoint is stuck."""
@@ -2267,7 +2626,8 @@ class ElgatoManager:
             # get_device()/detect_device() until libusb has a fresh post-resume context.
             _reinit_libusb_after_resume()
             self._is_sleeping = False
-            dev = self.detect_device()
+            self._last_negative_probe_ts = 0.0
+            dev = self.detect_device(force=True)
         if dev:
             self._start_sync_loop()
 
@@ -2279,21 +2639,25 @@ class ElgatoManager:
         self._poll_thread.start()
 
     def _poll_loop(self):
-        import time
         self.last_state = {}
+        last_activity_ts = time.monotonic()
         while not self._stop_poll:
-            time.sleep(0.025) # 40 Hz polling for real-time, zero-latency dial and 48V sync
+            # Adaptive polling: 40 Hz for 2s around any physical dial/button change, relaxing to
+            # 12.5 Hz when idle (cuts idle USB control traffic ~70% while keeping dial sync snappy).
+            poll_interval = 0.025 if (time.monotonic() - last_activity_ts) < 2.0 else 0.08
+            time.sleep(poll_interval)
             if self._is_sleeping:
                 time.sleep(0.5)
                 continue
             dev = self.active_device
             if not dev or not dev.is_connected():
                 time.sleep(0.5)
-                dev = self.detect_device()
+                dev = self.detect_device(force=True)
                 if not dev or not dev.is_connected():
                     continue
                 else:
                     self.last_state = {}
+                    last_activity_ts = time.monotonic()
             try:
                 curr = dev.get_all_state()
                 if not curr.get("connected"):
@@ -2301,6 +2665,7 @@ class ElgatoManager:
                 if not self.last_state:
                     # Establish baseline snapshot on connection
                     self.last_state = dict(curr)
+                    last_activity_ts = time.monotonic()
                 else:
                     changed = {}
                     for k, v in curr.items():
@@ -2310,6 +2675,7 @@ class ElgatoManager:
                         else:
                             self.last_state[k] = v
                     if changed:
+                        last_activity_ts = time.monotonic()
                         self.last_state.update(changed)
                         timer = getattr(dev, "_revert_timer", None)
                         is_peeking = bool(timer and timer.is_alive() and getattr(dev, "_is_peeking", False))
@@ -2337,15 +2703,11 @@ class ElgatoManager:
 
                             # 2. Hardware knob rotated or mute sensor touched during peek
                             elif any(k in changed for k in ("gain_db", "hp_volume_pct", "monitor_mix_pct", "mute")):
-                                dev.notify_user_interaction()
                                 if self.on_state_changed:
                                     self.on_state_changed(curr, changed)
 
                         else:
                             # Steady state (not peeking)
-                            if any(k in changed for k in ("gain_db", "hp_volume_pct", "monitor_mix_pct", "dial_mode")):
-                                dev.notify_user_interaction()
-
                             if "dial_mode" in changed:
                                 # User switched mode via knob click
                                 new_mode = curr["dial_mode"]

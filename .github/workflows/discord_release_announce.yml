@@ -93,4 +93,4 @@ jobs:
               ]
             }')
 
-          curl -s -X POST -H "Content-Type: application/json" -d "$PAYLOAD" "$DISCORD_WEBHOOK_URL"
+          curl -fsS -w "\nDiscord HTTP status: %{http_code}\n" -X POST -H "Content-Type: application/json" -d "$PAYLOAD" "$DISCORD_WEBHOOK_URL"

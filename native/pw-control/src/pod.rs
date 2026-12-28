@@ -77,7 +77,7 @@ pub fn decode_props_pod(pod: &Pod) -> Option<Value> {
 }
 
 /// Decodes a PipeWire `SPA_PARAM_Profile` or `SPA_PARAM_EnumProfile` pod into a
-/// `pw-dump`-compatible JSON object (`index`, `name`, `description`, `priority`, `classes`).
+/// `pw-dump`-compatible JSON object (`index`, `name`, `description`, `priority`, `available`, `classes`).
 pub fn decode_profile_pod(pod: &Pod) -> Option<Value> {
     let (_, val) = PodDeserializer::deserialize_any_from(pod.as_bytes()).ok()?;
     let SpaValue::Object(obj) = val else {
@@ -94,6 +94,14 @@ pub fn decode_profile_pod(pod: &Pod) -> Option<Value> {
             map.insert("description".into(), spa_value_to_json(&prop.value));
         } else if key == sys::SPA_PARAM_PROFILE_priority {
             map.insert("priority".into(), spa_value_to_json(&prop.value));
+        } else if key == sys::SPA_PARAM_PROFILE_available {
+            let avail_str = match prop.value {
+                SpaValue::Id(id) if id.0 == sys::SPA_PARAM_AVAILABILITY_yes => "yes",
+                SpaValue::Id(id) if id.0 == sys::SPA_PARAM_AVAILABILITY_no => "no",
+                SpaValue::Id(_) => "unknown",
+                _ => "unknown",
+            };
+            map.insert("available".into(), json!(avail_str));
         } else if key == sys::SPA_PARAM_PROFILE_classes {
             map.insert("classes".into(), spa_value_to_json(&prop.value));
         }

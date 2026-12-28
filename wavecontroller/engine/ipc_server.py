@@ -137,7 +137,7 @@ class IPCServer:
         if hasattr(self.hardware_mgr, "is_connected"):
             conn = self.hardware_mgr.is_connected
             return bool(conn() if callable(conn) else conn)
-        info = self.hardware_mgr.get_elgato_device_info() if hasattr(self.hardware_mgr, "get_elgato_device_info") else {}
+        info = self.hardware_mgr.get_elgato_device_info(use_cached=True) if hasattr(self.hardware_mgr, "get_elgato_device_info") else {}
         if info:
             return bool(info.get("connected", False))
         return bool(getattr(self.hardware_mgr, "device_name", ""))
@@ -148,7 +148,8 @@ class IPCServer:
         c = str(ch_id).lower()
         if c in ("mic", "elgato_wave_xlr") or c.startswith("elgato_wave") or "wave_xlr" in c or "wave_3" in c or "wave_1" in c or "wave_neo" in c:
             return True
-        ch_info = self.pipewire_mgr.get_channel_info(ch_id) if hasattr(self.pipewire_mgr, "get_channel_info") else None
+        with self.pipewire_mgr._lock:
+            ch_info = next((dict(ch) for ch in self.pipewire_mgr.channels if ch.get("id") == ch_id), None)
         if ch_info and ch_info.get("type") in ("source", "hardware"):
             n = ch_info.get("name", "").lower()
             if "elgato" in n or "wave_xlr" in n or "wave:3" in n or "wave:1" in n or "wave neo" in n or "0fd9" in n:
@@ -158,9 +159,11 @@ class IPCServer:
     def _is_wave_mix(self, mix_id: str) -> bool:
         if not self._is_hardware_connected():
             return False
-        mix_info = next((m for m in self.pipewire_mgr.mixes if m.get("id") == mix_id), None)
+        with self.pipewire_mgr._lock:
+            mixes_snap = list(self.pipewire_mgr.mixes)
+        mix_info = next((m for m in mixes_snap if m.get("id") == mix_id), None)
         if not mix_info:
-            for m in self.pipewire_mgr.mixes:
+            for m in mixes_snap:
                 if self._match_mix_id(m.get("id")) == mix_id:
                     mix_info = m
                     break
@@ -183,9 +186,15 @@ class IPCServer:
         res = {"status": "ok"}
 
         if cmd == "get_channels":
+            with self.pipewire_mgr._lock:
+                raw_channels = [dict(c) for c in self.pipewire_mgr.channels]
+                raw_mixes = [dict(m) for m in self.pipewire_mgr.mixes]
+                states_snap = {k: {mk: dict(mv) for mk, mv in v.items()} for k, v in self.pipewire_mgr.channel_states.items()}
+                master_snap = {k: dict(v) for k, v in self.pipewire_mgr.channel_master_states.items()}
+                mix_states_snap = {k: dict(v) for k, v in self.pipewire_mgr.mix_states.items()}
+                assigned_snap = {k: list(v) for k, v in self.pipewire_mgr.assigned_apps.items()}
             channels_list = []
-            for c in self.pipewire_mgr.channels:
-                c_data = dict(c)
+            for c_data in raw_channels:
                 ch_id = str(c_data.get("id", "")).lower()
                 if ch_id in ("mic", "microphone"):
                     if self._is_hardware_connected():
@@ -198,15 +207,14 @@ class IPCServer:
                 channels_list.append(c_data)
             res["channels"] = channels_list
             mixes_list = []
-            for m in self.pipewire_mgr.mixes:
-                m_data = dict(m)
+            for m_data in raw_mixes:
                 m_data["is_default"] = self.pipewire_mgr.is_mix_system_default(m_data.get("id", ""))
                 mixes_list.append(m_data)
             res["mixes"] = mixes_list
-            res["states"] = self.pipewire_mgr.channel_states
-            res["master_states"] = self.pipewire_mgr.channel_master_states
-            res["mix_states"] = self.pipewire_mgr.mix_states
-            res["assigned_apps"] = self.pipewire_mgr.assigned_apps
+            res["states"] = states_snap
+            res["master_states"] = master_snap
+            res["mix_states"] = mix_states_snap
+            res["assigned_apps"] = assigned_snap
             if self.profile_mgr:
                 res["active_profile"] = self.profile_mgr.get_active_profile()
             if self.ducking_engine:
@@ -316,13 +324,18 @@ class IPCServer:
                         for c in self.pipewire_mgr.channels
                     }
             if hasattr(self, "hardware_mgr") and self.hardware_mgr:
+                # Use cached hardware snapshot for 30 FPS telemetry (never hammer USB bus at 30 Hz!)
+                try:
+                    elg_info = self.hardware_mgr.get_elgato_device_info(use_cached=True) if hasattr(self.hardware_mgr, "get_elgato_device_info") else {}
+                except TypeError:
+                    elg_info = self.hardware_mgr.get_elgato_device_info() if hasattr(self.hardware_mgr, "get_elgato_device_info") else {}
                 res["hardware"] = {
                     "device_name": getattr(self.hardware_mgr, "device_name", ""),
                     "is_connected": self._is_hardware_connected(),
                     "gain_db": getattr(self.hardware_mgr, "hardware_gain_db", 0),
                     "phantom_48v": getattr(self.hardware_mgr, "phantom_power_48v", False),
                     "clipguard": getattr(self.hardware_mgr, "clipguard_enabled", False),
-                    "elgato_info": self.hardware_mgr.get_elgato_device_info() if hasattr(self.hardware_mgr, "get_elgato_device_info") else {}
+                    "elgato_info": elg_info
                 }
         elif cmd == "get_hardware_status":
             res["device_name"] = self.hardware_mgr.device_name
@@ -730,44 +743,51 @@ class IPCServer:
     def _handle_client(self, conn):
         try:
             conn.settimeout(10.0)
-            buffer = ""
+            buf = bytearray()
             while self.running:
                 try:
-                    data = conn.recv(8192).decode('utf-8')
+                    chunk = conn.recv(8192)
                 except socket.timeout:
                     continue
-                except Exception:
+                except (BrokenPipeError, ConnectionResetError, OSError):
                     break
 
-                if not data:
+                if not chunk:
                     break
-                
-                buffer += data
-                while "\n" in buffer:
-                    line, buffer = buffer.split("\n", 1)
-                    line = line.strip()
-                    if not line:
+
+                buf.extend(chunk)
+                while b"\n" in buf:
+                    nl_idx = buf.index(b"\n")
+                    raw_line = bytes(buf[:nl_idx]).strip()
+                    del buf[: nl_idx + 1]
+                    if not raw_line:
                         continue
                     try:
-                        req = json.loads(line)
+                        req = json.loads(raw_line.decode("utf-8", errors="replace"))
                         res = self._process_command(req)
-                        conn.sendall((json.dumps(res) + "\n").encode('utf-8'))
+                        conn.sendall((json.dumps(res) + "\n").encode("utf-8"))
+                    except (BrokenPipeError, ConnectionResetError, OSError):
+                        return
                     except Exception as e:
                         log.error(f"[WaveController.IPC] Command processing error: {e}", exc_info=True)
                         try:
-                            conn.sendall(json.dumps({"status": "error", "error": str(e)}).encode('utf-8') + b"\n")
-                        except Exception:
-                            pass
+                            conn.sendall(json.dumps({"status": "error", "error": str(e)}).encode("utf-8") + b"\n")
+                        except (BrokenPipeError, ConnectionResetError, OSError):
+                            return
 
                 # Handle one-shot payloads without newline
-                if buffer and "{" in buffer and "}" in buffer:
+                if buf and b"{" in buf and b"}" in buf:
                     try:
-                        req = json.loads(buffer.strip())
+                        req = json.loads(buf.decode("utf-8").strip())
                         res = self._process_command(req)
-                        conn.sendall((json.dumps(res) + "\n").encode('utf-8'))
-                        buffer = ""
-                    except json.JSONDecodeError:
+                        conn.sendall((json.dumps(res) + "\n").encode("utf-8"))
+                        buf.clear()
+                    except (UnicodeDecodeError, json.JSONDecodeError):
                         pass
+                    except (BrokenPipeError, ConnectionResetError, OSError):
+                        return
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
         except Exception:
             pass
         finally:

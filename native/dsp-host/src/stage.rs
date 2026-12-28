@@ -1,4 +1,5 @@
 use crate::protocol::StageTelemetry;
+use std::borrow::Cow;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::time::Instant;
 
@@ -36,7 +37,7 @@ pub struct IsolatedStage {
     pub kind: String,
     pub enabled: bool,
     pub faulted: bool,
-    pub fault_reason: Option<String>,
+    pub fault_reason: Option<Cow<'static, str>>,
     pub newly_faulted: bool,
     consecutive_bad_blocks: u32,
     avg_cpu_us: f64,
@@ -63,8 +64,8 @@ impl IsolatedStage {
             newly_faulted: false,
             consecutive_bad_blocks: 0,
             avg_cpu_us: 0.0,
-            dry_l: Vec::with_capacity(2048),
-            dry_r: Vec::with_capacity(2048),
+            dry_l: Vec::with_capacity(4096),
+            dry_r: Vec::with_capacity(4096),
             inner,
         }
     }
@@ -82,7 +83,7 @@ impl IsolatedStage {
             kind,
             enabled: false,
             faulted: true,
-            fault_reason: Some(reason),
+            fault_reason: Some(Cow::Owned(reason)),
             newly_faulted: true,
             consecutive_bad_blocks: MAX_CONSECUTIVE_FAULTS,
             avg_cpu_us: 0.0,
@@ -164,7 +165,7 @@ impl IsolatedStage {
         if res.is_err() {
             left[..n].copy_from_slice(&self.dry_l[..n]);
             right[..n].copy_from_slice(&self.dry_r[..n]);
-            self.trip_fault("Plugin panicked during audio processing".into());
+            self.trip_fault(Cow::Borrowed("Plugin panicked during audio processing"));
             return;
         }
 
@@ -184,14 +185,16 @@ impl IsolatedStage {
             right[..n].copy_from_slice(&self.dry_r[..n]);
             self.consecutive_bad_blocks += 1;
             if self.consecutive_bad_blocks >= MAX_CONSECUTIVE_FAULTS {
-                self.trip_fault("Plugin emitted non-finite or runaway audio samples".into());
+                self.trip_fault(Cow::Borrowed(
+                    "Plugin emitted non-finite or runaway audio samples",
+                ));
             }
         } else {
             self.consecutive_bad_blocks = 0;
         }
     }
 
-    fn trip_fault(&mut self, reason: String) {
+    fn trip_fault(&mut self, reason: Cow<'static, str>) {
         self.faulted = true;
         self.fault_reason = Some(reason);
         self.newly_faulted = true;
@@ -207,7 +210,7 @@ impl IsolatedStage {
             enabled: self.enabled,
             bypassed: !self.enabled || self.faulted,
             faulted: self.faulted,
-            fault_reason: self.fault_reason.clone(),
+            fault_reason: self.fault_reason.as_deref().map(str::to_string),
             latency_samples: lat,
             latency_ms: ((lat as f64) * 1000.0 / sr * 100.0).round() / 100.0,
             avg_cpu_us: (self.avg_cpu_us * 10.0).round() / 10.0,

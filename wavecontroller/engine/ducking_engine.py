@@ -158,6 +158,7 @@ class AudioDuckingEngine:
         self._hold_remaining_ms: float = 0.0
         self._last_trigger_db: float = -96.0
         self._applied_pairs: Set[Tuple[str, str]] = set()
+        self._last_pushed_scale: Optional[float] = None
         self._listeners: List[Callable[[Dict[str, Any]], None]] = []
 
     def start(self):
@@ -294,6 +295,7 @@ class AudioDuckingEngine:
         with self._lock:
             self._current_reduction_db = 0.0
             self._hold_remaining_ms = 0.0
+            self._last_pushed_scale = None
             stale = list(self._applied_pairs)
             self._applied_pairs.clear()
 
@@ -313,20 +315,29 @@ class AudioDuckingEngine:
     def step_once(self, dt_ms: float) -> float:
         """Runs a single deterministic ducking tick and returns the current linear multiplier."""
         with self._lock:
-            cfg = copy.deepcopy(self._config)
-            if not cfg["enabled"] or self._is_sleeping:
-                if self._applied_pairs or abs(self._current_reduction_db) > 0.0:
-                    need_release = True
-                else:
-                    need_release = False
+            enabled = bool(self._config["enabled"])
+            sleeping = self._is_sleeping
+            if not enabled or sleeping:
+                need_release = bool(self._applied_pairs) or abs(self._current_reduction_db) > 0.0
+                cfg = None
             else:
                 need_release = False
+                cfg = {
+                    "trigger_channel_id": self._config["trigger_channel_id"],
+                    "target_channel_ids": list(self._config["target_channel_ids"]),
+                    "target_mix_ids": list(self._config["target_mix_ids"]),
+                    "threshold_db": self._config["threshold_db"],
+                    "duck_amount_db": self._config["duck_amount_db"],
+                    "attack_ms": self._config["attack_ms"],
+                    "hold_ms": self._config["hold_ms"],
+                    "release_ms": self._config["release_ms"],
+                }
 
         if need_release:
             self._release_all_immediately()
             return 1.0
 
-        if not cfg["enabled"] or self._is_sleeping:
+        if cfg is None:
             return 1.0
 
         # Read pre-fader trigger peak from PeakMonitor
@@ -355,11 +366,20 @@ class AudioDuckingEngine:
             self._hold_remaining_ms = next_hold
             self._last_trigger_db = trig_db
             now_active = next_red < -0.2
+            has_applied = bool(self._applied_pairs)
 
         scale = db_to_gain(next_red)
+        # Fast idle short-circuit: skip _resolve_target_pairs & PipeWire dispatch when completely idle
+        if scale >= 0.999 and not has_applied:
+            self._last_pushed_scale = None
+            if prev_active != now_active:
+                self._notify_listeners()
+            return scale
+
         active_pairs = self._resolve_target_pairs(cfg)
 
         with self._lock:
+            prev_pairs = set(self._applied_pairs)
             removed_pairs = self._applied_pairs - active_pairs
             if scale < 0.999:
                 self._applied_pairs = set(active_pairs)
@@ -367,6 +387,7 @@ class AudioDuckingEngine:
                 # Returning to unity gain: clear tracked pairs after releasing them
                 removed_pairs |= self._applied_pairs
                 self._applied_pairs.clear()
+                self._last_pushed_scale = None
 
         if self.pipewire_mgr and hasattr(self.pipewire_mgr, "set_ducking_multiplier"):
             for ch_id, mx_id in removed_pairs:
@@ -375,11 +396,18 @@ class AudioDuckingEngine:
                 except Exception:
                     pass
             if scale < 0.999:
-                for ch_id, mx_id in active_pairs:
-                    try:
-                        self.pipewire_mgr.set_ducking_multiplier(ch_id, mx_id, scale)
-                    except Exception:
-                        pass
+                pairs_changed = (active_pairs != prev_pairs)
+                scale_changed = (
+                    self._last_pushed_scale is None
+                    or abs(scale - self._last_pushed_scale) >= 0.008
+                )
+                if pairs_changed or scale_changed:
+                    self._last_pushed_scale = scale
+                    for ch_id, mx_id in active_pairs:
+                        try:
+                            self.pipewire_mgr.set_ducking_multiplier(ch_id, mx_id, scale)
+                        except Exception:
+                            pass
 
         if prev_active != now_active:
             self._notify_listeners()

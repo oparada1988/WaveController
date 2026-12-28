@@ -14,7 +14,7 @@ use pipewire::port::{Port, PortChangeMask};
 use pipewire::properties::properties;
 use pipewire::proxy::{ProxyListener, ProxyT};
 use pipewire::registry::RegistryRc;
-use pipewire::spa::param::ParamType;
+use pipewire::spa::param::{ParamInfoFlags, ParamType};
 use pipewire::spa::utils::dict::DictRef;
 use pipewire::spa::utils::Direction;
 use pipewire::types::ObjectType;
@@ -44,7 +44,7 @@ enum BoundObject {
     Port(Port, pipewire::port::PortListener),
     Link(Link, pipewire::link::LinkListener),
     Client(Client, pipewire::client::ClientListener),
-    Device(Device, pipewire::device::DeviceListener),
+    Device(Rc<Device>, pipewire::device::DeviceListener),
     Metadata(Metadata, pipewire::metadata::MetadataListener),
 }
 
@@ -66,25 +66,25 @@ fn dict_to_map(dict: &DictRef) -> BTreeMap<String, String> {
     m
 }
 
-fn node_state_str(st: NodeState<'_>) -> String {
+fn node_state_str(st: NodeState<'_>) -> &'static str {
     match st {
-        NodeState::Error(_) => "error".into(),
-        NodeState::Creating => "creating".into(),
-        NodeState::Suspended => "suspended".into(),
-        NodeState::Idle => "idle".into(),
-        NodeState::Running => "running".into(),
+        NodeState::Error(_) => "error",
+        NodeState::Creating => "creating",
+        NodeState::Suspended => "suspended",
+        NodeState::Idle => "idle",
+        NodeState::Running => "running",
     }
 }
 
-fn link_state_str(st: LinkState<'_>) -> String {
+fn link_state_str(st: LinkState<'_>) -> &'static str {
     match st {
-        LinkState::Error(_) => "error".into(),
-        LinkState::Unlinked => "unlinked".into(),
-        LinkState::Init => "init".into(),
-        LinkState::Negotiating => "negotiating".into(),
-        LinkState::Allocating => "allocating".into(),
-        LinkState::Paused => "paused".into(),
-        LinkState::Active => "active".into(),
+        LinkState::Error(_) => "error",
+        LinkState::Unlinked => "unlinked",
+        LinkState::Init => "init",
+        LinkState::Negotiating => "negotiating",
+        LinkState::Allocating => "allocating",
+        LinkState::Paused => "paused",
+        LinkState::Active => "active",
     }
 }
 
@@ -101,16 +101,16 @@ fn run_pw_session(
     active_waker: &Arc<Mutex<Option<pipewire::channel::Sender<()>>>>,
     shutdown_flag: &Arc<AtomicBool>,
     session_idx: u64,
-) -> Result<(), String> {
-    let mainloop = MainLoopRc::new(None).map_err(|e| format!("MainLoopRc::new: {e}"))?;
+) -> Result<(), (String, bool)> {
+    let mainloop = MainLoopRc::new(None).map_err(|e| (format!("MainLoopRc::new: {e}"), false))?;
     let context =
-        ContextRc::new(&mainloop, None).map_err(|e| format!("ContextRc::new: {e}"))?;
+        ContextRc::new(&mainloop, None).map_err(|e| (format!("ContextRc::new: {e}"), false))?;
     let core = context
         .connect_rc(None)
-        .map_err(|e| format!("ContextRc::connect_rc: {e}"))?;
+        .map_err(|e| (format!("ContextRc::connect_rc: {e}"), false))?;
     let registry = core
         .get_registry_rc()
-        .map_err(|e| format!("CoreRc::get_registry_rc: {e}"))?;
+        .map_err(|e| (format!("CoreRc::get_registry_rc: {e}"), false))?;
 
     let state = Rc::new(RefCell::new(GraphState::default()));
     let bound: Rc<RefCell<HashMap<u32, BoundObject>>> = Rc::new(RefCell::new(HashMap::new()));
@@ -118,6 +118,8 @@ fn run_pw_session(
     // (dropping a PipeWire Link proxy invokes pw_proxy_destroy and tears down the link!)
     let owned_links: Rc<RefCell<HashMap<u32, (Link, ProxyListener)>>> =
         Rc::new(RefCell::new(HashMap::new()));
+    // Deferred link proxy cleanup queue (never drop ProxyListener inside its own .removed callback!)
+    let dead_links: Rc<RefCell<Vec<u32>>> = Rc::new(RefCell::new(Vec::new()));
     let global_to_local_link: Rc<RefCell<HashMap<u32, u32>>> =
         Rc::new(RefCell::new(HashMap::new()));
     // Keep created lingering adapter proxies briefly until core sync completes
@@ -245,7 +247,7 @@ fn run_pw_session(
                                 NodeRec {
                                     id: gid,
                                     props: init_props.clone(),
-                                    state: "creating".into(),
+                                    state: "creating",
                                     n_input_ports: 0,
                                     n_output_ports: 0,
                                     props_params: Vec::new(),
@@ -283,8 +285,8 @@ fn run_pw_session(
                                 if let Ok(mut st) = state_n.try_borrow_mut() {
                                     let mut became_running_app = false;
                                     if let Some(rec) = st.nodes.get_mut(&gid) {
-                                        let prev_state = rec.state.clone();
-                                        rec.state = new_state.clone();
+                                        let prev_state = rec.state;
+                                        rec.state = new_state;
                                         rec.n_input_ports = info.n_input_ports();
                                         rec.n_output_ports = info.n_output_ports();
                                         if info.change_mask().contains(NodeChangeMask::PROPS) {
@@ -457,7 +459,7 @@ fn run_pw_session(
                                 output_port_id: out_port,
                                 input_node_id: in_node,
                                 input_port_id: in_port,
-                                state: "init".into(),
+                                state: "init",
                                 props: init_props,
                             },
                         );
@@ -541,6 +543,7 @@ fn run_pw_session(
                         let Ok(device) = reg_g.bind::<Device, _>(global) else {
                             return;
                         };
+                        let device_rc = Rc::new(device);
                         state_g.borrow_mut().devices.insert(
                             gid,
                             DeviceRec {
@@ -550,13 +553,13 @@ fn run_pw_session(
                                 enum_profiles: Vec::new(),
                             },
                         );
-                        device.subscribe_params(&[ParamType::Profile, ParamType::EnumProfile]);
-                        device.enum_params(0, Some(ParamType::Profile), 0, u32::MAX);
-                        device.enum_params(0, Some(ParamType::EnumProfile), 0, u32::MAX);
 
                         let state_d = state_g.clone();
                         let state_dp = state_g.clone();
-                        let listener = device
+                        let dev_for_info = Rc::clone(&device_rc);
+                        let ready_dp = ready_g.clone();
+                        let writer_dp = writer_g.clone();
+                        let listener = device_rc
                             .add_listener_local()
                             .info(move |info| {
                                 if let Ok(mut st) = state_d.try_borrow_mut() {
@@ -571,6 +574,26 @@ fn run_pw_session(
                                         }
                                     }
                                 }
+                                if info.change_mask().contains(DeviceChangeMask::PARAMS) {
+                                    let mut saw_profile = false;
+                                    let mut saw_enum = false;
+                                    for pinfo in info.params() {
+                                        if !pinfo.flags().contains(ParamInfoFlags::READ) {
+                                            continue;
+                                        }
+                                        if pinfo.id() == ParamType::Profile {
+                                            saw_profile = true;
+                                        } else if pinfo.id() == ParamType::EnumProfile {
+                                            saw_enum = true;
+                                        }
+                                    }
+                                    if saw_profile {
+                                        dev_for_info.enum_params(0, Some(ParamType::Profile), 0, u32::MAX);
+                                    }
+                                    if saw_enum {
+                                        dev_for_info.enum_params(0, Some(ParamType::EnumProfile), 0, u32::MAX);
+                                    }
+                                }
                             })
                             .param(move |_seq, id, index, _next, param| {
                                 let Some(p) = param else {
@@ -578,9 +601,32 @@ fn run_pw_session(
                                 };
                                 if id == ParamType::Profile {
                                     if let Some(decoded) = pod::decode_profile_pod(p) {
+                                        let mut changed_event: Option<(Value, Value)> = None;
                                         if let Ok(mut st) = state_dp.try_borrow_mut() {
                                             if let Some(rec) = st.devices.get_mut(&gid) {
+                                                let prev_idx = rec
+                                                    .profiles
+                                                    .first()
+                                                    .and_then(|v| v.get("index"))
+                                                    .cloned();
+                                                let new_idx = decoded.get("index").cloned().unwrap_or(Value::Null);
+                                                let new_name = decoded.get("name").cloned().unwrap_or(Value::Null);
+                                                if prev_idx.is_some() && prev_idx.as_ref() != Some(&new_idx) {
+                                                    changed_event = Some((new_idx, new_name));
+                                                }
                                                 rec.profiles = vec![decoded];
+                                            }
+                                        }
+                                        if *ready_dp.borrow() {
+                                            if let Some((new_idx, new_name)) = changed_event {
+                                                writer_dp.send_event(
+                                                    "device_profile_changed",
+                                                    json!({
+                                                        "id": gid,
+                                                        "index": new_idx,
+                                                        "name": new_name,
+                                                    }),
+                                                );
                                             }
                                         }
                                     }
@@ -591,7 +637,16 @@ fn run_pw_session(
                                                 if index == 0 {
                                                     rec.enum_profiles.clear();
                                                 }
-                                                rec.enum_profiles.push(decoded);
+                                                let decoded_idx = decoded.get("index").cloned();
+                                                if let Some(pos) = decoded_idx.as_ref().and_then(|didx| {
+                                                    rec.enum_profiles
+                                                        .iter()
+                                                        .position(|e| e.get("index") == Some(didx))
+                                                }) {
+                                                    rec.enum_profiles[pos] = decoded;
+                                                } else {
+                                                    rec.enum_profiles.push(decoded);
+                                                }
                                             }
                                         }
                                     }
@@ -599,9 +654,14 @@ fn run_pw_session(
                             })
                             .register();
 
+                        // Register listener BEFORE subscribing/enumerating params so no initial updates are lost
+                        device_rc.subscribe_params(&[ParamType::Profile, ParamType::EnumProfile]);
+                        device_rc.enum_params(0, Some(ParamType::Profile), 0, u32::MAX);
+                        device_rc.enum_params(0, Some(ParamType::EnumProfile), 0, u32::MAX);
+
                         bound_g
                             .borrow_mut()
-                            .insert(gid, BoundObject::Device(device, listener));
+                            .insert(gid, BoundObject::Device(device_rc, listener));
                         if !*ready_g.borrow() {
                             if let Ok(seq) = core_g.sync(0) {
                                 *init_seq_g.borrow_mut() = Some(seq.raw());
@@ -700,6 +760,7 @@ fn run_pw_session(
         let state_h = state.clone();
         let bound_h = bound.clone();
         let owned_h = owned_links.clone();
+        let dead_h = dead_links.clone();
         let g2l_h = global_to_local_link.clone();
         let temp_h = temp_proxies.clone();
         let pending_h = pending_syncs.clone();
@@ -710,8 +771,20 @@ fn run_pw_session(
         let writer_h = writer.clone();
         let inbox_h = pending_inbox.clone();
         let shut_h = shutdown_flag.clone();
+        let wake_h = wake_tx.clone();
 
         wake_rx.attach(mainloop.loop_(), move |()| {
+            // Reap any link proxies deferred out of `.removed` callbacks
+            {
+                let dead = std::mem::take(&mut *dead_h.borrow_mut());
+                if !dead.is_empty() {
+                    let mut own = owned_h.borrow_mut();
+                    for local_id in dead {
+                        own.remove(&local_id);
+                    }
+                }
+            }
+
             // If shutdown/EOF arrived before initial sync, exit immediately; otherwise wait for ready
             let is_ready = *ready_h.borrow();
             let drained: Vec<StdinMsg> = {
@@ -756,9 +829,11 @@ fn run_pw_session(
                             &state_h,
                             &bound_h,
                             &owned_h,
+                            &dead_h,
                             &g2l_h,
                             &temp_h,
                             &pending_h,
+                            &wake_h,
                             &writer_h,
                         );
                     }
@@ -779,15 +854,27 @@ fn run_pw_session(
         *active_waker.lock().unwrap() = None;
     }
 
+    // Fail any in-flight sync requests so callers never hang on disconnect/exit
+    for (_, p) in pending_syncs.borrow_mut().drain() {
+        writer.send_response(&Response {
+            id: p.req_id,
+            ok: false,
+            result: None,
+            error: Some("PipeWire core disconnected".into()),
+        });
+    }
+
     // Explicitly tear down all bound & owned proxies before dropping registry/core/context/mainloop
+    dead_links.borrow_mut().clear();
     owned_links.borrow_mut().clear();
     global_to_local_link.borrow_mut().clear();
     bound.borrow_mut().clear();
     temp_proxies.borrow_mut().clear();
     state.borrow_mut().clear();
 
+    let was_ready = *ready_emitted.borrow();
     if *disconnected.borrow() {
-        Err("PipeWire core disconnected".into())
+        Err(("PipeWire core disconnected".into(), was_ready))
     } else {
         Ok(())
     }
@@ -801,9 +888,11 @@ fn handle_request(
     state: &Rc<RefCell<GraphState>>,
     bound: &Rc<RefCell<HashMap<u32, BoundObject>>>,
     owned_links: &Rc<RefCell<HashMap<u32, (Link, ProxyListener)>>>,
+    dead_links: &Rc<RefCell<Vec<u32>>>,
     global_to_local_link: &Rc<RefCell<HashMap<u32, u32>>>,
     temp_proxies: &Rc<RefCell<HashMap<i32, Vec<Box<dyn std::any::Any>>>>>,
     pending_syncs: &Rc<RefCell<HashMap<i32, PendingSync>>>,
+    wake_tx: &pipewire::channel::Sender<()>,
     writer: &StdoutWriter,
 ) {
     let reply_ok = |val: Value| {
@@ -904,7 +993,8 @@ fn handle_request(
                 Ok(proxy) => {
                     let local_id = proxy.upcast_ref().id();
                     let g2l_cb = global_to_local_link.clone();
-                    let owned_cb = owned_links.clone();
+                    let dead_cb = dead_links.clone();
+                    let wake_cb = wake_tx.clone();
                     let proxy_listener = proxy
                         .upcast_ref()
                         .add_listener_local()
@@ -914,8 +1004,10 @@ fn handle_request(
                             }
                         })
                         .removed(move || {
-                            if let Ok(mut own) = owned_cb.try_borrow_mut() {
-                                own.remove(&local_id);
+                            // Defer removal out of libpipewire's spa_hook_list_call to prevent re-entrant self-drop
+                            if let Ok(mut dead) = dead_cb.try_borrow_mut() {
+                                dead.push(local_id);
+                                let _ = wake_cb.send(());
                             }
                         })
                         .register();
@@ -1187,9 +1279,12 @@ fn main() {
     while !shutdown.load(Ordering::SeqCst) {
         match run_pw_session(&writer, &inbox, &active_waker, &shutdown, session_idx) {
             Ok(()) => break,
-            Err(err) => {
+            Err((err, was_ready)) => {
                 if shutdown.load(Ordering::SeqCst) {
                     break;
+                }
+                if was_ready {
+                    backoff_ms = 250;
                 }
                 eprintln!("[wavecontroller-pw-control] PipeWire session ended ({err}); reconnecting in {backoff_ms}ms");
                 session_idx += 1;

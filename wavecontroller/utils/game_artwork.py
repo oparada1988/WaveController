@@ -71,7 +71,7 @@ def _find_icon_file_on_disk(icon_name: str) -> Optional[str]:
         os.path.join(WC_ICONS_DIR, f"{icon_name}.svg"),
         os.path.join(HICOLOR_256_DIR, f"{icon_name}.png"),
     ]
-    for size_dir in ("256x256", "128x128", "64x64", "48x48", "32x32"):
+    for size_dir in ("128x128", "64x64", "48x48", "32x32"):
         candidates.append(
             os.path.expanduser(f"~/.local/share/icons/hicolor/{size_dir}/apps/{icon_name}.png")
         )
@@ -214,8 +214,10 @@ def compose_and_analyze_banner(
     out_png = os.path.join(WC_BANNERS_DIR, f"banner_{safe_id}_{sig}.png")
     meta_key = out_png
 
-    if not force_rebuild and os.path.isfile(out_png) and meta_key in _BANNER_META_CACHE:
-        return out_png, _BANNER_META_CACHE[meta_key]
+    if not force_rebuild and os.path.isfile(out_png):
+        mode = _BANNER_META_CACHE.get(meta_key, "light_fg")
+        _BANNER_META_CACHE[meta_key] = mode
+        return out_png, mode
 
     try:
         from PIL import Image
@@ -280,18 +282,6 @@ def compose_and_analyze_banner(
 
             art_resized = im_cropped.resize((art_w, height), resample_filter)
 
-            # Analyze left text/icon region (x: 8..225, y: 6..height-6) for WCAG relative luminance
-            sample_box = art_resized.crop((8, 6, min(225, art_w), max(7, height - 6))).resize((48, 12), resample_filter)
-            pixels = list(sample_box.getdata())
-            lums = []
-            for r, g, b, a in pixels:
-                # Relative perceptual luminance (0.0 = black, 1.0 = white)
-                lum = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255.0
-                lums.append(lum)
-
-            mean_lum = sum(lums) / len(lums) if lums else 0.2
-            contrast_mode = "dark_fg" if mean_lum >= 0.50 else "light_fg"
-
             # Build full 510x54 RGBA canvas with smooth horizontal fade from x=165..360
             canvas = Image.new("RGBA", (width, height), (0, 0, 0, 0))
             canvas.paste(art_resized, (0, 0))
@@ -312,10 +302,7 @@ def compose_and_analyze_banner(
                 alpha_band.putpixel((x, 0), a_val)
 
             alpha_mask = alpha_band.resize((width, height))
-            r_ch, g_ch, b_ch, existing_a = canvas.split()
-            # Combine existing alpha with horizontal fade mask
-            final_a = Image.eval(alpha_mask, lambda v: v)
-            canvas.putalpha(final_a)
+            canvas.putalpha(alpha_mask)
 
             # Fast 1D horizontal scrim band over the left text area (x: 0..220) to guarantee white text contrast
             scrim_band = Image.new("RGBA", (width, 1), (0, 0, 0, 0))

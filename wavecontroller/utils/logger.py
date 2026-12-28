@@ -104,7 +104,7 @@ def clear_logs() -> bool:
     try:
         if os.path.exists(LOG_FILE):
             with open(LOG_FILE, "w", encoding="utf-8") as f:
-                f.write(f"[{datetime.now().strftime("%Y-%m-%d %H:%M:%S")}] [INFO] [WaveController] Log file cleared by user.\n")
+                f.write(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] [INFO] [WaveController] Log file cleared by user.\n")
         return True
     except Exception as e:
         logging.getLogger("WaveController").error(f"Failed to clear log file: {e}")

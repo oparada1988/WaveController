@@ -5,6 +5,7 @@ gi.require_version("Adw", "1")
 from gi.repository import Adw, Gio, Gtk, Gdk, GLib
 
 from .window import WaveMainWindow
+from .views.updater_dialog import check_for_update_with_local_version
 from .engine.pipewire_manager import PipeWireManager
 from .engine.peak_monitor import MultiChannelPeakMonitor
 from .engine.usb_hardware import USBHardwareManager
@@ -21,9 +22,15 @@ class WaveControllerApp(Adw.Application):
     WaveController Main Adw.Application.
     """
     def __init__(self, is_daemon: bool = False):
+        self._emu_sandbox = os.environ.get("WAVECONTROLLER_EMU_SANDBOX") == "1" and bool(
+            os.environ.get("WAVECONTROLLER_EMU_SOCK", "").strip()
+        )
+        base_flags = Gio.ApplicationFlags.HANDLES_COMMAND_LINE
+        if self._emu_sandbox:
+            base_flags |= Gio.ApplicationFlags.NON_UNIQUE
         super().__init__(
-            application_id="com.oparada.WaveController",
-            flags=Gio.ApplicationFlags.FLAGS_NONE
+            application_id="com.oparada.WaveController.Emu" if self._emu_sandbox else "com.oparada.WaveController",
+            flags=base_flags,
         )
         self.is_daemon = is_daemon
         self._daemon_started = False
@@ -39,7 +46,8 @@ class WaveControllerApp(Adw.Application):
 
     def do_startup(self):
         Adw.Application.do_startup(self)
-        self.hold() # Keep application process & PipeWire routing alive in background
+        if not self._emu_sandbox:
+            self.hold() # Keep application process & PipeWire routing alive in background
         display = Gdk.Display.get_default()
         if display:
             theme = Gtk.IconTheme.get_for_display(display)
@@ -71,19 +79,51 @@ class WaveControllerApp(Adw.Application):
         self.tray_mgr = TrayManager(
             on_activate=self._on_tray_activate,
             on_open_settings=self._on_tray_settings,
-            on_toggle_mic_mute=self._on_tray_toggle_mic,
-            on_toggle_all_mute=self._on_tray_toggle_all,
-            get_mic_muted=self._get_mic_muted,
-            get_all_muted=self._get_all_muted,
-            on_quit=self._on_tray_quit
+            on_quit=self._on_tray_quit,
         )
 
-        self.pipewire_mgr.start()
-        self.peak_monitor.start()
-        self.ducking_engine.start()
-        self.ipc_server.start()
-        self.tray_mgr.start()
-        self._setup_power_monitor()
+        if not self._emu_sandbox:
+            self.pipewire_mgr.start()
+            self.peak_monitor.start()
+            self.ducking_engine.start()
+            self.ipc_server.start()
+            self.tray_mgr.start()
+            self._setup_power_monitor()
+        else:
+            log.info("[WaveController.App] Emulator sandbox mode active — skipping live PipeWire/IPC/Tray hooks.")
+
+    def do_command_line(self, command_line):
+        raw_args = list(command_line.get_arguments() or [])[1:]
+        req_daemon = False
+        fake_ver = None
+        idx = 0
+        while idx < len(raw_args):
+            arg = raw_args[idx]
+            if arg in ("--daemon", "--service", "-d"):
+                req_daemon = True
+            elif arg == "--fake-version" and (idx + 1) < len(raw_args):
+                fake_ver = raw_args[idx + 1].strip()
+                idx += 1
+            elif arg.startswith("--fake-version="):
+                fake_ver = arg.split("=", 1)[1].strip()
+            idx += 1
+
+        if req_daemon and not self._daemon_started and not self.props.active_window:
+            self._daemon_started = True
+            return 0
+
+        self.activate()
+        if fake_ver:
+            win = self.props.active_window
+            if win is not None:
+                GLib.timeout_add(
+                    300,
+                    lambda w=win, fv=fake_ver: (
+                        check_for_update_with_local_version(w, fv, force=True),
+                        False,
+                    )[1],
+                )
+        return 0
 
     def do_activate(self):
         if self.is_daemon and not self._daemon_started:
@@ -108,6 +148,8 @@ class WaveControllerApp(Adw.Application):
                     raw_win.destroy()
                 return
 
+        if self._emu_sandbox:
+            win.set_title("WaveController (Hardware Simulator Sandbox)")
         win.set_visible(True)
         win.present()
 
@@ -132,44 +174,6 @@ class WaveControllerApp(Adw.Application):
             win.present()
             if hasattr(win, "_switch_view") and hasattr(win, "settings_btn"):
                 win._switch_view("settings", win.settings_btn)
-
-    def _get_mic_muted(self) -> bool:
-        if not self.pipewire_mgr:
-            return False
-        for mix in self.pipewire_mgr.mixes:
-            st = self.pipewire_mgr.get_channel_state("mic", mix["id"])
-            if st.get("muted", False):
-                return True
-        return False
-
-    def _on_tray_toggle_mic(self):
-        if not self.pipewire_mgr:
-            return
-        is_muted = self._get_mic_muted()
-        new_muted = not is_muted
-        for mix in self.pipewire_mgr.mixes:
-            self.pipewire_mgr.set_channel_mute("mic", mix["id"], new_muted)
-        self.tray_mgr.notify_menu_updated()
-
-    def _get_all_muted(self) -> bool:
-        if not self.pipewire_mgr:
-            return False
-        for ch in self.pipewire_mgr.channels:
-            for mix in self.pipewire_mgr.mixes:
-                st = self.pipewire_mgr.get_channel_state(ch["id"], mix["id"])
-                if not st.get("muted", False):
-                    return False
-        return True
-
-    def _on_tray_toggle_all(self):
-        if not self.pipewire_mgr:
-            return
-        is_all_muted = self._get_all_muted()
-        new_muted = not is_all_muted
-        for ch in self.pipewire_mgr.channels:
-            for mix in self.pipewire_mgr.mixes:
-                self.pipewire_mgr.set_channel_mute(ch["id"], mix["id"], new_muted)
-        self.tray_mgr.notify_menu_updated()
 
     def _on_tray_quit(self):
         for win in self.get_windows():
@@ -243,7 +247,7 @@ class WaveControllerApp(Adw.Application):
             if win:
                 if hasattr(win, "_rebuild_device_views"):
                     win._rebuild_device_views()
-                view = getattr(win, "mixer_view", None) or getattr(win, "matrix_view", None)
+                view = getattr(win, "mixer_view", None)
                 if view and hasattr(view, "refresh_all_faders"):
                     view.refresh_all_faders()
         except Exception as e:

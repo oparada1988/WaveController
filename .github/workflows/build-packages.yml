@@ -11,10 +11,14 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: build-packages-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   build-native-x86_64:
     name: Build Native Rust Sidecars (x86_64)
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     steps:
       - name: Checkout Codebase
         uses: actions/checkout@v4
@@ -69,7 +73,7 @@ jobs:
   build-deb:
     name: Build Debian / Ubuntu Package (.deb)
     needs: [build-native-x86_64]
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     steps:
       - name: Checkout Codebase
         uses: actions/checkout@v4

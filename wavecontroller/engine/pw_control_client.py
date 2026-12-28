@@ -224,6 +224,7 @@ class PwControlClient:
                             self._ready.set()
                         elif ev == "disconnected":
                             self._ready.clear()
+                            self._fail_all_pending("pipewire disconnected")
                         self._dispatch_event(ev, msg)
                         continue
 
@@ -244,11 +245,25 @@ class PwControlClient:
                 with self._lock:
                     if self._proc is proc:
                         self._proc = None
-                if proc is not None and proc.poll() is None:
-                    try:
-                        proc.terminate()
-                    except Exception:
-                        pass
+                if proc is not None:
+                    if proc.poll() is None:
+                        try:
+                            proc.terminate()
+                            proc.wait(timeout=1.5)
+                        except subprocess.TimeoutExpired:
+                            try:
+                                proc.kill()
+                                proc.wait(timeout=0.5)
+                            except Exception:
+                                pass
+                        except Exception:
+                            pass
+                    for pipe in (proc.stdin, proc.stdout, proc.stderr):
+                        if pipe is not None:
+                            try:
+                                pipe.close()
+                            except Exception:
+                                pass
 
             if not self._running:
                 break

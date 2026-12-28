@@ -9,6 +9,7 @@ from gi.repository import Gtk, Gdk, Gio, GObject, Adw, GLib, Pango
 from .stereo_slider import StereoSlider
 from ..engine.config_manager import config_manager
 from ..engine.graph.process_classifier import resolve_steam_app_id
+from ..engine.usb_hardware import compact_bus_label
 from ..utils.game_artwork import (
     set_gtk_image_safe,
     find_local_steam_banner_source,
@@ -83,15 +84,39 @@ class ChannelCard(Gtk.Box):
         has_elgato_token = any("elgato" in a.lower() or "wave xlr" in a.lower() or "wave:3" in a.lower() or "wave:1" in a.lower() or "0fd9" in a.lower() for a in assigned_apps) or any(k in ch_name for k in ("elgato", "wave xlr", "wave:3", "wave:1", "wave neo"))
         is_hardware_elgato = bool(self.hardware_mgr and getattr(self.hardware_mgr, "is_elgato", False))
         self.is_mic_channel = is_source or (ch_type != "virtual" and any(k in ch_id.lower() for k in ("mic", "fefine", "fifine", "capture", "input"))) or (ch_type not in ("sink", "app", "group", "virtual") and any(k in ch_name for k in ("mic", "fefine", "fifine", "capture", "input", "microphone")))
-        
-        # 48V Phantom Power is exclusively available on Wave XLR hardware and XLR audio interfaces
+
+        card_title, bus_subtitle = self._resolve_title_and_bus_subtitle()
+
+        # 48V Phantom Power is exclusively available on XLR microphone preamps (never Line In / Aux In)
+        _non_xlr_bus = any(
+            tok in s
+            for s in (
+                bus_subtitle.lower(),
+                ch_name,
+                ch_id.lower(),
+                *(str(a).lower() for a in assigned_apps),
+            )
+            for tok in ("line_in", "line in", "line input", "aux_in", "aux in", "aux input")
+        )
         has_xlr_token = any("wave xlr" in a.lower() or "wave_xlr" in a.lower() or "0fd9:007d" in a.lower() for a in assigned_apps) or any(k in ch_name for k in ("wave xlr", "wave_xlr", "xlr"))
-        self.supports_phantom_power = is_source and (has_xlr_token or (is_hardware_elgato and getattr(self.hardware_mgr, "is_wave_xlr", True) and not any(k in ch_name for k in ("fifine", "fefine", "usb", "hyperx", "yeti", "shure", "rode", "realtek", "pci", "analog", "headset", "wave:3", "wave:1"))))
+        self.supports_phantom_power = is_source and not _non_xlr_bus and (has_xlr_token or (is_hardware_elgato and getattr(self.hardware_mgr, "is_wave_xlr", True) and not any(k in ch_name for k in ("fifine", "fefine", "usb", "hyperx", "yeti", "shure", "rode", "realtek", "pci", "analog", "headset", "wave:3", "wave:1"))))
 
         if assigned_apps:
             self.is_wave_channel = is_source and has_elgato_token
         else:
             self.is_wave_channel = is_source and (has_elgato_token or (is_hardware_elgato and not any(k in ch_name for k in ("fifine", "fefine", "usb", "hyperx", "yeti", "shure", "rode", "realtek", "pci", "analog", "headset"))))
+
+        if self.is_wave_channel and self.hardware_mgr and hasattr(self.hardware_mgr, "resolve_elgato_input_index"):
+            self.elgato_input_idx = self.hardware_mgr.resolve_elgato_input_index(
+                hint=ch_name, subtitle=bus_subtitle, assigned_apps=assigned_apps
+            )
+        elif self.is_wave_channel:
+            self.elgato_input_idx = None if _non_xlr_bus else 0
+        else:
+            self.elgato_input_idx = None
+
+        if self.is_wave_channel and self.elgato_input_idx is None:
+            self.supports_phantom_power = False
 
         # 1. Dedicated Vertical 6-Dots Drag Grip Handle (list-drag-handle-symbolic)
         self.drag_grip = Gtk.Image.new_from_icon_name("list-drag-handle-symbolic")
@@ -128,25 +153,42 @@ class ChannelCard(Gtk.Box):
         title_box.set_hexpand(not self.is_mic_channel)
         title_box.set_valign(Gtk.Align.CENTER)
 
-        display_name = channel_info.get("name", "Channel")
+        display_name = card_title
 
         self.title_lbl = Gtk.Label(label=display_name)
         self.title_lbl.add_css_class("channel-title")
         self.title_lbl.set_halign(Gtk.Align.START)
         self.title_lbl.set_ellipsize(Pango.EllipsizeMode.END)
+        self.title_lbl.set_max_width_chars(24)
         self._apply_dynamic_title_font(display_name)
+        full_tooltip = self._resolve_full_tooltip_text(display_name, bus_subtitle)
+        self.title_lbl.set_tooltip_text(full_tooltip)
         title_box.append(self.title_lbl)
 
         self.is_offline = self._is_channel_offline()
 
         if self.is_mic_channel:
-            # Physical Microphone: line 2 houses [Online] / [Offline] badge
+            # Physical Microphone: line 2 houses optional bus label (e.g. "Input 1") + [Online]/[Offline] badge
+            self.status_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            self.status_row.set_halign(Gtk.Align.START)
+            self.status_row.set_valign(Gtk.Align.CENTER)
+
+            self.bus_sub_lbl = Gtk.Label(label=bus_subtitle)
+            self.bus_sub_lbl.add_css_class("mix-header-subtitle")
+            self.bus_sub_lbl.set_halign(Gtk.Align.START)
+            self.bus_sub_lbl.set_valign(Gtk.Align.CENTER)
+            self.bus_sub_lbl.set_visible(bool(bus_subtitle))
+            if bus_subtitle:
+                self.bus_sub_lbl.set_tooltip_text(full_tooltip)
+            self.status_row.append(self.bus_sub_lbl)
+
             self.badge_lbl = Gtk.Label(label="Offline" if self.is_offline else "Online")
             self.badge_lbl.add_css_class("device-badge")
             self.badge_lbl.add_css_class("offline" if self.is_offline else "online")
             self.badge_lbl.set_halign(Gtk.Align.START)
             self.badge_lbl.set_valign(Gtk.Align.CENTER)
-            title_box.append(self.badge_lbl)
+            self.status_row.append(self.badge_lbl)
+            title_box.append(self.status_row)
 
             if self.is_offline:
                 self.icon_img.set_opacity(0.55)
@@ -166,7 +208,12 @@ class ChannelCard(Gtk.Box):
                 self.phantom_btn.add_css_class("wave-48v-badge")
                 self.phantom_btn.set_valign(Gtk.Align.CENTER)
                 self.phantom_btn.connect("clicked", self._on_phantom_clicked)
-                self.update_phantom_state(self.hardware_mgr.phantom_power_48v)
+                init_48v = (
+                    self.hardware_mgr.get_phantom_power(self.elgato_input_idx or 0)
+                    if hasattr(self.hardware_mgr, "get_phantom_power")
+                    else self.hardware_mgr.phantom_power_48v
+                )
+                self.update_phantom_state(init_48v)
                 self.mic_actions_box.append(self.phantom_btn)
             else:
                 self.phantom_btn = None
@@ -176,13 +223,16 @@ class ChannelCard(Gtk.Box):
             self.fx_btn.add_css_class("flat")
             self.fx_btn.add_css_class("wave-fx-badge")
             self.fx_btn.set_valign(Gtk.Align.CENTER)
-            self.fx_btn.set_tooltip_text(f"Audio Effects for '{display_name}'")
+            fx_label_name = f"{display_name} ({bus_subtitle})" if bus_subtitle else display_name
+            self.fx_btn.set_tooltip_text(f"Audio Effects for '{fx_label_name}'")
             self.fx_btn.connect("clicked", self._on_fx_clicked)
             self.mic_actions_box.append(self.fx_btn)
 
             self.sub_lbl = None
             self.default_output_badge = None
         else:
+            self.status_row = None
+            self.bus_sub_lbl = None
             self.mic_actions_box = None
             self.phantom_btn = None
             self.fx_btn = None
@@ -243,9 +293,14 @@ class ChannelCard(Gtk.Box):
         # 7. Stereo Split Volume Slider & VU Meter (Master Channel Gain)
         self._last_ui_gain_sent_ts = 0.0
         vol = self.pipewire_mgr.get_channel_master_volume(self.channel_info["id"])
-        if self.is_wave_channel and self.hardware_mgr:
+        if self.is_wave_channel and self.elgato_input_idx is not None and self.hardware_mgr:
             max_gain = self._get_max_gain_db()
-            vol = max(0, min(100, int(round((self.hardware_mgr.hardware_gain_db / max_gain) * 100))))
+            curr_gain = (
+                self.hardware_mgr.get_gain_db(self.elgato_input_idx)
+                if hasattr(self.hardware_mgr, "get_gain_db")
+                else self.hardware_mgr.hardware_gain_db
+            )
+            vol = max(0, min(100, int(round((curr_gain / max_gain) * 100))))
         muted = self.pipewire_mgr.get_channel_master_mute(self.channel_info["id"])
         is_synced = self.pipewire_mgr.get_channel_sync_meter(self.channel_info["id"])
         if muted:
@@ -370,6 +425,35 @@ class ChannelCard(Gtk.Box):
         self._update_banner_state()
         self._update_title_overlay_visibility()
 
+    def _resolve_title_and_bus_subtitle(self) -> tuple:
+        """
+        Resolves the compact card title and optional hardware bus subtitle (e.g. 'Input 1', 'Line In').
+        Handles both explicit `subtitle` metadata and legacy `'Card — Bus'` channel names gracefully.
+        """
+        raw_name = str(self.channel_info.get("name", "Channel") or "Channel").strip()
+        explicit_sub = str(self.channel_info.get("subtitle", "") or "").strip()
+        if explicit_sub:
+            return raw_name, explicit_sub
+        if getattr(self, "is_mic_channel", False) and " — " in raw_name:
+            card_part, bus_part = raw_name.split(" — ", 1)
+            card_part = card_part.strip()
+            bus_sub = compact_bus_label(bus_part.strip())
+            if card_part and bus_sub:
+                return card_part, bus_sub
+        return raw_name, ""
+
+    def _resolve_full_tooltip_text(self, card_title: str, bus_subtitle: str) -> str:
+        """Builds a descriptive hover tooltip showing full device and hardware endpoint names."""
+        if self.pipewire_mgr:
+            assigned = self.pipewire_mgr.get_assigned_apps(self.channel_info.get("id", "")) or []
+            for item in assigned:
+                s = str(item or "").strip()
+                if " — " in s:
+                    return s
+        if bus_subtitle:
+            return f"{card_title} — {bus_subtitle}"
+        return card_title
+
     def _apply_dynamic_title_font(self, name: str):
         if not hasattr(self, "title_lbl") or not self.title_lbl:
             return
@@ -462,9 +546,14 @@ class ChannelCard(Gtk.Box):
             self._banner_css_provider = None
         if hasattr(self, "icon_img") and self.icon_img:
             self.icon_img.set_visible(True)
+        self._last_banner_sig = None
         self._update_title_overlay_visibility()
 
     def _apply_banner_from_source(self, src_path: str, is_custom: bool = False):
+        sig = (src_path, bool(is_custom))
+        if getattr(self, "_last_banner_sig", None) == sig and self._banner_css_provider is not None:
+            self._update_title_overlay_visibility()
+            return
         ch_id = self.channel_info.get("id", "channel")
         composed_png, contrast_mode = compose_and_analyze_banner(
             src_path, ch_id, is_custom=is_custom
@@ -495,6 +584,7 @@ class ChannelCard(Gtk.Box):
                 provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION + 20
             )
             self._banner_css_provider = provider
+            self._last_banner_sig = sig
             self.header_box.add_css_class("has-game-banner")
             self.header_box.remove_css_class("banner-light-fg")
             self.header_box.remove_css_class("banner-dark-fg")
@@ -547,20 +637,36 @@ class ChannelCard(Gtk.Box):
     def _is_channel_offline(self) -> bool:
         ch_id = str(self.channel_info.get("id", "")).lower()
         ch_type = self.channel_info.get("type", "sink")
+        discovered = getattr(self.hardware_mgr, "discovered_devices", {}) or {}
+        inactive = getattr(self.hardware_mgr, "inactive_devices", {}) or {}
 
         # Wave XLR primary hardware or default mic channel
         if self.is_wave_channel or ch_id in ("mic", "elgato_wave_xlr"):
-            return not getattr(self.hardware_mgr, "is_connected", True)
+            if not getattr(self.hardware_mgr, "is_connected", True):
+                return True
+            elgato_cards = [d for d in discovered.values() if d.get("is_elgato")]
+            elgato_inactive = [d for d in inactive.values() if d.get("is_elgato")]
+            if elgato_cards:
+                return not any(bool(d.get("sources")) for d in elgato_cards)
+            if elgato_inactive:
+                return True
+            return False
 
         # If it's a physical source or hardware input channel
         if ch_type == "source" or (ch_type != "virtual" and any(k in ch_id for k in ("mic", "fefine", "fifine", "capture", "input"))):
-            discovered = getattr(self.hardware_mgr, "discovered_devices", {})
             assigned = self.pipewire_mgr.get_assigned_apps(self.channel_info["id"]) if self.pipewire_mgr else []
 
             for a in assigned:
                 if a in discovered:
-                    return False
+                    if discovered[a].get("sources"):
+                        return False
+                    continue
+                for dev in discovered.values():
+                    if any(str(s.get("name", "")) == str(a) for s in (dev.get("sources") or [])):
+                        return False
             for dev_k, dev in discovered.items():
+                if not dev.get("sources"):
+                    continue
                 d_name = dev.get("name", "").lower()
                 if ch_id in dev_k.lower() or ch_id in d_name:
                     return False
@@ -616,17 +722,24 @@ class ChannelCard(Gtk.Box):
         return resolved
 
     def _on_phantom_clicked(self, btn):
-        if not self.hardware_mgr:
+        if not self.hardware_mgr or self.elgato_input_idx is None:
             return
-        is_active = self.hardware_mgr.phantom_power_48v
+        idx = int(self.elgato_input_idx)
+        is_active = (
+            self.hardware_mgr.get_phantom_power(idx)
+            if hasattr(self.hardware_mgr, "get_phantom_power")
+            else self.hardware_mgr.phantom_power_48v
+        )
+        _, bus_subtitle = self._resolve_title_and_bus_subtitle()
         if not is_active:
             root_win = self.get_root()
             if not isinstance(root_win, Gtk.Window):
                 root_win = self.get_native() if isinstance(self.get_native(), Gtk.Window) else None
+            heading = f"Enable 48V Phantom Power on {bus_subtitle}?" if bus_subtitle else "Enable 48V Phantom Power?"
             dialog = Adw.MessageDialog(
                 transient_for=root_win,
-                heading="Enable 48V Phantom Power?",
-                body="48V Phantom Power provides voltage to XLR condenser microphones. Ensure your microphone requires 48V power. Do NOT enable 48V for ribbon microphones."
+                heading=heading,
+                body="48V Phantom Power provides voltage to XLR condenser microphones. Ensure the microphone connected to this input requires 48V power. Do NOT enable 48V for ribbon microphones."
             )
             dialog.add_response("cancel", "Cancel")
             dialog.add_response("enable", "Enable 48V")
@@ -635,27 +748,29 @@ class ChannelCard(Gtk.Box):
 
             def _on_response(d, resp):
                 if resp == "enable":
-                    new_val = self.hardware_mgr.set_phantom_power(True)
+                    new_val = self.hardware_mgr.set_phantom_power(True, input_idx=idx)
                     self.update_phantom_state(new_val)
 
             dialog.connect("response", _on_response)
             dialog.present()
         else:
-            new_val = self.hardware_mgr.set_phantom_power(False)
+            new_val = self.hardware_mgr.set_phantom_power(False, input_idx=idx)
             self.update_phantom_state(new_val)
 
     def update_phantom_state(self, is_active: bool):
         if hasattr(self, "phantom_btn") and self.phantom_btn:
+            _, bus_subtitle = self._resolve_title_and_bus_subtitle()
+            bus_note = f" ({bus_subtitle})" if bus_subtitle else ""
             if is_active:
                 self.phantom_btn.set_label("⚡48V")
                 self.phantom_btn.add_css_class("active-48v")
                 self.phantom_btn.remove_css_class("dimmed-48v")
-                self.phantom_btn.set_tooltip_text("48V Phantom Power Active (Click to disable)")
+                self.phantom_btn.set_tooltip_text(f"48V Phantom Power Active{bus_note} — Click to disable")
             else:
                 self.phantom_btn.set_label("48V")
                 self.phantom_btn.add_css_class("dimmed-48v")
                 self.phantom_btn.remove_css_class("active-48v")
-                self.phantom_btn.set_tooltip_text("Enable 48V Phantom Power for Condenser Mics")
+                self.phantom_btn.set_tooltip_text(f"Enable 48V Phantom Power{bus_note} for Condenser Mics")
 
     def update_fx_state(self, is_active: Optional[bool] = None):
         """Updates the FX badge button visuals to reflect active vs bypassed processing."""
@@ -669,8 +784,8 @@ class ChannelCard(Gtk.Box):
                 sw_active = bool(is_active)
 
             hw_fx_names = []
-            if self.is_wave_channel and self.hardware_mgr and hasattr(self.hardware_mgr, "get_active_wave_fx_names"):
-                hw_fx_names = self.hardware_mgr.get_active_wave_fx_names()
+            if self.is_wave_channel and self.elgato_input_idx is not None and self.hardware_mgr and hasattr(self.hardware_mgr, "get_active_wave_fx_names"):
+                hw_fx_names = self.hardware_mgr.get_active_wave_fx_names(input_idx=self.elgato_input_idx)
 
             effective_active = bool(sw_active or hw_fx_names)
             if effective_active:
@@ -710,14 +825,16 @@ class ChannelCard(Gtk.Box):
         vbox.set_margin_start(8)
         vbox.set_margin_end(8)
 
-        lbl = Gtk.Label(label=f"Channel: {self.channel_info.get('name')}")
+        card_title, bus_subtitle = self._resolve_title_and_bus_subtitle()
+        pop_title = f"{card_title} ({bus_subtitle})" if bus_subtitle else card_title
+        lbl = Gtk.Label(label=f"Channel: {pop_title}")
         lbl.add_css_class("heading")
         lbl.set_halign(Gtk.Align.START)
         vbox.append(lbl)
 
         # Rename entry
         rename_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-        entry = Gtk.Entry(text=self.channel_info.get("name", ""))
+        entry = Gtk.Entry(text=card_title)
         entry.set_hexpand(True)
         rename_btn = Gtk.Button(label="Rename")
         rename_btn.add_css_class("suggested-action")
@@ -1219,9 +1336,12 @@ class ChannelCard(Gtk.Box):
         if popover:
             popover.popdown()
 
-        ch_name = self.channel_info.get("name", "Channel")
+        card_title, bus_subtitle = self._resolve_title_and_bus_subtitle()
+        ch_name = card_title
         if self.is_wave_channel and self.hardware_mgr and self.hardware_mgr.device_name:
             ch_name = self.hardware_mgr.get_device_display_name(self.hardware_mgr.device_name)
+        if bus_subtitle:
+            ch_name = f"{ch_name} ({bus_subtitle})"
 
         root_win = self.get_root()
         if not isinstance(root_win, Gtk.Window):
@@ -1256,11 +1376,15 @@ class ChannelCard(Gtk.Box):
     def _on_slider_volume_changed(self, new_vol):
         ch_id = self.channel_info["id"]
         self.pipewire_mgr.set_channel_master_volume(ch_id, new_vol)
-        if self.is_wave_channel and self.hardware_mgr and getattr(self.hardware_mgr, "is_elgato", False):
+        if self.is_wave_channel and self.elgato_input_idx is not None and self.hardware_mgr and getattr(self.hardware_mgr, "is_elgato", False):
             max_gain = self._get_max_gain_db()
             gain_db = int(round((new_vol / 100.0) * max_gain))
             self._last_ui_gain_sent_ts = time.monotonic()
-            self.hardware_mgr.set_gain(gain_db, transient=bool(getattr(self.slider, "is_dragging", False)))
+            self.hardware_mgr.set_gain(
+                gain_db,
+                transient=bool(getattr(self.slider, "is_dragging", False)),
+                input_idx=self.elgato_input_idx,
+            )
         if self.pipewire_mgr.is_channel_linked(ch_id) and self.on_link_toggle_callback:
             self.on_link_toggle_callback(ch_id, True)
 
@@ -1331,8 +1455,13 @@ class ChannelCard(Gtk.Box):
             self.link_btn.remove_css_class("active")
             self.link_btn.set_tooltip_text("Volume unlinked across mixes (Click to link)")
 
-        if self.is_wave_channel and self.hardware_mgr:
-            self.update_phantom_state(self.hardware_mgr.phantom_power_48v)
+        if self.is_wave_channel and self.elgato_input_idx is not None and self.hardware_mgr:
+            p48 = (
+                self.hardware_mgr.get_phantom_power(self.elgato_input_idx)
+                if hasattr(self.hardware_mgr, "get_phantom_power")
+                else self.hardware_mgr.phantom_power_48v
+            )
+            self.update_phantom_state(p48)
 
         if hasattr(self, "fx_btn") and self.fx_btn:
             self.update_fx_state()
@@ -1355,7 +1484,43 @@ class ChannelCard(Gtk.Box):
     def _on_hardware_synced(self, curr: dict, changed: dict):
         if not (getattr(self, "is_mic_channel", False) or getattr(self, "is_wave_channel", False)):
             return
+        if self.is_wave_channel and self.elgato_input_idx is None:
+            return
+        idx = int(self.elgato_input_idx) if self.elgato_input_idx is not None else 0
         dial_mode = curr.get("dial_mode", "gain")
+
+        # Multi-input channel state isolation (Wave XLR Pro Input 1 vs Input 2)
+        in_channels = curr.get("input_channels") if isinstance(curr.get("input_channels"), list) else None
+        if in_channels is not None and idx < len(in_channels):
+            ch_st = in_channels[idx]
+            if not isinstance(ch_st, dict):
+                return
+            changed_idx = changed.get("_input_idx")
+            if changed_idx is not None and int(changed_idx) != idx:
+                return
+            if "mute" in ch_st and "dial_mode" not in changed and dial_mode == "gain":
+                if idx == 0 or "input_channels" in changed:
+                    self.set_muted(bool(ch_st["mute"]))
+            if "gain_db" in ch_st and self.hardware_mgr and dial_mode == "gain":
+                if getattr(self.slider, "is_dragging", False):
+                    pass
+                elif changed.get("_source") == "ui" and (time.monotonic() - getattr(self, "_last_ui_gain_sent_ts", 0.0)) < 0.35:
+                    pass
+                else:
+                    gain_db = float(ch_st["gain_db"])
+                    max_gain = self._get_max_gain_db()
+                    vol_pct = max(0, min(100, int(round((gain_db / max_gain) * 100))))
+                    is_muted = self.pipewire_mgr.get_channel_master_mute(self.channel_info["id"])
+                    if self.slider.volume != vol_pct or self.slider.is_muted != is_muted:
+                        self.slider.set_volume(vol_pct, is_muted)
+            if "phantom_power" in ch_st and hasattr(self, "phantom_btn"):
+                self.update_phantom_state(bool(ch_st["phantom_power"]))
+            if hasattr(self, "fx_btn") and self.fx_btn:
+                self.update_fx_state()
+            return
+
+        if idx > 0:
+            return
         if "mute" in changed and "dial_mode" not in changed and dial_mode == "gain":
             self.set_muted(bool(changed["mute"]))
         if "gain_db" in changed and self.hardware_mgr and dial_mode == "gain":
@@ -1373,6 +1538,8 @@ class ChannelCard(Gtk.Box):
                     self.slider.set_volume(vol_pct, is_muted)
         if "phantom_power" in changed and hasattr(self, "phantom_btn"):
             self.update_phantom_state(bool(changed["phantom_power"]))
+        if hasattr(self, "fx_btn") and self.fx_btn:
+            self.update_fx_state()
 
     def refresh_hardware_state(self):
         if not getattr(self, "is_mic_channel", False):
@@ -1573,9 +1740,15 @@ class ChannelCard(Gtk.Box):
         self._update_banner_state()
 
     def refresh_name(self):
-        display_name = self.channel_info.get("name", "Channel")
+        display_name, bus_subtitle = self._resolve_title_and_bus_subtitle()
+        full_tooltip = self._resolve_full_tooltip_text(display_name, bus_subtitle)
         self.title_lbl.set_text(display_name)
+        self.title_lbl.set_tooltip_text(full_tooltip)
         self._apply_dynamic_title_font(display_name)
+        if getattr(self, "bus_sub_lbl", None) is not None:
+            self.bus_sub_lbl.set_text(bus_subtitle)
+            self.bus_sub_lbl.set_visible(bool(bus_subtitle))
+            self.bus_sub_lbl.set_tooltip_text(full_tooltip if bus_subtitle else None)
         set_gtk_image_safe(
             self.icon_img,
             self._resolve_icon(),
@@ -1584,7 +1757,8 @@ class ChannelCard(Gtk.Box):
         )
         self.refresh_hardware_state()
         self.refresh_apps()
-        self._update_banner_state()
+        if getattr(self, "is_mic_channel", False):
+            self._update_banner_state()
         if callable(getattr(self, "_rebuild_sgdb_actions", None)):
             self._rebuild_sgdb_actions()
 

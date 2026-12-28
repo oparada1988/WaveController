@@ -10,21 +10,186 @@ permissions:
   contents: write
 
 jobs:
-  build:
-    runs-on: ubuntu-latest
+  build-native-x86_64:
+    name: Build Native Sidecars x86_64 (glibc)
+    runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Create ZIP and SHA256
+      - name: Install PipeWire & Bindgen dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential pkg-config \
+            libpipewire-0.3-dev libclang-dev clang
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          target: x86_64-unknown-linux-gnu
+
+      - name: Cache Cargo Build (pw-control)
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: native/pw-control -> target
+          prefix-key: dist-pw-control-x86_64
+
+      - name: Cache Cargo Build (dsp-host)
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: native/dsp-host -> target
+          prefix-key: dist-dsp-host-x86_64
+
+      - name: Build native sidecars
+        run: |
+          chmod +x native/pw-control/build.sh native/dsp-host/build.sh
+          ./native/pw-control/build.sh release
+          ./native/dsp-host/build.sh release
+
+      - name: Create binary archive and SHA256
+        run: |
+          mkdir -p output/bin
+          install -m 0755 native/pw-control/target/release/wavecontroller-pw-control output/bin/wavecontroller-pw-control
+          install -m 0755 native/dsp-host/target/release/wavecontroller-dsp-host output/bin/wavecontroller-dsp-host
+          tar -czf output/wavecontroller-native-x86_64-gnu.tar.gz \
+            -C output/bin wavecontroller-pw-control wavecontroller-dsp-host
+          sha256sum output/wavecontroller-native-x86_64-gnu.tar.gz | cut -d " " -f 1 \
+            > output/wavecontroller-native-x86_64-gnu.tar.gz.sha256
+          rm -rf output/bin
+
+      - name: Upload x86_64 artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: wavecontroller-native-x86_64-gnu
+          path: output/
+          retention-days: 1
+
+  build-native-aarch64:
+    name: Build Native Sidecars aarch64 (glibc)
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install PipeWire & Bindgen dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential pkg-config \
+            libpipewire-0.3-dev libclang-dev clang
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo Build (pw-control)
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: native/pw-control -> target
+          prefix-key: dist-pw-control-aarch64
+
+      - name: Cache Cargo Build (dsp-host)
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: native/dsp-host -> target
+          prefix-key: dist-dsp-host-aarch64
+
+      - name: Build native sidecars
+        run: |
+          chmod +x native/pw-control/build.sh native/dsp-host/build.sh
+          ./native/pw-control/build.sh release
+          ./native/dsp-host/build.sh release
+
+      - name: Create binary archive and SHA256
+        run: |
+          mkdir -p output/bin
+          install -m 0755 native/pw-control/target/release/wavecontroller-pw-control output/bin/wavecontroller-pw-control
+          install -m 0755 native/dsp-host/target/release/wavecontroller-dsp-host output/bin/wavecontroller-dsp-host
+          tar -czf output/wavecontroller-native-aarch64-gnu.tar.gz \
+            -C output/bin wavecontroller-pw-control wavecontroller-dsp-host
+          sha256sum output/wavecontroller-native-aarch64-gnu.tar.gz | cut -d " " -f 1 \
+            > output/wavecontroller-native-aarch64-gnu.tar.gz.sha256
+          rm -rf output/bin
+
+      - name: Upload aarch64 artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: wavecontroller-native-aarch64-gnu
+          path: output/
+          retention-days: 1
+
+  build-source:
+    name: Create Source ZIP & Manifests
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Create ZIP, Version, System-Files Manifest, and SHA256
         run: |
           mkdir -p output
           REPO_NAME="${GITHUB_REPOSITORY#*/}"
           git archive --format=zip --prefix="${REPO_NAME}-main/" --output=output/source.zip HEAD
           sha256sum output/source.zip | cut -d " " -f 1 > output/source.zip.sha256
-          if [ -f version ]; then
-            cp version output/version
-          fi
+
+          tr -d '[:space:]' < version > output/version
+          printf '\n' >> output/version
+          test -s output/version || { echo "Missing or empty version file" >&2; exit 1; }
+
+          # Verify root version file matches wavecontroller/__init__.py
+          python3 -c '
+          import pathlib, re, sys
+          ver_file = pathlib.Path("output/version").read_text(encoding="utf-8").strip()
+          init_txt = pathlib.Path("wavecontroller/__init__.py").read_text(encoding="utf-8")
+          m = re.search(r"__version__\s*=\s*[\"\x27]([^\"\x27]+)[\"\x27]", init_txt)
+          if not m or m.group(1).strip() != ver_file:
+              sys.exit(f"Version mismatch: version={ver_file!r}, __init__.py={m.group(1) if m else None!r}")
+          '
+
+          # Publish atomic SHA256 manifest of root-owned system files so Stage 1 never races main
+          : > output/system-files.sha256
+          for rel in \
+            data/99-elgato-wave.rules \
+            scripts/wavecontroller_hw_init.py \
+            data/wavecontroller-boot.service \
+            data/51-wavecontroller-wave-xlr.conf; do
+            if [ -f "$rel" ]; then
+              sha256sum "$rel" >> output/system-files.sha256
+            fi
+          done
+          test -s output/system-files.sha256 || { echo "Missing or empty system-files.sha256" >&2; exit 1; }
+
+      - name: Upload source artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: wavecontroller-source
+          path: output/
+          retention-days: 1
+
+  publish:
+    name: Publish to dist branch
+    needs: [build-native-x86_64, build-native-aarch64, build-source]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Prepare and verify output directory
+        run: |
+          mkdir -p output
+          cp -r artifacts/. output/
+          ls -la output/
+          for f in \
+            version \
+            source.zip source.zip.sha256 \
+            system-files.sha256 \
+            wavecontroller-native-x86_64-gnu.tar.gz wavecontroller-native-x86_64-gnu.tar.gz.sha256 \
+            wavecontroller-native-aarch64-gnu.tar.gz wavecontroller-native-aarch64-gnu.tar.gz.sha256; do
+            test -s "output/$f" || { echo "Missing or empty artifact: $f" >&2; exit 1; }
+          done
 
       - name: Publish to dist branch
         uses: peaceiris/actions-gh-pages@v4

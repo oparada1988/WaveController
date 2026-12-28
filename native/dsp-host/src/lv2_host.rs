@@ -1044,6 +1044,14 @@ impl Lv2Stage {
                     features.feature_ptrs.as_ptr(),
                 );
                 if h.is_null() {
+                    for prev in handles {
+                        if let Some(deact) = d.deactivate {
+                            deact(prev);
+                        }
+                        if let Some(clean) = d.cleanup {
+                            clean(prev);
+                        }
+                    }
                     return Err(format!("LV2 instantiate() failed for '{}'", info.name));
                 }
                 for (slot, cp) in control_ports.iter().enumerate() {
@@ -1078,12 +1086,12 @@ impl Lv2Stage {
                 latency_slot,
                 _atom_in_bufs: atom_in_bufs,
                 atom_out_bufs,
-                scratch_l: vec![0.0; 2048],
-                scratch_r: vec![0.0; 2048],
-                sidechain_zero: vec![0.0; 2048],
-                out_l: vec![0.0; 2048],
-                out_r: vec![0.0; 2048],
-                discard_out: vec![0.0; 2048],
+                scratch_l: vec![0.0; 4096],
+                scratch_r: vec![0.0; 4096],
+                sidechain_zero: vec![0.0; 4096],
+                out_l: vec![0.0; 4096],
+                out_r: vec![0.0; 4096],
+                discard_out: vec![0.0; 4096],
             };
             stage.set_intensity(intensity);
             Ok(stage)
@@ -1320,7 +1328,7 @@ impl DspStage for Lv2Stage {
             if matches!(cp.kind, Lv2PortKind::ControlIn)
                 && (cp.symbol.eq_ignore_ascii_case(param)
                     || cp.name.eq_ignore_ascii_case(param)
-                    || cp.symbol.to_ascii_lowercase() == needle)
+                    || cp.name.to_ascii_lowercase().contains(&needle))
             {
                 self.control_values[slot] = value.clamp(cp.min, cp.max);
                 return true;

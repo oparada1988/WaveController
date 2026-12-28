@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 pub struct NodeRec {
     pub id: u32,
     pub props: BTreeMap<String, String>,
-    pub state: String,
+    pub state: &'static str,
     pub n_input_ports: u32,
     pub n_output_ports: u32,
     pub props_params: Vec<Value>,
@@ -42,7 +42,7 @@ pub struct LinkRec {
     pub output_port_id: u32,
     pub input_node_id: u32,
     pub input_port_id: u32,
-    pub state: String,
+    pub state: &'static str,
     pub props: BTreeMap<String, String>,
 }
 
@@ -192,7 +192,6 @@ impl GraphState {
     /// maps `src_id`, `src_name`, and `"src_id src_name"` -> list of `[dst_id, dst_name, "dst_id dst_name"]`.
     pub fn list_links_map(&self) -> Value {
         let mut map: HashMap<String, BTreeSet<String>> = HashMap::new();
-        // Pre-seed every known output port so consumers see empty sets cleanly if desired
         for link in self.links.values() {
             let sid = link.output_port_id;
             let did = link.input_port_id;
@@ -247,14 +246,24 @@ impl GraphState {
             trimmed
         };
 
-        // 2. Exact match on canonical `node.name:port.name`
+        // 2. Exact zero-allocation match on canonical `node.name:port.name`
         for (&pid, port) in &self.ports {
             if port.direction != expected_dir {
                 continue;
             }
-            if let Some(canon) = self.port_canonical_name(pid) {
-                if canon == clean {
-                    return Some((pid, port.node_id));
+            let p_name = port.port_name();
+            if !p_name.is_empty() {
+                if let Some(node) = self.nodes.get(&port.node_id) {
+                    if let Some(n_name) = node.props.get("node.name") {
+                        if !n_name.is_empty()
+                            && clean.len() == n_name.len() + 1 + p_name.len()
+                            && clean.as_bytes()[n_name.len()] == b':'
+                            && clean.starts_with(n_name.as_str())
+                            && clean.ends_with(p_name)
+                        {
+                            return Some((pid, port.node_id));
+                        }
+                    }
                 }
             }
         }
@@ -400,13 +409,14 @@ impl GraphState {
                     })
                 })
                 .collect();
+            let mprops = props_to_json(&m.props);
             out.push(json!({
                 "id": m.id,
                 "type": "PipeWire:Interface:Metadata",
-                "props": props_to_json(&m.props),
+                "props": mprops.clone(),
                 "metadata": entries,
                 "info": {
-                    "props": props_to_json(&m.props),
+                    "props": mprops,
                     "params": {},
                 }
             }));
@@ -433,7 +443,7 @@ mod tests {
         let mut g = GraphState::default();
         let mut n1 = NodeRec {
             id: 40,
-            state: "running".into(),
+            state: "running",
             n_output_ports: 2,
             ..Default::default()
         };
@@ -444,7 +454,7 @@ mod tests {
 
         let mut n2 = NodeRec {
             id: 50,
-            state: "running".into(),
+            state: "running",
             n_input_ports: 2,
             ..Default::default()
         };
@@ -481,7 +491,7 @@ mod tests {
                 output_port_id: 101,
                 input_node_id: 50,
                 input_port_id: 201,
-                state: "active".into(),
+                state: "active",
                 props: BTreeMap::new(),
             },
         );

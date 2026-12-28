@@ -137,14 +137,22 @@ class WaveFxEqDialog(Adw.Window):
     MIN_DB = -15.0
     MAX_DB = 15.0
 
-    def __init__(self, hardware_mgr, on_changed=None, **kwargs):
-        super().__init__(title="Wave FX Hardware 4-Band EQ", modal=False, **kwargs)
+    def __init__(self, hardware_mgr, on_changed=None, input_idx: int = 0, channel_label: str = "", **kwargs):
+        title = f"Wave FX Hardware 4-Band EQ — {channel_label}" if channel_label else "Wave FX Hardware 4-Band EQ"
+        super().__init__(title=title, modal=False, **kwargs)
         self.hardware_mgr = hardware_mgr
         self.on_changed = on_changed
+        self.input_idx = max(0, int(input_idx or 0))
+        self.channel_label = str(channel_label or "").strip()
         self.set_default_size(680, 560)
 
-        self.eq_enabled = bool(getattr(hardware_mgr, "hw_eq_enabled", False))
-        raw_bands = getattr(hardware_mgr, "hw_eq_bands", None) or EQ_PRESETS["Flat"]
+        ch_state = (
+            hardware_mgr.get_input_channel_state(self.input_idx)
+            if hasattr(hardware_mgr, "get_input_channel_state")
+            else {}
+        )
+        self.eq_enabled = bool(ch_state.get("hw_eq_enabled", getattr(hardware_mgr, "hw_eq_enabled", False)))
+        raw_bands = ch_state.get("hw_eq_bands") or getattr(hardware_mgr, "hw_eq_bands", None) or EQ_PRESETS["Flat"]
         self.bands = [dict(b) for b in raw_bands[:4]]
         while len(self.bands) < 4:
             self.bands.append(dict(EQ_PRESETS["Flat"][len(self.bands)]))
@@ -153,6 +161,7 @@ class WaveFxEqDialog(Adw.Window):
         self._dragging_band = None
         self._debounce_id = None
         self._syncing = False
+        self.connect("close-request", self._on_close_cleanup)
 
         toolbar = Adw.ToolbarView()
         header = Adw.HeaderBar()
@@ -363,12 +372,21 @@ class WaveFxEqDialog(Adw.Window):
 
         def _commit():
             self._debounce_id = None
-            self.hardware_mgr.set_hw_eq(enabled=self.eq_enabled, bands=self.bands)
+            if self.input_idx == 0:
+                self.hardware_mgr.set_hw_eq(enabled=self.eq_enabled, bands=self.bands)
+            else:
+                self.hardware_mgr.set_hw_eq(enabled=self.eq_enabled, bands=self.bands, input_idx=self.input_idx)
             if self.on_changed:
                 self.on_changed()
             return False
 
         self._debounce_id = GLib.timeout_add(50, _commit)
+
+    def _on_close_cleanup(self, _win):
+        if self._debounce_id is not None:
+            GLib.source_remove(self._debounce_id)
+            self._debounce_id = None
+        return False
 
     def _plot_rect(self, w: float, h: float):
         return 42.0, 14.0, max(10.0, w - 58.0), max(10.0, h - 38.0)

@@ -31,7 +31,7 @@ class _MemoryConfigManager:
 
 
 class ElgatoHardwareBackendTests(unittest.TestCase):
-    def test_all_seven_verified_elgato_profiles_and_capabilities(self):
+    def test_all_nine_verified_elgato_profiles_and_capabilities(self):
         from wavecontroller.engine.elgato_wave import (
             ELGATO_PROFILES,
             ELGATO_PROFILES_BY_PID,
@@ -39,19 +39,23 @@ class ElgatoHardwareBackendTests(unittest.TestCase):
             PROFILE_WAVE_XLR_MK2,
             PROFILE_WAVE_XLR_PRO,
             PROFILE_WAVE_3,
+            PROFILE_WAVE_3_MK2,
             PROFILE_WAVE_1,
+            PROFILE_WAVE_NEO,
             PROFILE_XLR_DOCK,
             PROFILE_XLR_DOCK_MK2,
         )
 
-        self.assertEqual(len(ELGATO_PROFILES), 7)
+        self.assertEqual(len(ELGATO_PROFILES), 9)
         expected = {
             0x007D: ("wave_xlr", 75.0, True, True, True, 1),
-            0x00B6: ("wave_xlr_mk2", 80.0, True, True, True, 1),
-            0x00B4: ("wave_xlr_pro", 80.0, True, True, True, 2),
+            0x00B6: ("wave_xlr_mk2", 80.0, True, True, False, 1),
+            0x00B4: ("wave_xlr_pro", 80.0, True, True, False, 2),
             0x0070: ("wave3", 40.0, False, False, False, 1),
-            0x0088: ("wave1", 40.0, False, False, False, 1),
-            0x008F: ("xlr_dock", 75.0, True, True, False, 1),
+            0x00CA: ("wave3_mk2", 40.0, False, False, False, 1),
+            0x006E: ("wave1", 40.0, False, False, False, 1),
+            0x0098: ("wave_neo", 30.0, False, False, False, 1),
+            0x00A6: ("xlr_dock", 75.0, True, True, False, 1),
             0x00C7: ("xlr_dock_mk2", 80.0, True, True, False, 1),
         }
         for pid, (key, gain_max, has_48v, has_lz, has_rgb, inputs) in expected.items():
@@ -70,7 +74,9 @@ class ElgatoHardwareBackendTests(unittest.TestCase):
         self.assertEqual(PROFILE_WAVE_XLR.windex, 0x3303)
         self.assertTrue(PROFILE_WAVE_XLR_MK2.supports_hw_dsp)
         self.assertTrue(PROFILE_WAVE_XLR_PRO.supports_hw_dsp)
+        self.assertTrue(PROFILE_WAVE_3_MK2.supports_hw_dsp)
         self.assertTrue(PROFILE_XLR_DOCK_MK2.supports_hw_dsp)
+        self.assertFalse(PROFILE_WAVE_NEO.supports_hw_dsp)
         self.assertIsNone(PROFILE_WAVE_1.off_vol_select)
         self.assertIsNotNone(PROFILE_WAVE_3.off_vol_select)
 
@@ -86,8 +92,6 @@ class ElgatoHardwareBackendTests(unittest.TestCase):
 
         for prof, test_gain in [
             (PROFILE_WAVE_XLR, 52.0),
-            (PROFILE_WAVE_XLR_MK2, 78.0),
-            (PROFILE_WAVE_XLR_PRO, 80.0),
             (PROFILE_WAVE_3, 35.0),
             (PROFILE_WAVE_1, 28.0),
         ]:
@@ -128,7 +132,7 @@ class ElgatoHardwareBackendTests(unittest.TestCase):
         data_rules = (REPO_ROOT / "data" / "99-elgato-wave.rules").read_text(encoding="utf-8")
         pkg_rules = (REPO_ROOT / "packaging" / "common" / "99-elgato-wave.rules").read_text(encoding="utf-8")
         self.assertEqual(data_rules, pkg_rules)
-        for pid in ("007d", "00b6", "00b4", "0070", "0088", "008f", "00c7"):
+        for pid in ("007d", "00b6", "00b4", "0070", "00ca", "006e", "0098", "00a6", "00c7"):
             self.assertIn(f'ATTRS{{idProduct}}=="{pid}"', data_rules)
 
         spec = importlib.util.spec_from_file_location(
@@ -138,9 +142,12 @@ class ElgatoHardwareBackendTests(unittest.TestCase):
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
         pids = {p["pid"] for p in mod.PROFILES}
-        self.assertTrue({0x007D, 0x00B6, 0x00B4, 0x0070, 0x0088, 0x008F, 0x00C7}.issubset(pids))
+        self.assertTrue({0x007D, 0x00B6, 0x00B4, 0x0070, 0x00CA, 0x006E, 0x0098, 0x00A6, 0x00C7}.issubset(pids))
         self.assertEqual(mod.ALSA_WAVE_USBIDS["0fd9:00b6"]["gain_max_db"], 80.0)
         self.assertEqual(mod.ALSA_WAVE_USBIDS["0fd9:00b4"]["gain_max_db"], 80.0)
+        self.assertEqual(mod.ALSA_WAVE_USBIDS["0fd9:00ca"]["gain_max_db"], 40.0)
+        self.assertEqual(mod.ALSA_WAVE_USBIDS["0fd9:006e"]["gain_max_db"], 40.0)
+        self.assertEqual(mod.ALSA_WAVE_USBIDS["0fd9:0098"]["gain_max_db"], 30.0)
 
     def test_usb_hardware_max_gain_adapts_by_model(self):
         from wavecontroller.engine.usb_hardware import USBHardwareManager
@@ -430,6 +437,127 @@ class AudioDuckingEngineTests(unittest.TestCase):
             r_del = ipc._process_command({"command": "delete_profile", "name": "Broadcast"})
             self.assertEqual(r_del["status"], "ok")
             self.assertEqual(ipc._process_command({"command": "list_profiles"})["profiles"], [])
+
+
+class TestPipeWireProfileTruthAndAdaptation(unittest.TestCase):
+    def test_filter_available_profiles_hides_unavailable_except_active(self):
+        from wavecontroller.engine.usb_hardware import USBHardwareManager
+
+        profs = [
+            {"index": 0, "name": "off", "description": "Off", "available": "yes"},
+            {"index": 1, "name": "output:hdmi-stereo", "description": "HDMI 1", "available": "no"},
+            {"index": 2, "name": "output:hdmi-stereo-extra1", "description": "HDMI 2", "available": "yes"},
+            {"index": 3, "name": "output:analog-stereo+input:analog-stereo", "description": "Analog Stereo Duplex", "available": "unknown"},
+            {"index": 4, "name": "output:hdmi-stereo-extra2", "description": "HDMI 3", "available": "no"},
+        ]
+        # Unavailable index 1 and 4 are hidden when index 2 is active; unknown (USB ALSA) is preserved
+        res = USBHardwareManager.filter_available_profiles(profs, active_index=2)
+        self.assertEqual([p["index"] for p in res], [0, 2, 3])
+        # Currently active profile is always kept even if its availability flipped to 'no'
+        res_active_unavail = USBHardwareManager.filter_available_profiles(profs, active_index=4)
+        self.assertEqual([p["index"] for p in res_active_unavail], [0, 2, 3, 4])
+
+    def test_get_device_profiles_self_heals_stale_off_on_active_card(self):
+        from wavecontroller.engine.usb_hardware import USBHardwareManager
+
+        hw = USBHardwareManager.__new__(USBHardwareManager)
+        hw._live_card_profiles = {}
+        hw.inactive_devices = {}
+        hw.discovered_devices = {
+            "usb-3142_fifine_Microphone-00": {
+                "device_id": 160,
+                "device_key": "usb-3142_fifine_Microphone-00",
+                "sources": [{"id": 161, "name": "alsa_input.usb-3142_fifine_Microphone-00.analog-stereo"}],
+                "sinks": [{"id": 162, "name": "alsa_output.usb-3142_fifine_Microphone-00.iec958-stereo"}],
+                "active_profile": {"index": 0, "name": "off", "description": "Off", "available": "yes"},
+                "profiles": [
+                    {"index": 0, "name": "off", "description": "Off", "available": "yes"},
+                    {"index": 4, "name": "output:iec958-stereo+input:analog-stereo", "description": "Digital Stereo (IEC958) Output + Analog Stereo Input", "available": "unknown"},
+                ],
+            }
+        }
+        live_ap = {"index": 4, "name": "output:iec958-stereo+input:analog-stereo", "description": "Digital Stereo (IEC958) Output + Analog Stereo Input", "available": "unknown"}
+        live_profs = list(hw.discovered_devices["usb-3142_fifine_Microphone-00"]["profiles"])
+
+        with mock.patch.object(hw, "_query_live_card_profile", return_value=(live_ap, live_profs)) as mock_q:
+            profs, active_idx = hw.get_device_profiles("usb-3142_fifine_Microphone-00", force_refresh=False)
+            mock_q.assert_called_once_with(160)
+            self.assertEqual(active_idx, 4)
+            self.assertEqual([p["index"] for p in profs], [0, 4])
+
+    def test_ensure_elgato_card_profile_respects_user_preferred_profile(self):
+        from wavecontroller.engine.usb_hardware import USBHardwareManager
+        import wavecontroller.engine.usb_hardware as uh
+
+        hw = USBHardwareManager.__new__(USBHardwareManager)
+        hw._profile_enforced_cards = set()
+        hw._live_card_profiles = {}
+
+        card_obj = {
+            "id": 228,
+            "type": "PipeWire:Interface:Device",
+            "info": {
+                "props": {
+                    "device.bus-id": "usb-Elgato_Elgato_Wave_XLR_Dock_MK.2-00",
+                    "device.name": "alsa_card.usb-Elgato_Elgato_Wave_XLR_Dock_MK.2-00",
+                },
+                "params": {
+                    "Profile": [{"index": 0, "name": "off", "description": "Off"}],
+                    "EnumProfile": [
+                        {"index": 0, "name": "off", "description": "Off"},
+                        {"index": 1, "name": "output:analog-stereo+input:analog-stereo", "description": "Analog Stereo Duplex"},
+                        {"index": 9, "name": "pro-audio", "description": "Pro Audio"},
+                    ],
+                },
+            },
+        }
+
+        # 1. User intentionally chose 'off' -> must NOT call wpctl set-profile
+        with mock.patch.object(uh.config_manager, "get", return_value={"usb-Elgato_Elgato_Wave_XLR_Dock_MK.2-00": "off"}), \
+             mock.patch("wavecontroller.engine.usb_hardware.subprocess.run") as mock_run:
+            hw._ensure_elgato_card_profile(228, objects=[card_obj])
+            mock_run.assert_not_called()
+
+        # 2. User intentionally chose 'pro-audio' and card woke up 'off' -> restores 'pro-audio' (index 9), NOT duplex
+        hw._profile_enforced_cards.clear()
+        with mock.patch.object(uh.config_manager, "get", return_value={"usb-Elgato_Elgato_Wave_XLR_Dock_MK.2-00": "pro-audio"}), \
+             mock.patch("wavecontroller.engine.usb_hardware.subprocess.run", return_value=mock.Mock(returncode=0)) as mock_run, \
+             mock.patch.object(hw, "_query_live_card_profile", return_value=({"index": 9, "name": "pro-audio"}, [])):
+            hw._ensure_elgato_card_profile(228, objects=[card_obj])
+            mock_run.assert_called_once()
+            self.assertEqual(mock_run.call_args[0][0], ["wpctl", "set-profile", "228", "9"])
+
+    def test_channel_card_offline_when_profile_disables_input_sources(self):
+        from types import SimpleNamespace
+        from wavecontroller.views.channel_card import ChannelCard
+
+        # Fifine switched to Output-Only (sources=[]) -> mic channel card MUST report Offline
+        hw_out_only = SimpleNamespace(
+            is_connected=True,
+            discovered_devices={
+                "usb-3142_fifine_Microphone-00": {
+                    "name": "fifine Microphone",
+                    "is_elgato": False,
+                    "sources": [],
+                    "sinks": [{"id": 162, "name": "alsa_output.usb-3142_fifine_Microphone-00.analog-stereo"}],
+                }
+            },
+            inactive_devices={},
+        )
+        pw_stub = SimpleNamespace(get_assigned_apps=lambda _cid: ["usb-3142_fifine_Microphone-00"])
+        card = SimpleNamespace(
+            is_wave_channel=False,
+            hardware_mgr=hw_out_only,
+            pipewire_mgr=pw_stub,
+            channel_info={"id": "fifine_microphone", "name": "fifine Microphone", "type": "source"},
+        )
+        self.assertTrue(ChannelCard._is_channel_offline(card))
+
+        # Switching back to Duplex (sources populated) -> Online again
+        hw_out_only.discovered_devices["usb-3142_fifine_Microphone-00"]["sources"] = [
+            {"id": 161, "name": "alsa_input.usb-3142_fifine_Microphone-00.analog-stereo"}
+        ]
+        self.assertFalse(ChannelCard._is_channel_offline(card))
 
 
 if __name__ == "__main__":

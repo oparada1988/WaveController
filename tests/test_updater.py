@@ -25,6 +25,11 @@ def test_root_version_file_matches_package_version():
     version_file = REPO_ROOT / "version"
     assert version_file.is_file(), "Root `version` file must exist for Ballista-style update checks"
     assert version_file.read_text(encoding="utf-8").strip() == __version__
+    repo_file = REPO_ROOT / "repo"
+    assert repo_file.is_file(), "Root `repo` file must exist for updater & CLI fallback parity"
+    assert repo_file.read_text(encoding="utf-8").strip() == "oparada1988/WaveController"
+    updater_sh = REPO_ROOT / "updater.sh"
+    assert updater_sh.is_file(), "Standalone CLI `updater.sh` fallback must exist"
 
 
 def test_semver_four_segment_and_three_segment_comparisons():
@@ -139,6 +144,8 @@ def test_install_user_artifacts_isolated_to_temp_home(monkeypatch, tmp_path):
     (src / "data" / "wireplumber").mkdir(parents=True)
     (src / "main.py").write_text("# main\n", encoding="utf-8")
     (src / "requirements.txt").write_text("Pillow\n", encoding="utf-8")
+    (src / "repo").write_text("oparada1988/WaveController\n", encoding="utf-8")
+    (src / "updater.sh").write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
     (src / "wavecontroller" / "__init__.py").write_text('__version__ = "0.1.0.1"\n', encoding="utf-8")
     (src / "data" / "51-wavecontroller-wave-xlr.conf").write_text("# wp\n", encoding="utf-8")
     (src / "data" / "52-wavecontroller-routing.conf").write_text("# route\n", encoding="utf-8")
@@ -176,6 +183,11 @@ def test_install_user_artifacts_isolated_to_temp_home(monkeypatch, tmp_path):
 
     installed_ver = fake_home / ".local" / "share" / "wavecontroller" / "version"
     assert installed_ver.read_text(encoding="utf-8").strip() == "0.1.0.1"
+    installed_repo = fake_home / ".local" / "share" / "wavecontroller" / "repo"
+    assert installed_repo.read_text(encoding="utf-8").strip() == "oparada1988/WaveController"
+    installed_updater_sh = fake_home / ".local" / "share" / "wavecontroller" / "updater.sh"
+    assert installed_updater_sh.is_file()
+    assert os.access(installed_updater_sh, os.X_OK)
 
     desktop_file = fake_home / ".local" / "share" / "applications" / "com.oparada.WaveController.desktop"
     assert desktop_file.is_file()
@@ -230,6 +242,8 @@ def test_list_and_remote_system_file_diff_detection(monkeypatch, tmp_path):
 
     def _fake_urlopen(req, timeout=6.0):
         url = req.full_url
+        if "system-files.sha256" in url:
+            raise updater.urllib.error.HTTPError(url, 404, "Not Found", {}, None)
         if url.endswith("data/99-elgato-wave.rules"):
             return _FakeResp(b"# updated v2\n")
         return _FakeResp(b"# identical\n")
@@ -238,6 +252,27 @@ def test_list_and_remote_system_file_diff_detection(monkeypatch, tmp_path):
     assert updater.check_remote_system_files_changed("oparada1988/WaveController", specs=specs) == (
         "data/99-elgato-wave.rules",
     )
+
+    # Atomic single-request `dist/system-files.sha256` manifest path (zero race vs `main`)
+    manifest_seen: list[str] = []
+    new_rules_sha = hashlib.sha256(b"# updated v2\n").hexdigest()
+    same_wp_sha = hashlib.sha256(b"# identical\n").hexdigest()
+    manifest_body = (
+        f"{new_rules_sha}  data/99-elgato-wave.rules\n"
+        f"{same_wp_sha}  data/51-wavecontroller-wave-xlr.conf\n"
+    ).encode("utf-8")
+
+    def _fake_manifest_urlopen(req, timeout=6.0):
+        manifest_seen.append(req.full_url)
+        return _FakeResp(manifest_body)
+
+    monkeypatch.setattr(updater.urllib.request, "urlopen", _fake_manifest_urlopen)
+    assert updater.check_remote_system_files_changed(
+        "oparada1988/WaveController", specs=specs, remote_version="0.1.0.3"
+    ) == ("data/99-elgato-wave.rules",)
+    assert manifest_seen == [
+        "https://raw.githubusercontent.com/oparada1988/WaveController/refs/heads/dist/system-files.sha256?v=0.1.0.3"
+    ]
 
 
 def test_apply_system_files_via_pkexec_strictly_gated_and_handles_cancel(monkeypatch, tmp_path):
@@ -371,3 +406,230 @@ def test_read_extracted_version_prefers_init_py(tmp_path):
     (src / "version").write_text("0.1.0.2\n", encoding="utf-8")
     (src / "wavecontroller" / "__init__.py").write_text('__version__ = "0.1.1.1"\n', encoding="utf-8")
     assert updater.read_extracted_version(src) == "0.1.1.1"
+
+
+def test_dist_urls_and_prebuilt_target_priority():
+    assert (
+        updater.dist_version_url("oparada1988/WaveController")
+        == "https://raw.githubusercontent.com/oparada1988/WaveController/refs/heads/dist/version"
+    )
+    assert (
+        updater.dist_artifact_url(
+            "oparada1988/WaveController", "wavecontroller-native-x86_64-gnu.tar.gz", "0.1.1.2"
+        )
+        == "https://raw.githubusercontent.com/oparada1988/WaveController/refs/heads/dist/wavecontroller-native-x86_64-gnu.tar.gz?v=0.1.1.2"
+    )
+    assert (
+        updater.dist_artifact_url("oparada1988/WaveController", "source.zip", "")
+        == "https://raw.githubusercontent.com/oparada1988/WaveController/refs/heads/dist/source.zip"
+    )
+
+    x86_urls = updater.prebuilt_sidecar_release_urls(
+        "oparada1988/WaveController", "0.1.1.2", rust_target="x86_64-gnu"
+    )
+    assert x86_urls[0][0].endswith("/refs/heads/dist/wavecontroller-native-x86_64-gnu.tar.gz?v=0.1.1.2")
+    assert x86_urls[0][1].endswith("/refs/heads/dist/wavecontroller-native-x86_64-gnu.tar.gz.sha256?v=0.1.1.2")
+    assert "/releases/download/v0.1.1.2/" in x86_urls[1][0]
+
+    arm_urls = updater.prebuilt_sidecar_release_urls(
+        "oparada1988/WaveController", "0.1.1.2", rust_target="aarch64-gnu"
+    )
+    assert len(arm_urls) == 1
+    assert arm_urls[0][0].endswith("/refs/heads/dist/wavecontroller-native-aarch64-gnu.tar.gz?v=0.1.1.2")
+
+
+def test_detect_rust_target_handles_arch_and_libc(monkeypatch):
+    class _Proc:
+        def __init__(self, stdout="", stderr="", rc=0):
+            self.stdout = stdout
+            self.stderr = stderr
+            self.returncode = rc
+
+    monkeypatch.setattr(updater.platform, "machine", lambda: "x86_64")
+    monkeypatch.setattr(updater.subprocess, "run", lambda *a, **kw: _Proc(stdout="ldd (Ubuntu GLIBC 2.39) 2.39\n"))
+    assert updater.detect_rust_target() == "x86_64-gnu"
+
+    monkeypatch.setattr(updater.platform, "machine", lambda: "aarch64")
+    monkeypatch.setattr(updater.subprocess, "run", lambda *a, **kw: _Proc(stderr="musl libc (aarch64)\n", rc=1))
+    assert updater.detect_rust_target() == "aarch64-musl"
+
+    monkeypatch.setattr(updater.platform, "machine", lambda: "riscv64")
+    assert updater.detect_rust_target() is None
+
+
+def test_ldd_compatibility_rejects_missing_libs_glibc_and_undefined_symbols():
+    assert updater.is_ldd_output_compatible(
+        True,
+        "\tlibpipewire-0.3.so.0 => /usr/lib/x86_64-linux-gnu/libpipewire-0.3.so.0 (0x0)\n"
+        "\tlibc.so.6 => /lib/x86_64-linux-gnu/libc.so.6 (0x0)\n",
+        "",
+    )
+    assert not updater.is_ldd_output_compatible(
+        True, "\tlibpipewire-0.3.so.0 => not found\n", ""
+    )
+    assert not updater.is_ldd_output_compatible(
+        True,
+        "",
+        "./wavecontroller-pw-control: /lib/x86_64-linux-gnu/libc.so.6: version `GLIBC_2.39' not found\n",
+    )
+    assert not updater.is_ldd_output_compatible(
+        True, "", "undefined symbol: pw_context_new\t(./wavecontroller-pw-control)\n"
+    )
+    assert not updater.is_ldd_output_compatible(True, "", "not a dynamic executable\n")
+    assert not updater.is_ldd_output_compatible(False, "", "")
+
+
+def test_pipeline_prefers_prebuilt_sidecars_and_falls_back_selectively(monkeypatch, tmp_path):
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("XDG_DATA_HOME", str(fake_home / ".local" / "share"))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(fake_home / ".config"))
+    monkeypatch.setenv("XDG_CACHE_HOME", str(fake_home / ".cache"))
+
+    pkg_zip = tmp_path / "source.zip"
+    with zipfile.ZipFile(pkg_zip, "w") as zf:
+        zf.writestr("WaveController-main/main.py", "print('ok')\n")
+        zf.writestr("WaveController-main/version", "0.1.0.2\n")
+        zf.writestr("WaveController-main/repo", "oparada1988/WaveController\n")
+        zf.writestr("WaveController-main/updater.sh", "#!/usr/bin/env bash\nexit 0\n")
+        zf.writestr("WaveController-main/wavecontroller/__init__.py", '__version__ = "0.1.0.2"\n')
+    pkg_bytes = pkg_zip.read_bytes()
+    pkg_sha = hashlib.sha256(pkg_bytes).hexdigest()
+
+    monkeypatch.setattr(
+        updater,
+        "_download_with_progress",
+        lambda url, dest, on_progress, ulog, timeout=300.0: (dest.write_bytes(pkg_bytes), len(pkg_bytes))[1],
+    )
+    monkeypatch.setattr(updater, "_fetch_remote_sha256", lambda url, timeout=20.0: pkg_sha)
+
+    pw_prebuilt = tmp_path / "prebuilt-pw"
+    dsp_prebuilt = tmp_path / "prebuilt-dsp"
+    pw_prebuilt.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    dsp_prebuilt.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+
+    # Case 1: Both pre-built sidecars verified -> Cargo is NEVER invoked
+    cargo_calls: list[str] = []
+    monkeypatch.setattr(
+        updater,
+        "download_prebuilt_sidecars",
+        lambda **kw: {
+            "wavecontroller-pw-control": pw_prebuilt,
+            "wavecontroller-dsp-host": dsp_prebuilt,
+        },
+    )
+    monkeypatch.setattr(updater, "find_cargo_binary", lambda: Path("/usr/bin/cargo"))
+    monkeypatch.setattr(updater, "has_libpipewire_dev", lambda _p: True)
+    monkeypatch.setattr(
+        updater,
+        "_build_optional_rust_sidecar",
+        lambda **kw: (cargo_calls.append(kw["binary_name"]), None)[1],
+    )
+
+    ulog = updater.UpdaterLogger(tmp_path / "u1.log")
+    try:
+        res = updater._run_update_pipeline_inner(
+            repo="oparada1988/WaveController",
+            local_version="0.1.0.1",
+            remote_version="0.1.0.2",
+            on_event=lambda _k, _v: None,
+            ulog=ulog,
+        )
+    finally:
+        ulog.close()
+
+    assert cargo_calls == []
+    assert set(res.sidecars_built) == {"wavecontroller-pw-control", "wavecontroller-dsp-host"}
+
+    # Case 2: Only pw-control pre-built passes -> ONLY dsp-host falls back to Cargo
+    cargo_calls.clear()
+    monkeypatch.setattr(
+        updater,
+        "download_prebuilt_sidecars",
+        lambda **kw: {"wavecontroller-pw-control": pw_prebuilt},
+    )
+    monkeypatch.setattr(
+        updater,
+        "_build_optional_rust_sidecar",
+        lambda **kw: (cargo_calls.append(kw["binary_name"]), dsp_prebuilt)[1],
+    )
+
+    ulog2 = updater.UpdaterLogger(tmp_path / "u2.log")
+    try:
+        res2 = updater._run_update_pipeline_inner(
+            repo="oparada1988/WaveController",
+            local_version="0.1.0.1",
+            remote_version="0.1.0.2",
+            on_event=lambda _k, _v: None,
+            ulog=ulog2,
+        )
+    finally:
+        ulog2.close()
+
+    assert cargo_calls == ["wavecontroller-dsp-host"]
+    assert set(res2.sidecars_built) == {"wavecontroller-pw-control", "wavecontroller-dsp-host"}
+
+
+def test_pkexec_handles_immutable_readonly_filesystem_and_usr_bin_guard(monkeypatch, tmp_path):
+    install_dir = tmp_path / "inst"
+    (install_dir / "scripts").mkdir(parents=True)
+    (install_dir / "scripts" / "wavecontroller_hw_init.py").write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+    dst_init = tmp_path / "usr_local_bin" / "wavecontroller-hw-init"
+
+    specs = (
+        updater.SystemFileSpec(
+            "scripts/wavecontroller_hw_init.py", dst_init, 0o755, "hw-init", "hw-init reason"
+        ),
+    )
+
+    class _FakeRes:
+        def __init__(self, rc, stderr=""):
+            self.returncode = rc
+            self.stderr = stderr
+            self.stdout = ""
+
+    captured = []
+    monkeypatch.setattr(updater.shutil, "which", lambda name: "/usr/bin/pkexec" if name == "pkexec" else None)
+    monkeypatch.setattr(
+        updater.subprocess,
+        "run",
+        lambda cmd, **kw: (captured.extend(cmd), _FakeRes(1, "install: Read-only file system"))[1],
+    )
+
+    ok, msg = updater.apply_system_files_via_pkexec(
+        install_dir, ("scripts/wavecontroller_hw_init.py",), specs=specs
+    )
+    assert ok is False
+    assert "immutable" in msg.lower()
+    assert "if [ -w /usr/bin ]; then" in captured[3]
+
+
+def test_updater_dialog_session_dismissal_and_inflight_dedup(monkeypatch):
+    from wavecontroller.views import updater_dialog
+
+    updater_dialog.reset_updater_session_state()
+    shown: list[str] = []
+    monkeypatch.setattr(updater_dialog, "show_updater_dialog", lambda *a, **kw: shown.append(a[3]))
+
+    # Dismissing v0.2.0.0 in the current session prevents repeat auto-popups on tray restore
+    updater_dialog._DISMISSED_VERSIONS_SESSION.add("0.2.0.0")
+    updater_dialog._present_from_idle(
+        parent=None,
+        repo="oparada1988/WaveController",
+        local_ver="0.1.0.0",
+        remote_ver="0.2.0.0",
+        force_test_check=False,
+    )
+    assert shown == []
+
+    # `--fake-version` / force=True still presents the dialog for explicit live testing
+    updater_dialog._present_from_idle(
+        parent=None,
+        repo="oparada1988/WaveController",
+        local_ver="0.1.0.0",
+        remote_ver="0.2.0.0",
+        force_test_check=True,
+    )
+    assert shown == ["0.2.0.0"]
+    updater_dialog.reset_updater_session_state()

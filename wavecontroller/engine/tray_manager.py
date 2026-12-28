@@ -104,18 +104,11 @@ class TrayManager:
         self,
         on_activate: Optional[Callable[[], None]] = None,
         on_open_settings: Optional[Callable[[], None]] = None,
-        on_toggle_mic_mute: Optional[Callable[[], None]] = None,
-        on_toggle_all_mute: Optional[Callable[[], None]] = None,
-        get_mic_muted: Optional[Callable[[], bool]] = None,
-        get_all_muted: Optional[Callable[[], bool]] = None,
-        on_quit: Optional[Callable[[], None]] = None
+        on_quit: Optional[Callable[[], None]] = None,
+        **_legacy_kwargs,
     ):
         self.on_activate = on_activate
         self.on_open_settings = on_open_settings
-        self.on_toggle_mic_mute = on_toggle_mic_mute
-        self.on_toggle_all_mute = on_toggle_all_mute
-        self.get_mic_muted = get_mic_muted
-        self.get_all_muted = get_all_muted
         self.on_quit = on_quit
 
         self.bus: Optional[Gio.DBusConnection] = None
@@ -380,19 +373,3 @@ class TrayManager:
             invocation.return_value(None)
         else:
             invocation.return_value(None)
-
-    def notify_menu_updated(self):
-        """Emit LayoutUpdated signal over DBus when menu state changes."""
-        if not self.bus:
-            return
-        self.revision += 1
-        try:
-            self.bus.emit_signal(
-                None,
-                "/MenuBar",
-                "com.canonical.dbusmenu",
-                "LayoutUpdated",
-                GLib.Variant("(ui)", (self.revision, 0))
-            )
-        except Exception:
-            pass

@@ -149,7 +149,6 @@ unsafe impl Send for ClapParamMeta {}
 // ---------------------------------------------------------------------------
 
 pub struct ClapStage {
-    _lib: Library,
     entry: *const clap_plugin_entry,
     _host_name: CString,
     _host_vendor: CString,
@@ -158,6 +157,7 @@ pub struct ClapStage {
     _host: Box<clap_host>,
     plugin: *const clap_plugin,
     ext_latency: *const clap_plugin_latency,
+    cached_latency: usize,
     plugin_name: String,
     vendor: String,
     version: String,
@@ -171,6 +171,7 @@ pub struct ClapStage {
     in_r: Vec<f32>,
     out_l: Vec<f32>,
     out_r: Vec<f32>,
+    _lib: Library,
 }
 
 unsafe impl Send for ClapStage {}
@@ -188,7 +189,7 @@ impl ClapStage {
             let entry_sym: libloading::Symbol<*const clap_plugin_entry> = lib
                 .get(b"clap_entry\0")
                 .map_err(|e| format!("CLAP missing clap_entry symbol: {e}"))?;
-            let entry: *const clap_plugin_entry = &**entry_sym;
+            let entry: *const clap_plugin_entry = *entry_sym;
             if entry.is_null() {
                 return Err("CLAP clap_entry is null".into());
             }
@@ -351,8 +352,16 @@ impl ClapStage {
                 let _ = start_proc(plugin);
             }
 
+            let cached_latency = if !ext_latency.is_null() {
+                (*ext_latency)
+                    .get
+                    .map(|get_lat| get_lat(plugin) as usize)
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+
             let mut stage = Self {
-                _lib: lib,
                 entry,
                 _host_name: host_name,
                 _host_vendor: host_vendor,
@@ -361,6 +370,7 @@ impl ClapStage {
                 _host: host,
                 plugin,
                 ext_latency,
+                cached_latency,
                 plugin_name,
                 vendor,
                 version,
@@ -370,13 +380,24 @@ impl ClapStage {
                 params,
                 pending_events: Box::new(PendingParamEvents { events: Vec::new() }),
                 steady_time: 0,
-                in_l: vec![0.0; 2048],
-                in_r: vec![0.0; 2048],
-                out_l: vec![0.0; 2048],
-                out_r: vec![0.0; 2048],
+                in_l: vec![0.0; 4096],
+                in_r: vec![0.0; 4096],
+                out_l: vec![0.0; 4096],
+                out_r: vec![0.0; 4096],
+                _lib: lib,
             };
             stage.set_intensity(intensity);
             Ok(stage)
+        }
+    }
+
+    fn refresh_latency(&mut self) {
+        unsafe {
+            if !self.ext_latency.is_null() {
+                if let Some(get_lat) = (*self.ext_latency).get {
+                    self.cached_latency = get_lat(self.plugin) as usize;
+                }
+            }
         }
     }
 
@@ -386,6 +407,7 @@ impl ClapStage {
                 let mut l = [0.0_f32; 64];
                 let mut r = [0.0_f32; 64];
                 stage.process(&mut l, &mut r);
+                stage.refresh_latency();
 
                 let parameters = stage
                     .params
@@ -526,14 +548,8 @@ impl DspStage for ClapStage {
     }
 
     fn latency_samples(&self) -> usize {
-        unsafe {
-            if !self.ext_latency.is_null() {
-                if let Some(get_lat) = (*self.ext_latency).get {
-                    return get_lat(self.plugin) as usize;
-                }
-            }
-        }
-        0
+        // CLAP_EXT_LATENCY::get() is [main-thread] only; return value cached on load/reset.
+        self.cached_latency
     }
 
     fn set_intensity(&mut self, intensity: f32) {
@@ -587,6 +603,7 @@ impl DspStage for ClapStage {
                 reset_fn(self.plugin);
             }
         }
+        self.refresh_latency();
     }
 }
 

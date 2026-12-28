@@ -81,6 +81,7 @@ class MixHeaderCard(Gtk.Box):
             self.subtitle_lbl.add_css_class("mix-header-subtitle")
         self.subtitle_lbl.set_halign(Gtk.Align.START)
         self.subtitle_lbl.set_ellipsize(Pango.EllipsizeMode.END)
+        self.subtitle_lbl.set_tooltip_text(self._resolve_subtitle_tooltip())
         title_box.append(self.subtitle_lbl)
         self.default_badge.set_halign(Gtk.Align.START)
         title_box.append(self.default_badge)
@@ -232,14 +233,15 @@ class MixHeaderCard(Gtk.Box):
 
     def set_volume(self, volume: int):
         vol = max(0, min(100, int(volume)))
+        if getattr(self, "_last_rendered_vol", None) == vol:
+            return
+        self._last_rendered_vol = vol
         with blocked_handler(self.scale, getattr(self, "_scale_handler_id", None)):
             adj = self.scale.get_adjustment()
             if adj:
                 adj.set_value(vol)
             self.scale.set_value(vol)
         self.vol_lbl.set_text(f"{vol}%")
-        self.scale.queue_allocate()
-        self.scale.queue_draw()
 
     def update_ui_state(self):
         if not self.pipewire_mgr:
@@ -249,27 +251,38 @@ class MixHeaderCard(Gtk.Box):
 
         self.set_volume(vol)
 
-        if muted:
-            self.mute_btn.set_icon_name("audio-volume-muted-symbolic")
-            self.mute_btn.add_css_class("muted")
-            self.add_css_class("muted")
-        else:
-            self.mute_btn.set_icon_name("audio-volume-high-symbolic")
-            self.mute_btn.remove_css_class("muted")
-            self.remove_css_class("muted")
-
-        self.mute_btn.queue_draw()
-        self.queue_draw()
+        if getattr(self, "_last_rendered_muted", None) != muted:
+            self._last_rendered_muted = muted
+            if muted:
+                self.mute_btn.set_icon_name("audio-volume-muted-symbolic")
+                self.mute_btn.add_css_class("muted")
+                self.add_css_class("muted")
+            else:
+                self.mute_btn.set_icon_name("audio-volume-high-symbolic")
+                self.mute_btn.remove_css_class("muted")
+                self.remove_css_class("muted")
 
         if self.mix_info.get("id") in ("personal", "personal_mix", "personal_mic") or "personal" in str(self.mix_info.get("name", "")).lower():
             if hasattr(self, "subtitle_lbl") and self.subtitle_lbl:
                 self.subtitle_lbl.set_text(self._resolve_subtitle())
         if hasattr(self, "_refresh_default_badge"):
             self._refresh_default_badge()
-        if hasattr(self, "def_switch") and self.def_switch:
-            is_active = self.pipewire_mgr.is_mix_system_default(self.mix_info["id"]) if self.pipewire_mgr else False
-            with blocked_handler(self.def_switch, getattr(self, "_def_switch_handler_id", None)):
-                self.def_switch.set_active(is_active)
+
+    def cleanup(self):
+        """Detaches global display CSS provider and child LEDColorButton listener on teardown."""
+        prov = getattr(self, "_color_provider", None)
+        if prov is not None:
+            display = Gdk.Display.get_default()
+            if display:
+                try:
+                    Gtk.StyleContext.remove_provider_for_display(display, prov)
+                except Exception:
+                    pass
+            self._color_provider = None
+        led_btn = getattr(self, "hp_led_btn", None)
+        if led_btn is not None and hasattr(led_btn, "cleanup"):
+            led_btn.cleanup()
+            self.hp_led_btn = None
 
     def _on_mute_clicked(self, btn):
         if self.pipewire_mgr:
@@ -482,8 +495,13 @@ class MixHeaderCard(Gtk.Box):
                 nonlocal target_dev_keys
                 target_options = [("none", "None (Virtual Only)"), ("default", "Default Output")]
                 if self.hardware_mgr:
-                    for dev in self.hardware_mgr.get_tracked_output_devices():
-                        key = dev.get("device_key", dev.get("name", ""))
+                    out_list = (
+                        self.hardware_mgr.get_tracked_output_endpoints()
+                        if hasattr(self.hardware_mgr, "get_tracked_output_endpoints")
+                        else self.hardware_mgr.get_tracked_output_devices()
+                    )
+                    for dev in out_list:
+                        key = dev.get("endpoint_key") or dev.get("device_key", dev.get("name", ""))
                         name = dev.get("display_name", dev.get("name", "Audio Device"))
                         target_options.append((key, name))
 
@@ -494,11 +512,25 @@ class MixHeaderCard(Gtk.Box):
                 curr_target = self.mix_info.get("target_device", "default" if is_personal_mix else "none")
                 sel_target_idx = 0
                 for i, k in enumerate(target_dev_keys):
-                    if k == curr_target or (curr_target and curr_target not in ("default", "none") and (k in curr_target or curr_target in k)):
+                    if k == curr_target:
                         sel_target_idx = i
                         break
+                else:
+                    for i, k in enumerate(target_dev_keys):
+                        if curr_target and curr_target not in ("default", "none") and k not in ("default", "none") and (k in curr_target or curr_target in k):
+                            sel_target_idx = i
+                            break
                 target_dev_combo.set_selected(sel_target_idx)
+                if 0 <= sel_target_idx < len(target_dev_labels):
+                    target_dev_combo.set_tooltip_text(target_dev_labels[sel_target_idx])
 
+            def _on_target_combo_changed(combo, *_a):
+                idx = combo.get_selected()
+                model = combo.get_model()
+                if model is not None and 0 <= idx < model.get_n_items():
+                    combo.set_tooltip_text(model.get_string(idx))
+
+            target_dev_combo.connect("notify::selected", _on_target_combo_changed)
             refresh_header_targets()
             popover.connect("notify::visible", lambda p, *args: refresh_header_targets() if p.get_visible() else None)
             self._refresh_header_targets = refresh_header_targets
@@ -508,9 +540,13 @@ class MixHeaderCard(Gtk.Box):
             box.append(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL))
             from .led_color_picker import build_led_color_row
 
+            prev_led = getattr(self, "hp_led_btn", None)
+            if prev_led is not None and hasattr(prev_led, "cleanup"):
+                prev_led.cleanup()
             hp_led_row, hp_led_btn = build_led_color_row(
                 self.hardware_mgr, "hp", "Headphone Mode Ring Color:", "Headphone LED", parent_popover=popover
             )
+            self.hp_led_btn = hp_led_btn
             box.append(hp_led_row)
 
         # Minimal Symbolic Icon Palette (Pure Vector Icons, No Text Labels, Zero Emojis)
@@ -645,6 +681,7 @@ class MixHeaderCard(Gtk.Box):
                 self.pipewire_mgr.update_mix(self.mix_info["id"], name=new_name, subtitle=new_sub, color=new_color, icon=new_icon, target_device=new_target)
                 self.title_lbl.set_text(new_name)
                 self.subtitle_lbl.set_text(new_sub)
+                self.subtitle_lbl.set_tooltip_text(self._resolve_subtitle_tooltip())
                 self.icon_img.set_from_icon_name(new_icon)
                 self._apply_indicator_color(new_color)
                 popover.popdown()
@@ -669,6 +706,17 @@ class MixHeaderCard(Gtk.Box):
         popover.set_child(box)
         menu_btn.set_popover(popover)
 
+    @staticmethod
+    def _format_output_endpoint_subtitle(d: dict) -> str:
+        """Formats multi-output endpoints concisely (e.g. 'Wave XLR Pro • HP 1') so the mix header never clips."""
+        if d.get("is_multi"):
+            card = str(d.get("card_name") or "").strip()
+            compact = str(d.get("compact_label") or d.get("short_label") or "").strip()
+            if card and compact:
+                short_card = card[7:].strip() if card.lower().startswith("elgato ") else card
+                return f"{short_card} • {compact}"
+        return d.get("display_name", d.get("name", "Audio Device"))
+
     def _resolve_subtitle(self) -> str:
         if self.mix_info.get("id") in ("personal", "personal_mix"):
             dev_key = self.mix_info.get("target_device") or config_manager.get("default_output_device", "default")
@@ -677,19 +725,54 @@ class MixHeaderCard(Gtk.Box):
             if dev_key == "default":
                 return "Default Output"
             if self.hardware_mgr:
-                tracked = self.hardware_mgr.get_tracked_output_devices()
+                tracked = (
+                    self.hardware_mgr.get_tracked_output_endpoints()
+                    if hasattr(self.hardware_mgr, "get_tracked_output_endpoints")
+                    else self.hardware_mgr.get_tracked_output_devices()
+                )
                 for d in tracked:
-                    k = d.get("device_key", d.get("name", ""))
-                    if k == dev_key or (dev_key not in ("default", "none") and (dev_key in k or k in dev_key)):
+                    k = d.get("endpoint_key") or d.get("device_key", d.get("name", ""))
+                    if k == dev_key:
+                        return self._format_output_endpoint_subtitle(d)
+                for d in tracked:
+                    k = d.get("endpoint_key") or d.get("device_key", d.get("name", ""))
+                    if dev_key not in ("default", "none") and k not in ("default", "none") and (dev_key in k or k in dev_key):
+                        return self._format_output_endpoint_subtitle(d)
+                if tracked:
+                    return self._format_output_endpoint_subtitle(tracked[0])
+            return "Default Output"
+        return self.mix_info.get("subtitle", "Custom Mix")
+
+    def _resolve_subtitle_tooltip(self) -> str:
+        """Returns the full untruncated target device description for hover tooltips."""
+        if self.mix_info.get("id") in ("personal", "personal_mix"):
+            dev_key = self.mix_info.get("target_device") or config_manager.get("default_output_device", "default")
+            if dev_key == "none":
+                return "None (Virtual Only)"
+            if dev_key == "default":
+                return "Default Output"
+            if self.hardware_mgr:
+                tracked = (
+                    self.hardware_mgr.get_tracked_output_endpoints()
+                    if hasattr(self.hardware_mgr, "get_tracked_output_endpoints")
+                    else self.hardware_mgr.get_tracked_output_devices()
+                )
+                for d in tracked:
+                    k = d.get("endpoint_key") or d.get("device_key", d.get("name", ""))
+                    if k == dev_key:
+                        return d.get("display_name", d.get("name", "Audio Device"))
+                for d in tracked:
+                    k = d.get("endpoint_key") or d.get("device_key", d.get("name", ""))
+                    if dev_key not in ("default", "none") and k not in ("default", "none") and (dev_key in k or k in dev_key):
                         return d.get("display_name", d.get("name", "Audio Device"))
                 if tracked:
                     return tracked[0].get("display_name", tracked[0].get("name", "Default Output"))
-            return "Default Output"
-        return self.mix_info.get("subtitle", "Custom Mix")
+        return self._resolve_subtitle()
 
     def refresh_device_targets(self):
         if self.mix_info.get("id") in ("personal", "personal_mix"):
             self.subtitle_lbl.set_text(self._resolve_subtitle())
+            self.subtitle_lbl.set_tooltip_text(self._resolve_subtitle_tooltip())
         if hasattr(self, "_refresh_header_targets"):
             self._refresh_header_targets()
         self._refresh_default_badge()

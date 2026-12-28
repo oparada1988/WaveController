@@ -23,6 +23,15 @@ fn lin_to_db(lin: f32) -> f32 {
     20.0 * lin.max(1e-9).log10()
 }
 
+#[inline(always)]
+fn flush_denormal(x: f32) -> f32 {
+    if x.abs() < 1e-20 {
+        0.0
+    } else {
+        x
+    }
+}
+
 /// Stereo Direct Form II Transposed Biquad Filter (RBJ Audio EQ Cookbook).
 #[derive(Clone, Default)]
 struct StereoBiquad {
@@ -127,12 +136,21 @@ impl StereoBiquad {
         (yl, yr)
     }
 
+    #[inline(always)]
+    fn flush_denormals(&mut self) {
+        self.zl1 = flush_denormal(self.zl1);
+        self.zl2 = flush_denormal(self.zl2);
+        self.zr1 = flush_denormal(self.zr1);
+        self.zr2 = flush_denormal(self.zr2);
+    }
+
     fn process_in_place(&mut self, left: &mut [f32], right: &mut [f32]) {
         for (l, r) in left.iter_mut().zip(right.iter_mut()) {
             let (yl, yr) = self.tick_stereo(*l, *r);
             *l = yl;
             *r = yr;
         }
+        self.flush_denormals();
     }
 }
 
@@ -141,7 +159,6 @@ impl StereoBiquad {
 // ---------------------------------------------------------------------------
 pub struct HighPassStage {
     sr: f32,
-    freq: f32,
     bq: StereoBiquad,
 }
 
@@ -149,7 +166,6 @@ impl HighPassStage {
     pub fn new(sample_rate: u32, intensity: f32) -> Self {
         let mut s = Self {
             sr: sample_rate.max(8000) as f32,
-            freq: 80.0,
             bq: StereoBiquad::default(),
         };
         s.set_intensity(intensity);
@@ -163,14 +179,14 @@ impl DspStage for HighPassStage {
     }
 
     fn set_intensity(&mut self, intensity: f32) {
-        self.freq = lerp_intensity(intensity, 40.0, 80.0, 120.0);
-        self.bq.set_highpass(self.sr, self.freq, 0.707);
+        let freq = lerp_intensity(intensity, 40.0, 80.0, 120.0);
+        self.bq.set_highpass(self.sr, freq, 0.707);
     }
 
     fn set_param(&mut self, param: &str, value: f32) -> bool {
         if param.eq_ignore_ascii_case("freq") || param.eq_ignore_ascii_case("frequency") {
-            self.freq = value.clamp(20.0, 300.0);
-            self.bq.set_highpass(self.sr, self.freq, 0.707);
+            let freq = value.clamp(20.0, 300.0);
+            self.bq.set_highpass(self.sr, freq, 0.707);
             true
         } else {
             false
@@ -186,10 +202,11 @@ impl DspStage for HighPassStage {
 // 2. Broadcast Noise Gate with Hysteresis & Hold (0 samples latency)
 // ---------------------------------------------------------------------------
 pub struct NoiseGateStage {
-    sr: f32,
-    open_thresh_db: f32,
-    close_thresh_db: f32,
+    open_thresh_lin: f32,
+    close_thresh_lin: f32,
     floor_gain: f32,
+    env_atk: f32,
+    env_rel: f32,
     attack_coeff: f32,
     release_coeff: f32,
     hold_samples: u32,
@@ -202,18 +219,20 @@ pub struct NoiseGateStage {
 impl NoiseGateStage {
     pub fn new(sample_rate: u32, intensity: f32) -> Self {
         let sr = sample_rate.max(8000) as f32;
+        let floor_gain = db_to_lin(-70.0);
         let mut s = Self {
-            sr,
-            open_thresh_db: -45.0,
-            close_thresh_db: -49.0,
-            floor_gain: db_to_lin(-70.0),
+            open_thresh_lin: db_to_lin(-45.0),
+            close_thresh_lin: db_to_lin(-49.0),
+            floor_gain,
+            env_atk: (-1.0 / (0.002 * sr)).exp(),
+            env_rel: (-1.0 / (0.040 * sr)).exp(),
             attack_coeff: (-1.0 / (0.008 * sr)).exp(),
             release_coeff: (-1.0 / (0.120 * sr)).exp(),
             hold_samples: (0.090 * sr) as u32,
             hold_counter: 0,
             is_open: false,
             env: 0.0,
-            gain: 0.0,
+            gain: floor_gain,
         };
         s.set_intensity(intensity);
         s
@@ -222,8 +241,8 @@ impl NoiseGateStage {
 
 impl DspStage for NoiseGateStage {
     fn process(&mut self, left: &mut [f32], right: &mut [f32]) {
-        let env_atk = (-1.0 / (0.002 * self.sr)).exp();
-        let env_rel = (-1.0 / (0.040 * self.sr)).exp();
+        let env_atk = self.env_atk;
+        let env_rel = self.env_rel;
 
         for (l, r) in left.iter_mut().zip(right.iter_mut()) {
             let level = l.abs().max(r.abs());
@@ -232,13 +251,12 @@ impl DspStage for NoiseGateStage {
             } else {
                 self.env = env_rel * self.env + (1.0 - env_rel) * level;
             }
-            let db = lin_to_db(self.env);
 
-            if db >= self.open_thresh_db {
+            if self.env >= self.open_thresh_lin {
                 self.is_open = true;
                 self.hold_counter = self.hold_samples;
             } else if self.is_open {
-                if db >= self.close_thresh_db {
+                if self.env >= self.close_thresh_lin {
                     self.hold_counter = self.hold_samples;
                 } else if self.hold_counter > 0 {
                     self.hold_counter -= 1;
@@ -258,17 +276,20 @@ impl DspStage for NoiseGateStage {
             *l *= self.gain;
             *r *= self.gain;
         }
+        self.env = flush_denormal(self.env);
     }
 
     fn set_intensity(&mut self, intensity: f32) {
-        self.open_thresh_db = lerp_intensity(intensity, -55.0, -45.0, -30.0);
-        self.close_thresh_db = self.open_thresh_db - 4.0;
+        let open_db = lerp_intensity(intensity, -55.0, -45.0, -30.0);
+        self.open_thresh_lin = db_to_lin(open_db);
+        self.close_thresh_lin = db_to_lin(open_db - 4.0);
     }
 
     fn set_param(&mut self, param: &str, value: f32) -> bool {
         if param.to_ascii_lowercase().contains("threshold") {
-            self.open_thresh_db = value.clamp(-80.0, -5.0);
-            self.close_thresh_db = self.open_thresh_db - 4.0;
+            let open_db = value.clamp(-80.0, -5.0);
+            self.open_thresh_lin = db_to_lin(open_db);
+            self.close_thresh_lin = db_to_lin(open_db - 4.0);
             true
         } else {
             false
@@ -277,7 +298,7 @@ impl DspStage for NoiseGateStage {
 
     fn reset(&mut self) {
         self.env = 0.0;
-        self.gain = 1.0;
+        self.gain = self.floor_gain;
         self.hold_counter = 0;
         self.is_open = false;
     }
@@ -321,9 +342,17 @@ impl EqualizerStage {
 
 impl DspStage for EqualizerStage {
     fn process(&mut self, left: &mut [f32], right: &mut [f32]) {
-        self.bass.process_in_place(left, right);
-        self.presence.process_in_place(left, right);
-        self.air.process_in_place(left, right);
+        // Single fused pass over stereo buffers (3x fewer L1 cache reads/writes)
+        for (l, r) in left.iter_mut().zip(right.iter_mut()) {
+            let (l1, r1) = self.bass.tick_stereo(*l, *r);
+            let (l2, r2) = self.presence.tick_stereo(l1, r1);
+            let (l3, r3) = self.air.tick_stereo(l2, r2);
+            *l = l3;
+            *r = r3;
+        }
+        self.bass.flush_denormals();
+        self.presence.flush_denormals();
+        self.air.flush_denormals();
     }
 
     fn set_intensity(&mut self, intensity: f32) {
@@ -360,10 +389,10 @@ impl DspStage for EqualizerStage {
 // 4. Broadcast Soft-Knee Vocal Compressor (0 samples latency)
 // ---------------------------------------------------------------------------
 pub struct CompressorStage {
-    sr: f32,
     threshold_db: f32,
-    ratio: f32,
-    knee_db: f32,
+    slope: f32,
+    half_knee: f32,
+    inv_two_knee: f32,
     makeup_lin: f32,
     attack_coeff: f32,
     release_coeff: f32,
@@ -373,11 +402,12 @@ pub struct CompressorStage {
 impl CompressorStage {
     pub fn new(sample_rate: u32, intensity: f32) -> Self {
         let sr = sample_rate.max(8000) as f32;
+        let knee_db = 6.0_f32;
         let mut s = Self {
-            sr,
             threshold_db: -18.0,
-            ratio: 3.5,
-            knee_db: 6.0,
+            slope: 1.0 - (1.0 / 3.5),
+            half_knee: knee_db * 0.5,
+            inv_two_knee: 1.0 / (2.0 * knee_db),
             makeup_lin: db_to_lin(2.5),
             attack_coeff: (-1.0 / (0.015 * sr)).exp(),
             release_coeff: (-1.0 / (0.120 * sr)).exp(),
@@ -387,17 +417,16 @@ impl CompressorStage {
         s
     }
 
+    #[inline(always)]
     fn compute_gain_reduction_db(&self, in_db: f32) -> f32 {
-        let half_knee = self.knee_db * 0.5;
         let over = in_db - self.threshold_db;
-        let slope = 1.0 - (1.0 / self.ratio.max(1.0));
-        if over <= -half_knee {
+        if over <= -self.half_knee {
             0.0
-        } else if over >= half_knee {
-            over * slope
+        } else if over >= self.half_knee {
+            over * self.slope
         } else {
-            let x = over + half_knee;
-            (x * x) / (2.0 * self.knee_db) * slope
+            let x = over + self.half_knee;
+            (x * x) * self.inv_two_knee * self.slope
         }
     }
 }
@@ -413,7 +442,11 @@ impl DspStage for CompressorStage {
                 self.env_db = self.release_coeff * self.env_db + (1.0 - self.release_coeff) * in_db;
             }
             let gr_db = self.compute_gain_reduction_db(self.env_db);
-            let gain = db_to_lin(-gr_db) * self.makeup_lin;
+            let gain = if gr_db > 0.0 {
+                db_to_lin(-gr_db) * self.makeup_lin
+            } else {
+                self.makeup_lin
+            };
             *l *= gain;
             *r *= gain;
         }
@@ -421,7 +454,8 @@ impl DspStage for CompressorStage {
 
     fn set_intensity(&mut self, intensity: f32) {
         self.threshold_db = lerp_intensity(intensity, -24.0, -18.0, -10.0);
-        self.ratio = lerp_intensity(intensity, 2.0, 3.5, 6.0);
+        let ratio = lerp_intensity(intensity, 2.0, 3.5, 6.0);
+        self.slope = 1.0 - (1.0 / ratio.max(1.0));
         let makeup_db = lerp_intensity(intensity, 1.0, 2.5, 4.5);
         self.makeup_lin = db_to_lin(makeup_db);
     }
@@ -432,13 +466,13 @@ impl DspStage for CompressorStage {
             self.threshold_db = value.clamp(-48.0, 0.0);
             true
         } else if p.contains("ratio") {
-            self.ratio = value.clamp(1.0, 20.0);
+            let ratio = value.clamp(1.0, 20.0);
+            self.slope = 1.0 - (1.0 / ratio);
             true
         } else if p.contains("makeup") {
             self.makeup_lin = db_to_lin(value.clamp(-6.0, 18.0));
             true
         } else {
-            let _ = self.sr;
             false
         }
     }
@@ -501,6 +535,7 @@ impl DspStage for DeEsserStage {
                 *r -= sib_r * scale;
             }
         }
+        self.detector.flush_denormals();
     }
 
     fn set_intensity(&mut self, intensity: f32) {

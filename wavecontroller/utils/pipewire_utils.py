@@ -10,7 +10,9 @@ whenever the native daemon is offline or disabled.
 from __future__ import annotations
 
 import json
+import os
 import re
+import socket
 import subprocess
 import threading
 import time
@@ -64,6 +66,28 @@ def safe_pw_dump(timeout: float = 3.0, force_refresh: bool = False) -> List[Dict
     to executing `pw-dump` with multi-document JSON recovery if offline.
     """
     global _pw_dump_cache, _pw_dump_cache_ts
+    emu_sock = os.environ.get("WAVECONTROLLER_EMU_SOCK", "").strip()
+    if emu_sock and os.environ.get("WAVECONTROLLER_EMU_SANDBOX") == "1":
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                s.settimeout(timeout)
+                s.connect(emu_sock)
+                s.sendall(b'{"cmd":"get_pw_dump"}\n')
+                buf = b""
+                while b"\n" not in buf:
+                    chunk = s.recv(65536)
+                    if not chunk:
+                        break
+                    buf += chunk
+                if buf.strip():
+                    resp = json.loads(buf.decode("utf-8").splitlines()[0])
+                    objs = resp.get("objects")
+                    if isinstance(objs, list):
+                        _sanitize_pw_dump(objs)
+                        return objs
+        except Exception:
+            return []
+
     now = time.monotonic()
     if not force_refresh:
         with _pw_dump_lock:
@@ -550,15 +574,12 @@ def pw_get_metadata(
             subj_int = int(subject)
         except (TypeError, ValueError):
             return None
-        val = ctrl.get_metadata(
+        return ctrl.get_metadata(
             metadata_name=metadata_name,
             subject=subj_int,
             key=key,
             timeout=timeout,
         )
-        if val is not None:
-            return val
-        return None
 
     try:
         out = subprocess.check_output(

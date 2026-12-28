@@ -105,18 +105,18 @@ class PluginScanner:
             log.warning(f"Failed to load plugin manifest: {e}")
             self._manifest = {}
 
-    def _save_manifest(self):
+    def _save_manifest(self, merge_existing: bool = True):
         try:
             os.makedirs(os.path.dirname(self.MANIFEST_FILE), exist_ok=True)
-            existing = {}
-            if os.path.exists(self.MANIFEST_FILE):
+            if merge_existing and os.path.exists(self.MANIFEST_FILE):
                 try:
                     with open(self.MANIFEST_FILE, "r", encoding="utf-8") as f:
                         existing = json.load(f)
                 except Exception:
                     existing = {}
-            existing.update(self._manifest)
-            self._manifest = existing
+                if isinstance(existing, dict):
+                    existing.update(self._manifest)
+                    self._manifest = existing
             tmp = f"{self.MANIFEST_FILE}.tmp"
             with open(tmp, "w", encoding="utf-8") as f:
                 json.dump(self._manifest, f, indent=2)
@@ -399,7 +399,7 @@ class PluginScanner:
 
         with self._lock:
             self._manifest.pop(install_path, None)
-            self._save_manifest()
+            self._save_manifest(merge_existing=False)
 
         return True, f"Removed '{plugin.name}'."
 
@@ -455,33 +455,41 @@ class PluginScanner:
         for p in self._get_builtin_plugins():
             discovered[p.id] = p
 
+        def _unique_dirs(paths: List[str]) -> List[str]:
+            seen_real: set = set()
+            unique: List[str] = []
+            for p in paths:
+                if not os.path.isdir(p):
+                    continue
+                real = os.path.realpath(p)
+                if real not in seen_real:
+                    seen_real.add(real)
+                    unique.append(p)
+            return unique
+
         # 2. Scan VST3
-        for path in self.DEFAULT_VST3_PATHS + effective_vst3_custom:
-            if os.path.isdir(path):
-                vst_plugins = self._scan_vst3_directory(path)
-                for p in vst_plugins:
-                    discovered[p.id] = p
+        for path in _unique_dirs(self.DEFAULT_VST3_PATHS + effective_vst3_custom):
+            vst_plugins = self._scan_vst3_directory(path)
+            for p in vst_plugins:
+                discovered[p.id] = p
 
         # 3. Scan LV2
-        for path in self.DEFAULT_LV2_PATHS + effective_lv2_custom:
-            if os.path.isdir(path):
-                lv2_plugins = self._scan_lv2_directory(path)
-                for p in lv2_plugins:
-                    discovered[p.id] = p
+        for path in _unique_dirs(self.DEFAULT_LV2_PATHS + effective_lv2_custom):
+            lv2_plugins = self._scan_lv2_directory(path)
+            for p in lv2_plugins:
+                discovered[p.id] = p
 
         # 4. Scan LADSPA
-        for path in self.DEFAULT_LADSPA_PATHS:
-            if os.path.isdir(path):
-                ladspa_plugins = self._scan_ladspa_directory(path)
-                for p in ladspa_plugins:
-                    discovered[p.id] = p
+        for path in _unique_dirs(self.DEFAULT_LADSPA_PATHS):
+            ladspa_plugins = self._scan_ladspa_directory(path)
+            for p in ladspa_plugins:
+                discovered[p.id] = p
 
         # 5. Scan CLAP
-        for path in self.DEFAULT_CLAP_PATHS:
-            if os.path.isdir(path):
-                clap_plugins = self._scan_clap_directory(path)
-                for p in clap_plugins:
-                    discovered[p.id] = p
+        for path in _unique_dirs(self.DEFAULT_CLAP_PATHS):
+            clap_plugins = self._scan_clap_directory(path)
+            for p in clap_plugins:
+                discovered[p.id] = p
 
         self._disambiguate_lv2_names(discovered)
 
@@ -1007,6 +1015,7 @@ class PluginScanner:
                         plugin_entries[subj_uri]["see_also"].append(rel)
 
             ttl_file_cache: Dict[str, str] = {}
+            ttl_index_cache: Dict[str, Dict[str, str]] = {}
 
             def _read_bundle_ttl(rel_file: str) -> str:
                 if rel_file in ttl_file_cache:
@@ -1022,14 +1031,30 @@ class PluginScanner:
                 ttl_file_cache[rel_file] = data
                 return data
 
+            def _get_ttl_subject_index(rel_file: str, raw_ttl: str) -> Dict[str, str]:
+                if rel_file in ttl_index_cache:
+                    return ttl_index_cache[rel_file]
+                stmts = self._split_ttl_statements(raw_ttl)
+                pfx = self._parse_ttl_prefixes(stmts)
+                grouped: Dict[str, List[str]] = {}
+                for st in stmts:
+                    subj = self._resolve_ttl_subject(st, pfx)
+                    if subj:
+                        grouped.setdefault(subj, []).append(st)
+                idx_map = {k: "\n".join(v) for k, v in grouped.items()}
+                ttl_index_cache[rel_file] = idx_map
+                return idx_map
+
             def _build_plugin_from_ttl(uri: str, bin_name: str, see_also_files: List[str], manifest_stmt: str) -> AudioPlugin:
                 plugin_ttl_chunks: List[str] = []
                 for rel_file in see_also_files:
                     raw_ttl = _read_bundle_ttl(rel_file)
                     if raw_ttl:
-                        plugin_ttl_chunks.append(
-                            self._extract_plugin_ttl_section(raw_ttl, uri) if uri else raw_ttl
-                        )
+                        if uri:
+                            subj_idx = _get_ttl_subject_index(rel_file, raw_ttl)
+                            plugin_ttl_chunks.append(subj_idx.get(uri, raw_ttl))
+                        else:
+                            plugin_ttl_chunks.append(raw_ttl)
                 plugin_ttl = "\n".join(plugin_ttl_chunks)
                 search_ttl = f"{plugin_ttl}\n{manifest_stmt}" if plugin_ttl else manifest_stmt
 
@@ -1337,14 +1362,18 @@ class PluginScanner:
     def _save_cache(self):
         try:
             os.makedirs(os.path.dirname(self.CACHE_FILE), exist_ok=True)
+            with self._lock:
+                plugins_dict = {pid: p.to_dict() for pid, p in self._plugins.items()}
             data = {
                 "version": 1,
-                "count": len(self._plugins),
-                "plugins": {pid: p.to_dict() for pid, p in self._plugins.items()}
+                "count": len(plugins_dict),
+                "plugins": plugins_dict,
             }
-            with open(self.CACHE_FILE, "w", encoding="utf-8") as f:
+            tmp = f"{self.CACHE_FILE}.tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
                 json.dump(data, f, indent=2)
-            log.debug(f"Saved {len(self._plugins)} plugins to cache.")
+            os.replace(tmp, self.CACHE_FILE)
+            log.debug(f"Saved {len(plugins_dict)} plugins to cache.")
         except Exception as e:
             log.warning(f"Failed to write plugins cache: {e}")
 

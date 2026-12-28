@@ -62,18 +62,9 @@ window.theme-midnight .matrix-cell-empty {
     border: 1px dashed rgba(255, 255, 255, 0.12);
 }
 
-window.theme-midnight .wave-create-channel-box {
-    background-color: rgba(22, 22, 26, 0.5);
-    border: 1px dashed rgba(255, 255, 255, 0.14);
-}
-
 .wave-sidebar {
     background-color: alpha(@card_bg_color, 0.45);
     border-right: 1px solid @borders;
-}
-
-.wave-sidebar-header {
-    padding: 16px 14px;
 }
 
 .wave-sidebar-title {
@@ -140,11 +131,6 @@ window.theme-midnight .wave-sidebar-resize-handle.dragging {
     background-color: rgba(145, 70, 255, 0.50);
 }
 
-.wave-content-header {
-    padding: 14px 20px;
-    border-bottom: 1px solid @borders;
-}
-
 .wave-main-title {
     font-size: 20px;
     font-weight: 800;
@@ -189,13 +175,6 @@ window.theme-midnight .wave-sidebar-resize-handle.dragging {
     font-size: 11px;
     font-weight: 700;
     color: @window_fg_color;
-}
-
-.mix-header-indicator-active {
-    background-color: @accent_bg_color;
-    min-height: 3px;
-    border-radius: 2px;
-    margin-top: 6px;
 }
 
 /* Channel Row Cards (Left Column) */
@@ -385,36 +364,12 @@ window.theme-midnight .matrix-cell-card.matrix-cell-placeholder {
     color: @error_color;
 }
 
-/* Custom Level Slider with Integrated VU Meter Track */
-.wave-slider scale {
-    padding: 0;
-    margin: 0;
-}
-
+/* Custom Level Slider / Vocal Input Signal Bar Track */
 .wave-slider trough {
     background-color: alpha(@window_fg_color, 0.08);
     border: 1px solid @borders;
     border-radius: 4px;
     min-height: 8px;
-}
-
-.wave-slider highlight {
-    background-color: @accent_bg_color;
-    border-radius: 4px;
-}
-
-.wave-slider slider {
-    background-color: @accent_bg_color;
-    border: 2px solid #ffffff;
-    border-radius: 50%;
-    min-width: 14px;
-    min-height: 14px;
-    margin: -3px;
-    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.35);
-}
-
-.wave-slider slider:hover {
-    background-color: alpha(@accent_bg_color, 0.85);
 }
 
 /* Buttons */
@@ -846,14 +801,6 @@ window.oobe-window decoration {
     border: 1px solid alpha(@window_fg_color, 0.08);
 }
 
-.oobe-pref-group row dropdown {
-    min-width: 250px;
-}
-
-.oobe-pref-group row dropdown button {
-    min-width: 250px;
-}
-
 .oobe-icon-white {
     color: #ffffff;
 }
@@ -934,13 +881,6 @@ window.theme-midnight .group-drawer-container {
 window.theme-midnight .graph-toolbar {
     background-color: #1a1b20;
     border-color: rgba(255, 255, 255, 0.07);
-}
-
-.graph-toolbar .title-label {
-    font-weight: 800;
-    font-size: 15px;
-    color: #e8e8ec;
-    margin-right: 8px;
 }
 
 .graph-toolbar .zoom-label {

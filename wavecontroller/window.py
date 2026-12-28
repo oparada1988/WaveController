@@ -1,4 +1,5 @@
 import os
+import time
 import gi
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
@@ -73,7 +74,10 @@ class WaveMainWindow(Adw.ApplicationWindow):
         self.connect("notify::default-width", self._on_window_size_changed)
         self.connect("notify::default-height", self._on_window_size_changed)
         self.connect("notify::maximized", self._on_window_size_changed)
-        self.connect("notify::visible", self._on_window_size_changed)
+        self.connect("notify::visible", self._on_window_visibility_changed)
+        self._last_auto_update_check_ts = 0.0
+        self._auto_update_cooldown_s = 60.0
+        self._restoring_from_compact = False
 
         # Load Custom CSS
         css_path = os.path.join(os.path.dirname(__file__), "utils", "style.css")
@@ -100,7 +104,6 @@ class WaveMainWindow(Adw.ApplicationWindow):
 
         # Main Split Box (Sidebar + Resize Handle + Content View)
         main_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
-        self._main_box = main_box
         
         # 1. Left Compact Resizable Sidebar
         sidebar = self._build_sidebar()
@@ -109,7 +112,6 @@ class WaveMainWindow(Adw.ApplicationWindow):
 
         # Interactive Resize Sash (68px min collapsed <-> 295px max expanded)
         resize_handle = self._build_sidebar_resize_handle(main_box, sidebar)
-        self._sidebar_resize_handle = resize_handle
         main_box.append(resize_handle)
 
         sidebar_toggle = Gtk.Button.new_from_icon_name("sidebar-show-symbolic")
@@ -234,9 +236,6 @@ class WaveMainWindow(Adw.ApplicationWindow):
         # Check for untracked connected devices (such as Wave XLR) on launch
         GLib.timeout_add(800, self._check_initial_untracked_devices)
 
-        # Silent startup update check (non-blocking, matches Ballista updater UX)
-        GLib.timeout_add(1600, self._check_for_updates_on_startup)
-
         # Register desktop keyboard accelerators
         self._setup_keyboard_shortcuts()
 
@@ -325,6 +324,27 @@ class WaveMainWindow(Adw.ApplicationWindow):
         # Debounced: avoids a disk write on every pixel during a live resize drag
         self.save_window_state()
 
+    def _on_window_visibility_changed(self, *args):
+        self.save_window_state()
+        if not self.get_visible():
+            return
+        if self._restoring_from_compact:
+            self._restoring_from_compact = False
+            return
+        # Mirrors Ballista: re-check for updates on tray restore / first show after --daemon
+        # with a 60s cooldown and zero background polling while hidden in tray.
+        fake_override = bool(os.environ.get("WAVECONTROLLER_FAKE_VERSION", "").strip())
+        if not fake_override:
+            if not config_manager.get("first_run_completed", False):
+                return
+            if not config_manager.get("auto_update_check", True):
+                return
+            now = time.monotonic()
+            if self._last_auto_update_check_ts > 0.0 and (now - self._last_auto_update_check_ts) < self._auto_update_cooldown_s:
+                return
+        self._last_auto_update_check_ts = time.monotonic()
+        GLib.timeout_add(600, self._check_for_updates_on_startup)
+
     def _on_close_request(self, win):
         # Immediate: ensures the final geometry isn't lost if the app quits before the debounce timer fires
         self.save_window_state(immediate=True)
@@ -336,10 +356,28 @@ class WaveMainWindow(Adw.ApplicationWindow):
         if close_to_tray:
             self.set_visible(False)
             return True  # Prevents default destruction and keeps daemon running
+        self._cleanup_on_destroy()
         if self.compact_window:
             self.compact_window.destroy()
             self.compact_window = None
         return False
+
+    def _cleanup_on_destroy(self):
+        """Detaches engine listeners, child view timers, and shortcuts dialog on permanent window destroy."""
+        if getattr(self, "_profile_listener_cb", None) and self.profile_mgr and hasattr(self.profile_mgr, "remove_listener"):
+            self.profile_mgr.remove_listener(self._profile_listener_cb)
+            self._profile_listener_cb = None
+        if getattr(self, "_ducking_listener_cb", None) and self.ducking_engine and hasattr(self.ducking_engine, "remove_listener"):
+            self.ducking_engine.remove_listener(self._ducking_listener_cb)
+            self._ducking_listener_cb = None
+        if hasattr(self, "_teardown_device_views"):
+            self._teardown_device_views()
+        if hasattr(self, "mixer_view") and hasattr(self.mixer_view, "cleanup"):
+            self.mixer_view.cleanup()
+        if hasattr(self, "effects_view") and hasattr(self.effects_view, "cleanup"):
+            self.effects_view.cleanup()
+        if hasattr(self, "_shortcuts_mgr") and hasattr(self._shortcuts_mgr, "destroy"):
+            self._shortcuts_mgr.destroy()
 
     def _style_sidebar_label(self, lbl: Gtk.Label):
         """Configures a sidebar label to ellipsize cleanly without blocking sidebar shrink."""
@@ -681,9 +719,24 @@ class WaveMainWindow(Adw.ApplicationWindow):
             view_name = f"device_{key}"
             tracked_view_names.add(view_name)
 
-            # In-place view reuse: update existing view without tearing it down from stack
-            if view_name in self.device_views:
-                view = self.device_views[view_name]
+            # In-place view reuse: update existing view unless capability/profile topology changed
+            # (e.g. Bluetooth A2DP output <-> HFP duplex, or Profile Off <-> active)
+            existing_view = self.device_views.get(view_name)
+            new_type = dev.get("type", "duplex")
+            new_prof_off = bool(dev.get("profile_off", False)) or new_type == "inactive"
+            if existing_view is not None and (
+                getattr(existing_view, "device_type", None) != new_type
+                or getattr(existing_view, "is_profile_off", False) != new_prof_off
+            ):
+                if self.stack.get_child_by_name(view_name):
+                    self.stack.remove(existing_view)
+                if hasattr(existing_view, "cleanup"):
+                    existing_view.cleanup()
+                self.device_views.pop(view_name, None)
+                existing_view = None
+
+            if existing_view is not None:
+                view = existing_view
                 if hasattr(view, "update_device_info"):
                     view.update_device_info(dev)
             else:
@@ -694,7 +747,7 @@ class WaveMainWindow(Adw.ApplicationWindow):
                     pipewire_mgr=self.pipewire_mgr,
                     on_device_renamed=self._refresh_sidebar_device_names,
                     on_device_removed=self._on_device_removed,
-                    on_make_default=self._on_make_device_default
+                    on_make_default=self._on_make_device_default,
                 )
                 self.device_views[view_name] = view
                 self.stack.add_named(view, view_name)
@@ -725,8 +778,11 @@ class WaveMainWindow(Adw.ApplicationWindow):
             row_box.append(lbl)
 
             dtype = dev.get("type", "duplex")
-            if not is_connected:
+            is_prof_off = bool(dev.get("profile_off", False)) or dtype == "inactive"
+            if not is_connected and not is_prof_off:
                 badge_text = "Offline"
+            elif is_prof_off:
+                badge_text = "Profile Off"
             elif dtype == "input":
                 badge_text = "Input"
             elif dtype == "output":
@@ -740,7 +796,7 @@ class WaveMainWindow(Adw.ApplicationWindow):
             show_badges = (not self._sidebar_icon_only) and (self._sidebar_current_width >= self.SIDEBAR_BADGE_HIDE_WIDTH)
             badge_lbl.set_visible(show_badges)
             
-            if not is_connected:
+            if (not is_connected) or is_prof_off:
                 badge_lbl.add_css_class("offline")
             elif dtype == "duplex":
                 badge_lbl.add_css_class("duplex")
@@ -796,6 +852,7 @@ class WaveMainWindow(Adw.ApplicationWindow):
         pop.set_autohide(True)
         pop.set_cascade_popdown(True)
         pop.add_css_class("wave-popover")
+        pop.connect("closed", lambda p: p.unparent())
 
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
         box.set_margin_top(6)
@@ -1004,13 +1061,10 @@ class WaveMainWindow(Adw.ApplicationWindow):
         elif name == "settings":
             self.settings_btn.add_css_class("selected")
 
-        # 2. View activation & dynamic refresh hooks
-        if name == "audio_flow":
-            if hasattr(self, "audio_flow_view") and hasattr(self.audio_flow_view, "refresh"):
-                self.audio_flow_view.refresh()
-        elif name == "mixes":
-            if hasattr(self, "mixer_view") and hasattr(self.mixer_view, "_rebuild_grid"):
-                self.mixer_view._rebuild_grid()
+        # 2. View activation & dynamic refresh hooks (avoid double refresh on audio_flow map & needless grid rebuild)
+        if name == "mixes":
+            if hasattr(self, "mixer_view") and hasattr(self.mixer_view, "refresh_all_faders"):
+                self.mixer_view.refresh_all_faders()
         elif name == "settings":
             if hasattr(self, "settings_view") and hasattr(self.settings_view, "refresh_device_list"):
                 self.settings_view.refresh_device_list()
@@ -1019,6 +1073,10 @@ class WaveMainWindow(Adw.ApplicationWindow):
         elif name == "effects":
             if hasattr(self, "effects_view") and hasattr(self.effects_view, "refresh_ducking_channels"):
                 self.effects_view.refresh_ducking_channels()
+        elif name.startswith("device_") and name in self.device_views:
+            dev_view = self.device_views[name]
+            if hasattr(dev_view, "refresh_live_state"):
+                dev_view.refresh_live_state()
 
     # --- Named Profiles & Audio Ducking Header Integration ---
     def _get_profile_button_label(self) -> str:
@@ -1184,7 +1242,7 @@ class WaveMainWindow(Adw.ApplicationWindow):
             self.mixer_view.refresh_all_faders()
         if hasattr(self, "effects_view") and hasattr(self.effects_view, "refresh_from_config"):
             self.effects_view.refresh_from_config()
-        if hasattr(self, "audio_flow_view") and hasattr(self.audio_flow_view, "refresh"):
+        if hasattr(self, "audio_flow_view") and self.audio_flow_view.get_mapped() and hasattr(self.audio_flow_view, "refresh"):
             self.audio_flow_view.refresh()
         if hasattr(self, "settings_view"):
             if hasattr(self.settings_view, "refresh_mix_defaults"):
@@ -1235,11 +1293,15 @@ class WaveMainWindow(Adw.ApplicationWindow):
             self.compact_window.sync_all_faders()
 
     def _on_mix_list_changed(self):
+        if hasattr(self, "mixer_view") and self.mixer_view:
+            for mh in list(getattr(self.mixer_view, "mix_headers", {}).values()):
+                if hasattr(mh, "refresh_device_targets"):
+                    mh.refresh_device_targets()
         if hasattr(self, "settings_view") and hasattr(self.settings_view, "refresh_mix_defaults"):
             self.settings_view.refresh_mix_defaults()
         if hasattr(self, "effects_view") and hasattr(self.effects_view, "refresh_ducking_channels"):
             self.effects_view.refresh_ducking_channels()
-        if hasattr(self, "audio_flow_view") and hasattr(self.audio_flow_view, "refresh"):
+        if hasattr(self, "audio_flow_view") and self.audio_flow_view.get_mapped() and hasattr(self.audio_flow_view, "refresh"):
             self.audio_flow_view.refresh()
         if self.compact_window and self.compact_window.get_visible():
             self.compact_window.refresh()
@@ -1262,6 +1324,7 @@ class WaveMainWindow(Adw.ApplicationWindow):
 
     def _restore_from_compact(self, target_view: str = None):
         log.info("[WaveController.Window] Restoring to Full Mode")
+        self._restoring_from_compact = True
         if self.compact_window:
             self.compact_window.set_visible(False)
         self.set_visible(True)
@@ -1344,6 +1407,7 @@ class WaveMainWindow(Adw.ApplicationWindow):
                 return False
             if not config_manager.get("auto_update_check", True):
                 return False
+        self._last_auto_update_check_ts = time.monotonic()
         check_for_update_on_startup(self)
         return False
 

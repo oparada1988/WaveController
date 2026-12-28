@@ -4,6 +4,28 @@ All notable changes to WaveController are documented in this file.
 
 ## [Unreleased]
 
+## [0.1.1.5] - 2026-12-27
+
+### Added
+- **Full Elgato Wave & Corsair Hardware Lineup + Standalone Emulator (`elgato_wave.py`, `device_settings.py`, `assets/icons/`, `data/99-elgato-wave.rules`, `tools/elgato_emulator/`)**:
+  - Added full hardware profiles, official hero artwork, monochrome symbolic sidebar icons, and udev rules for **Elgato Wave XLR Pro** (multi-input bus selector, compact 2-line input card, per-input 48V phantom power, and per-input onboard Wave FX management), **Wave:3 MK.2**, **Wave:1**, **Wave Neo**, **Wave Go**, and **Corsair Voxara**.
+  - Built a standalone **Elgato Wave Hardware Emulator** (`tools/elgato_emulator/`) with real-world device specs and sandbox mode (`--emu-sandbox`) for testing every Elgato hardware model end-to-end without physical hardware.
+- **Native PipeWire Card Profile Switching & Universal Audio Devices (`native/pw-control/src/pod.rs`, `usb_hardware.py`, `device_settings.py`, `mixer_matrix.py`)**:
+  - Added native `Profile` and `EnumProfile` SPA POD decoding in `wavecontroller-pw-control` so all PipeWire devices (Elgato, Fifine/generic USB mics, Bluetooth headsets) display and switch their exact active PipeWire profile matching `pavucontrol`.
+  - Added bidirectional **Bluetooth A2DP / HFP** switching, Bluetooth headset sink routing, and universal **Vocal Input Signal** metering across all USB and Bluetooth audio devices.
+  - Streamlined output routing by moving target device selection cleanly into **Create Mix → Target** (using `get_tracked_output_endpoints()` with dynamic hover tooltips) and removing the redundant *Routed Output Mixes* section from Device Settings.
+- **Ballista-Parity Multi-Arch Self-Updater (`updater.py`, `updater_dialog.py`, `updater.sh`, `install.sh`, `.github/workflows/build-zip.yml`)**:
+  - Upgraded the `dist` updater pipeline to build pre-built `x86_64` and `aarch64` native sidecar bundles + atomic `system-files.sha256` manifests alongside `source.zip` and `version`.
+  - Added Pre-Built-First sidecar installation with `LC_ALL=C ldd -r` ABI compatibility validation and selective Cargo source fallback, immutable-OS safety checks, tray-restore 60s-cooldown update checks with session dismissal, `--fake-version` CLI testing flag, and standalone `updater.sh` parity.
+
+### Fixed & Optimized
+- **Full 4-Domain Code Audit & Performance Pass**:
+  - **Audio Engine & IPC (`ipc_server.py`, `pipewire_manager.py`, `peak_monitor.py`, `capture_driver.py`, `config_manager.py`, `ducking_engine.py`)**: Eliminated 30–120 synchronous USB HID transfers/sec on 30 FPS IPC polls (`use_cached=True`), added zero-cost silence short-circuit + optional `numpy` PCM fast path, cut PipeWire discovery queries 3× and `wpctl` volume forks 2×, fixed `pkill -f` prefix collisions and `DEFAULT_CONFIG` shallow-copy mutation, removed dead `app_tracker.py` and `WaveController_Fallback_Sink` remnants, and eliminated `BrokenPipeError` IPC log spam.
+  - **Hardware, Plugins & Utils (`elgato_wave.py`, `usb_hardware.py`, `scanner.py`, `fx_chain.py`, `native_dsp_client.py`, `logger.py`, `game_artwork.py`)**: Fixed Wave XLR Pro Input 2 `set_clipguard()` clobbering `MK2_GAIN_LOCK_MASK`, added adaptive USB polling (40 Hz active / 12.5 Hz idle) and raw-bytes EQ cache, fixed `remove_installed_plugin()` resurrecting uninstalled plugins on reload, cached LV2 TTL indices & `dsp-host` lookups, capped crash-respawn loops, and fixed Python 3.10/3.11 f-string compatibility.
+  - **GTK4 UI & CSS (`settings_view.py`, `device_settings.py`, `mixer_matrix.py`, `audio_flow_view.py`, `effects_view.py`, `window.py`, `compact_mixer.py`, `mix_header.py`, `led_color_picker.py`, `style.css`)**: Fixed 5 infinite `GLib.timeout_add` leaks, switched all live tickers to `map`/`unmap` lifecycle (near-zero wakeups while hidden in tray), cached Cairo grid patterns & gradients, escaped Pango markup `&` in plugin subtitles, fixed duplicate startup update checks, and removed dead CSS rules.
+  - **Native Rust Sidecars (`native/dsp-host`, `native/pw-control`)**: Fixed VST3 `Drop` use-after-free, CLAP null-deref UB + main-thread latency caching, SPA `ProcessLatency` 8-byte alignment, and re-entrant link proxy self-drop; eliminated RT audio-thread allocations/locks (stage drops outside lock, pooled VST3 param queues, fused 3-band EQ, linear NoiseGate thresholds, biquad denormal flushing); compiled both binaries with `lto = "fat"` (+ `panic = "abort"` on `pw-control`), shrinking `wavecontroller-pw-control` by 21% and `wavecontroller-dsp-host` by 9%.
+  - **CI Packaging (`build-packages.yml`, `build-zip.yml`, `discord_release_announce.yml`)**: Updated x86_64 CI runners from `ubuntu-22.04` to `ubuntu-24.04` so `libpipewire-0.3-dev` (>= 1.0.5) compiles `libspa 0.10.1` cleanly and publishes `.deb`, `.rpm`, prebuilt sidecars, and Discord release announcements reliably.
+
 ## [0.1.1.4] - 2026-12-21
 
 ### Added

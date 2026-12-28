@@ -3,7 +3,7 @@ gi.require_version("Gtk", "4.0")
 from gi.repository import Gtk, GLib, Pango
 
 from ..engine.config_manager import config_manager
-from ..engine.plugins import plugin_scanner, fx_manager, PluginFormat
+from ..engine.plugins import plugin_scanner, fx_manager
 from ..utils.logger import get_logger
 from .wave_fx_eq_dialog import WaveFxEqDialog
 
@@ -30,7 +30,7 @@ class FXSidebar(Gtk.Box):
         self.on_closed = on_closed
         self.on_fx_changed = on_fx_changed
         self.channel_info = None
-        self._eq_dialog = None
+        self._eq_dialogs = {}
         self.add_css_class("fx-sidebar")
         self.set_size_request(280, -1)
         self.set_hexpand(False)
@@ -165,17 +165,28 @@ class FXSidebar(Gtk.Box):
 
         channel_config = self._channel_config()
         channel_id = self.channel_info["id"]
-        channel_name = self.channel_info.get("name", "Microphone")
-        subtitle = Gtk.Label(label=channel_name)
+        channel_name = str(self.channel_info.get("name", "Microphone") or "Microphone").strip()
+        channel_sub = str(self.channel_info.get("subtitle", "") or "").strip()
+        header_disp = f"{channel_name} • {channel_sub}" if channel_sub else channel_name
+        full_tooltip = header_disp
+        if self.pipewire_mgr and hasattr(self.pipewire_mgr, "get_assigned_apps"):
+            for item in (self.pipewire_mgr.get_assigned_apps(channel_id) or []):
+                s = str(item or "").strip()
+                if " — " in s:
+                    full_tooltip = s
+                    break
+        subtitle = Gtk.Label(label=header_disp)
         subtitle.add_css_class("fx-sidebar-channel")
         subtitle.set_halign(Gtk.Align.START)
         subtitle.set_ellipsize(Pango.EllipsizeMode.END)
+        subtitle.set_tooltip_text(full_tooltip)
         self.content.append(subtitle)
 
-        # Onboard Hardware Wave FX Section (Elgato MK.2 / XLR Dock MK.2 — 0 ms zero-latency DSP)
+        # Onboard Hardware Wave FX Section (Elgato MK.2 / XLR Dock MK.2 / Wave XLR Pro XLR inputs — 0 ms DSP)
         hw_overlap_map = {}
-        if self._is_wave_fx_channel():
-            hw_overlap_map = self._append_hardware_wave_fx_section(channel_id)
+        wave_fx_input_idx = self._resolve_wave_fx_input_index()
+        if wave_fx_input_idx is not None:
+            hw_overlap_map = self._append_hardware_wave_fx_section(channel_id, input_idx=wave_fx_input_idx)
             self.content.append(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL))
 
         # Live DSP Host Telemetry & Latency Readout
@@ -314,6 +325,7 @@ class FXSidebar(Gtk.Box):
         label.set_halign(Gtk.Align.START)
         label.set_ellipsize(Pango.EllipsizeMode.END)
         label.set_hexpand(True)
+        label.set_tooltip_text(title)
         title_row.append(label)
         toggle = Gtk.Switch(active=active)
         toggle.set_valign(Gtk.Align.CENTER)
@@ -324,6 +336,7 @@ class FXSidebar(Gtk.Box):
         detail.add_css_class("caption")
         detail.set_halign(Gtk.Align.START)
         detail.set_ellipsize(Pango.EllipsizeMode.END)
+        detail.set_tooltip_text(description)
         text.append(detail)
         row.append(text)
         slider_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
@@ -369,26 +382,52 @@ class FXSidebar(Gtk.Box):
         slider.connect("value-changed", on_intensity_changed)
         container.append(row)
 
-    def _is_wave_fx_channel(self) -> bool:
-        """Returns True if the selected channel is the Elgato MK.2 / Wave FX microphone."""
+    def _resolve_wave_fx_input_index(self):
+        """
+        Returns the 0-based hardware XLR input index (`0` = Input 1, `1` = Input 2) if the open
+        channel is backed by Elgato MK.2 / Wave FX onboard DSP, or `None` for non-Elgato channels
+        and non-XLR buses (`Line In` / `Aux In`).
+        """
         if not self.hardware_mgr or not self.channel_info:
-            return False
+            return None
         caps = self.hardware_mgr.get_elgato_capabilities() if hasattr(self.hardware_mgr, "get_elgato_capabilities") else {}
         if not caps.get("has_wave_fx_dsp", False):
-            return False
+            return None
         ch_id = str(self.channel_info.get("id", "")).lower()
         ch_type = str(self.channel_info.get("type", "")).lower()
         ch_name = str(self.channel_info.get("name", "")).lower()
-        return (
+        ch_sub = str(self.channel_info.get("subtitle", "") or "").strip()
+        assigned = (
+            self.pipewire_mgr.get_assigned_apps(self.channel_info["id"])
+            if (self.pipewire_mgr and hasattr(self.pipewire_mgr, "get_assigned_apps"))
+            else []
+        )
+        is_elgato_ch = (
             ch_id in ("mic", "elgato_wave_xlr", "microphone")
             or ch_type == "input"
-            or any(tok in ch_name for tok in ("elgato", "wave xlr", "xlr dock"))
+            or any(tok in ch_name for tok in ("elgato", "wave xlr", "wave:3", "wave 3", "xlr dock"))
+            or any("elgato" in str(a).lower() or "wave_xlr" in str(a).lower() for a in assigned)
         )
+        if not is_elgato_ch:
+            return None
+        if hasattr(self.hardware_mgr, "resolve_elgato_input_index"):
+            return self.hardware_mgr.resolve_elgato_input_index(
+                hint=ch_name, subtitle=ch_sub, assigned_apps=assigned
+            )
+        return 0
 
-    def _append_hardware_wave_fx_section(self, channel_id: str) -> dict:
-        """Builds the zero-latency onboard Hardware Wave FX controls and returns overlapping software effect flags."""
+    def _append_hardware_wave_fx_section(self, channel_id: str, input_idx: int = 0) -> dict:
+        """Builds the zero-latency onboard Hardware Wave FX controls scoped strictly to `input_idx`."""
         hw = self.hardware_mgr
         caps = hw.get_elgato_capabilities()
+        idx = max(0, int(input_idx or 0))
+        num_inputs = max(1, int(caps.get("input_channels", 1)))
+        ch_state = (
+            hw.get_input_channel_state(idx)
+            if hasattr(hw, "get_input_channel_state")
+            else {}
+        )
+        bus_label = str(self.channel_info.get("subtitle", "") or "").strip() or (f"Input {idx + 1}" if num_inputs > 1 else "")
 
         hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
         sec_lbl = Gtk.Label(label="Hardware Wave FX")
@@ -397,7 +436,8 @@ class FXSidebar(Gtk.Box):
         sec_lbl.set_hexpand(True)
         hdr.append(sec_lbl)
 
-        badge = Gtk.Label(label="HW • 0 ms")
+        badge_text = f"HW • {bus_label} • 0 ms" if (num_inputs > 1 and bus_label) else "HW • 0 ms"
+        badge = Gtk.Label(label=badge_text)
         badge.add_css_class("caption")
         badge.add_css_class("dim-label")
         badge.set_valign(Gtk.Align.CENTER)
@@ -422,6 +462,7 @@ class FXSidebar(Gtk.Box):
             lbl.set_halign(Gtk.Align.START)
             lbl.set_hexpand(True)
             lbl.set_ellipsize(Pango.EllipsizeMode.END)
+            lbl.set_tooltip_text(title)
             sw = Gtk.Switch(active=bool(initial))
             sw.set_valign(Gtk.Align.CENTER)
             sw.connect("notify::active", lambda s, _p: (on_change(s.get_active()), _notify()))
@@ -433,6 +474,7 @@ class FXSidebar(Gtk.Box):
             cap.add_css_class("caption")
             cap.set_halign(Gtk.Align.START)
             cap.set_ellipsize(Pango.EllipsizeMode.END)
+            cap.set_tooltip_text(subtitle_text)
             box.append(cap)
             return box, sw
 
@@ -473,84 +515,85 @@ class FXSidebar(Gtk.Box):
             return pbox
 
         # 1. Hardware Low-Cut Filter
-        lc_on = str(getattr(hw, "low_cut_filter", "Off")).strip().lower() not in ("off", "0", "false", "")
+        lc_val = ch_state.get("low_cut", getattr(hw, "low_cut_filter", "Off"))
+        lc_on = str(lc_val).strip().lower() not in ("off", "0", "false", "")
         lc_box, _ = _make_hw_toggle(
             "Low-Cut Filter",
             "Onboard high-pass rumble removal",
             lc_on,
-            lambda on: (hw.set_low_cut("80Hz" if on else "Off"), self._rebuild()),
+            lambda on: (hw.set_low_cut("80Hz" if on else "Off", input_idx=idx), self._rebuild()),
         )
         self.content.append(lc_box)
 
         # 2. Wave FX Expander + Expandable Parameters
-        exp_on = bool(getattr(hw, "expander_enabled", False))
+        exp_on = bool(ch_state.get("expander", getattr(hw, "expander_enabled", False)))
         exp_box, _ = _make_hw_toggle(
             "Expander (Noise Gate)",
             "Reduces room hiss between phrases",
             exp_on,
-            lambda on: (hw.set_expander(on), self._rebuild()),
+            lambda on: (hw.set_expander(on, input_idx=idx), self._rebuild()),
         )
         self.content.append(exp_box)
         if caps.get("has_hw_dynamics_params", True):
-            ep = dict(getattr(hw, "hw_expander_params", {}) or {})
+            ep = dict(ch_state.get("hw_expander_params") or getattr(hw, "hw_expander_params", {}) or {})
             exp_drawer = Gtk.Expander(label="Tune Expander")
             exp_inner = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
             exp_inner.set_margin_top(4)
             exp_inner.set_margin_start(6)
             exp_inner.set_sensitive(exp_on)
-            exp_inner.append(_make_param_slider("Threshold", -80, 0, 1, ep.get("threshold_db", -44), lambda v: f"{int(round(v))} dB", lambda v: hw.set_hw_expander_params({"threshold_db": int(round(v))})))
-            exp_inner.append(_make_param_slider("Ratio", 1.0, 10.0, 0.25, ep.get("ratio", 2.0), lambda v: f"{v:.1f}:1", lambda v: hw.set_hw_expander_params({"ratio": round(v, 2)})))
-            exp_inner.append(_make_param_slider("Attack", 1, 200, 1, ep.get("attack_ms", 10), lambda v: f"{int(round(v))} ms", lambda v: hw.set_hw_expander_params({"attack_ms": int(round(v))})))
-            exp_inner.append(_make_param_slider("Release", 10, 1000, 5, ep.get("release_ms", 200), lambda v: f"{int(round(v))} ms", lambda v: hw.set_hw_expander_params({"release_ms": int(round(v))})))
-            exp_inner.append(_make_param_slider("Range", 0, 60, 1, ep.get("range_db", 24), lambda v: f"{int(round(v))} dB", lambda v: hw.set_hw_expander_params({"range_db": int(round(v))})))
+            exp_inner.append(_make_param_slider("Threshold", -80, 0, 1, ep.get("threshold_db", -44), lambda v: f"{int(round(v))} dB", lambda v: hw.set_hw_expander_params({"threshold_db": int(round(v))}, input_idx=idx)))
+            exp_inner.append(_make_param_slider("Ratio", 1.0, 10.0, 0.25, ep.get("ratio", 2.0), lambda v: f"{v:.1f}:1", lambda v: hw.set_hw_expander_params({"ratio": round(v, 2)}, input_idx=idx)))
+            exp_inner.append(_make_param_slider("Attack", 1, 200, 1, ep.get("attack_ms", 10), lambda v: f"{int(round(v))} ms", lambda v: hw.set_hw_expander_params({"attack_ms": int(round(v))}, input_idx=idx)))
+            exp_inner.append(_make_param_slider("Release", 10, 1000, 5, ep.get("release_ms", 200), lambda v: f"{int(round(v))} ms", lambda v: hw.set_hw_expander_params({"release_ms": int(round(v))}, input_idx=idx)))
+            exp_inner.append(_make_param_slider("Range", 0, 60, 1, ep.get("range_db", 24), lambda v: f"{int(round(v))} dB", lambda v: hw.set_hw_expander_params({"range_db": int(round(v))}, input_idx=idx)))
             exp_drawer.set_child(exp_inner)
             self.content.append(exp_drawer)
 
         # 3. Wave FX Voice Tune + Strength
-        vt_on = bool(getattr(hw, "voice_tune_enabled", False))
-        vt_str = int(getattr(hw, "voice_tune_strength", 0))
+        vt_on = bool(ch_state.get("voice_tune", getattr(hw, "voice_tune_enabled", False)))
+        vt_str = int(ch_state.get("voice_tune_strength", getattr(hw, "voice_tune_strength", 0)))
         vt_box, _ = _make_hw_toggle(
             "Voice Tune",
             "Onboard LEWITT vocal presence & tone",
             vt_on,
-            lambda on: (hw.set_voice_tune(on), self._rebuild()),
+            lambda on: (hw.set_voice_tune(on, input_idx=idx), self._rebuild()),
         )
         self.content.append(vt_box)
-        vt_slider_box = _make_param_slider("Strength", 0, 100, 1, vt_str, lambda v: f"{int(round(v))}%", lambda v: hw.set_voice_tune_strength(int(round(v))))
+        vt_slider_box = _make_param_slider("Strength", 0, 100, 1, vt_str, lambda v: f"{int(round(v))}%", lambda v: hw.set_voice_tune_strength(int(round(v)), input_idx=idx))
         vt_slider_box.set_sensitive(vt_on)
         self.content.append(vt_slider_box)
 
         # 4. Wave FX Compressor + Expandable Parameters
-        cmp_on = bool(getattr(hw, "compressor_enabled", False))
+        cmp_on = bool(ch_state.get("compressor", getattr(hw, "compressor_enabled", False)))
         cmp_box, _ = _make_hw_toggle(
             "Compressor",
             "Onboard broadcast vocal leveling",
             cmp_on,
-            lambda on: (hw.set_compressor(on), self._rebuild()),
+            lambda on: (hw.set_compressor(on, input_idx=idx), self._rebuild()),
         )
         self.content.append(cmp_box)
         if caps.get("has_hw_dynamics_params", True):
-            cp = dict(getattr(hw, "hw_compressor_params", {}) or {})
+            cp = dict(ch_state.get("hw_compressor_params") or getattr(hw, "hw_compressor_params", {}) or {})
             cmp_drawer = Gtk.Expander(label="Tune Compressor")
             cmp_inner = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
             cmp_inner.set_margin_top(4)
             cmp_inner.set_margin_start(6)
             cmp_inner.set_sensitive(cmp_on)
-            cmp_inner.append(_make_param_slider("Threshold", -60, 0, 1, cp.get("threshold_db", -12), lambda v: f"{int(round(v))} dB", lambda v: hw.set_hw_compressor_params({"threshold_db": int(round(v))})))
-            cmp_inner.append(_make_param_slider("Ratio", 1, 20, 1, cp.get("ratio", 4), lambda v: f"{int(round(v))}:1", lambda v: hw.set_hw_compressor_params({"ratio": int(round(v))})))
-            cmp_inner.append(_make_param_slider("Attack", 1, 200, 1, cp.get("attack_ms", 10), lambda v: f"{int(round(v))} ms", lambda v: hw.set_hw_compressor_params({"attack_ms": int(round(v))})))
-            cmp_inner.append(_make_param_slider("Release", 10, 1000, 5, cp.get("release_ms", 100), lambda v: f"{int(round(v))} ms", lambda v: hw.set_hw_compressor_params({"release_ms": int(round(v))})))
-            cmp_inner.append(_make_param_slider("Make-Up Gain", 0, 24, 1, cp.get("makeup_db", 6), lambda v: f"+{int(round(v))} dB", lambda v: hw.set_hw_compressor_params({"makeup_db": int(round(v))})))
+            cmp_inner.append(_make_param_slider("Threshold", -60, 0, 1, cp.get("threshold_db", -12), lambda v: f"{int(round(v))} dB", lambda v: hw.set_hw_compressor_params({"threshold_db": int(round(v))}, input_idx=idx)))
+            cmp_inner.append(_make_param_slider("Ratio", 1, 20, 1, cp.get("ratio", 4), lambda v: f"{int(round(v))}:1", lambda v: hw.set_hw_compressor_params({"ratio": int(round(v))}, input_idx=idx)))
+            cmp_inner.append(_make_param_slider("Attack", 1, 200, 1, cp.get("attack_ms", 10), lambda v: f"{int(round(v))} ms", lambda v: hw.set_hw_compressor_params({"attack_ms": int(round(v))}, input_idx=idx)))
+            cmp_inner.append(_make_param_slider("Release", 10, 1000, 5, cp.get("release_ms", 100), lambda v: f"{int(round(v))} ms", lambda v: hw.set_hw_compressor_params({"release_ms": int(round(v))}, input_idx=idx)))
+            cmp_inner.append(_make_param_slider("Make-Up Gain", 0, 24, 1, cp.get("makeup_db", 6), lambda v: f"+{int(round(v))} dB", lambda v: hw.set_hw_compressor_params({"makeup_db": int(round(v))}, input_idx=idx)))
             cmp_drawer.set_child(cmp_inner)
             self.content.append(cmp_drawer)
 
         # 5. Wave FX 4-Band Parametric EQ + Interactive Curve Editor
-        eq_on = bool(getattr(hw, "hw_eq_enabled", False))
+        eq_on = bool(ch_state.get("hw_eq_enabled", getattr(hw, "hw_eq_enabled", False)))
         eq_box, _ = _make_hw_toggle(
             "4-Band Parametric EQ",
             "Onboard LEWITT hardware tonal curve",
             eq_on,
-            lambda on: (hw.set_hw_eq(enabled=on), self._rebuild()),
+            lambda on: (hw.set_hw_eq(enabled=on, input_idx=idx), self._rebuild()),
         )
         self.content.append(eq_box)
 
@@ -559,17 +602,24 @@ class FXSidebar(Gtk.Box):
         eq_btn.set_halign(Gtk.Align.FILL)
 
         def _open_eq(_b):
-            if self._eq_dialog:
+            existing = self._eq_dialogs.get(idx)
+            if existing is not None:
                 try:
-                    self._eq_dialog.present()
+                    existing.present()
                     return
                 except Exception:
-                    self._eq_dialog = None
+                    self._eq_dialogs.pop(idx, None)
             root = self.get_root()
             win = root if isinstance(root, Gtk.Window) else None
-            dlg = WaveFxEqDialog(hw, on_changed=lambda: (_notify(), self._rebuild()), transient_for=win)
-            dlg.connect("close-request", lambda _d: setattr(self, "_eq_dialog", None) or False)
-            self._eq_dialog = dlg
+            dlg = WaveFxEqDialog(
+                hw,
+                on_changed=lambda: (_notify(), self._rebuild()),
+                input_idx=idx,
+                channel_label=bus_label,
+                transient_for=win,
+            )
+            dlg.connect("close-request", lambda _d, i=idx: (self._eq_dialogs.pop(i, None), False)[1])
+            self._eq_dialogs[idx] = dlg
             dlg.present()
 
         eq_btn.connect("clicked", _open_eq)

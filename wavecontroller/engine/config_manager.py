@@ -1,3 +1,4 @@
+import copy
 import os
 import json
 import threading
@@ -64,7 +65,8 @@ class ConfigManager:
     }
 
     def __init__(self):
-        self.config_dir = os.path.expanduser("~/.config/WaveController")
+        override_dir = os.environ.get("WAVECONTROLLER_CONFIG_DIR", "").strip()
+        self.config_dir = os.path.expanduser(override_dir) if override_dir else os.path.expanduser("~/.config/WaveController")
         self.config_file = os.path.join(self.config_dir, "config.json")
         self._lock = threading.RLock()
         self._debounce_source_id = None
@@ -79,15 +81,15 @@ class ConfigManager:
                 with open(self.config_file, "r", encoding="utf-8") as f:
                     loaded = json.load(f)
                     if isinstance(loaded, dict):
-                        # Merge with default schema
-                        self._data = dict(self.DEFAULT_CONFIG)
+                        # Merge with deep-copied default schema so DEFAULT_CONFIG is never mutated
+                        self._data = copy.deepcopy(self.DEFAULT_CONFIG)
                         self._data.update(loaded)
                         return
             except Exception as e:
                 log.error(f"Error reading config file, falling back to defaults: {e}")
         
         # Fresh default setup
-        self._data = dict(self.DEFAULT_CONFIG)
+        self._data = copy.deepcopy(self.DEFAULT_CONFIG)
         self.save_now()
 
     def get(self, key: str, default=None):
@@ -112,8 +114,14 @@ class ConfigManager:
 
     def schedule_save(self, delay_ms: int = 400):
         """Debounced save to avoid disk thrashing during rapid slider movements."""
+        with self._lock:
+            self._save_generation = getattr(self, "_save_generation", 0) + 1
+            gen = self._save_generation
+
         def _trigger_save():
             with self._lock:
+                if getattr(self, "_save_generation", 0) != gen:
+                    return False
                 self._debounce_source_id = None
             self.save_now()
             return False
@@ -124,14 +132,8 @@ class ConfigManager:
                     GLib.source_remove(self._debounce_source_id)
                 self._debounce_source_id = GLib.timeout_add(delay_ms, _trigger_save)
             except Exception:
+                self._debounce_source_id = None
                 self.save_now()
-
-    def save(self, immediate: bool = True):
-        """Persists configuration to disk, either immediately or debounced."""
-        if immediate:
-            self.save_now()
-        else:
-            self.schedule_save()
 
     def save_now(self):
         """Atomically writes configuration to disk using a temporary file."""
@@ -182,7 +184,7 @@ class ConfigManager:
                 if "channels" not in imported and "mixes" not in imported:
                     return False
                 
-                clean_data = dict(self.DEFAULT_CONFIG)
+                clean_data = copy.deepcopy(self.DEFAULT_CONFIG)
                 clean_data.update(imported)
                 clean_data.pop("_backup_metadata", None)
                 self._data = clean_data
@@ -196,7 +198,7 @@ class ConfigManager:
         """Resets current configuration completely to default schema."""
         with self._lock:
             try:
-                self._data = dict(self.DEFAULT_CONFIG)
+                self._data = copy.deepcopy(self.DEFAULT_CONFIG)
                 self.save_now()
                 return True
             except Exception as e:

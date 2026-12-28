@@ -1,0 +1,59 @@
+<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+<svg
+   width="256"
+   height="256"
+   viewBox="0 0 256 256"
+   version="1.1"
+   xmlns="http://www.w3.org/2000/svg">
+  <!-- Elgato Wave Neo — Rounded Foam Dome, Vertical Pill Touch-Mute & Offset Side-Arm Stand -->
+  <path
+     fill="currentColor"
+     fill-rule="evenodd"
+     d="
+       M 142 16
+       C 174 16 198 40 198 72
+       L 198 136
+       C 198 168 174 190 142 190
+       C 110 190 86 168 86 136
+       L 86 72
+       C 86 40 110 16 142 16
+       Z
+
+       M 94 108
+       L 124 108
+       L 124 114
+       L 94 114
+       Z
+
+       M 160 108
+       L 190 108
+       L 190 114
+       L 160 114
+       Z
+
+       M 142 98
+       A 11 11 0 0 0 131 109
+       L 131 149
+       A 11 11 0 0 0 153 149
+       L 153 109
+       A 11 11 0 0 0 142 98
+       Z
+     " />
+  <!-- Offset Left Side-Mount Thumb-Knob, Curved Cradle Arm & Riser Stem -->
+  <path
+     fill="currentColor"
+     d="
+       M 66 112
+       A 7 7 0 0 1 80 112
+       L 80 140
+       C 80 162 94 182 118 190
+       L 118 202
+       L 106 202
+       L 106 240
+       L 82 240
+       L 82 194
+       C 71 180 66 162 66 140
+       Z
+     " />
+  <rect x="48" y="114" width="14" height="28" rx="5" fill="currentColor" />
+</svg>

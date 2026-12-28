@@ -92,10 +92,8 @@ class VerticalStereoSlider(Gtk.DrawingArea):
             if self.peak_r < 0.005:
                 self.peak_r = 0.0
 
-        # Trigger GTK repaint whenever peaks are active or changing
-        if (self.peak_l > 0.0 or prev_l > 0.0 or target_l > 0.0 or
-            self.peak_r > 0.0 or prev_r > 0.0 or target_r > 0.0 or
-            abs(self.peak_l - prev_l) > 0.001 or abs(self.peak_r - prev_r) > 0.001):
+        # Trigger GTK repaint only when peaks actually changed (matches StereoSlider)
+        if abs(self.peak_l - prev_l) > 0.002 or abs(self.peak_r - prev_r) > 0.002:
             self.queue_draw()
 
     def _calc_vol_from_y(self, y: float) -> int:
@@ -186,14 +184,18 @@ class VerticalStereoSlider(Gtk.DrawingArea):
             meter_h_l = min(vol_h, track_h * self.peak_l)
             meter_h_r = min(vol_h, track_h * self.peak_r)
             if meter_h_l > 0.5 or meter_h_r > 0.5:
-                # Vertical gradient: bottom (green) -> middle (yellow) -> top (red)
-                pat = cairo.LinearGradient(0, margin_y + track_h, 0, margin_y)
-                pat.add_color_stop_rgba(0.00, 0.24, 0.70, 0.34, 1.0)   # Vivid Emerald Green #3db356
-                pat.add_color_stop_rgba(0.65, 0.24, 0.70, 0.34, 1.0)  # Green up to 65%
-                pat.add_color_stop_rgba(0.85, 0.95, 0.75, 0.20, 1.0)  # Warm Yellow at 85%
-                pat.add_color_stop_rgba(1.00, 0.95, 0.30, 0.25, 1.0)  # Studio Red at 100%
+                # Cache vertical gradient per (margin_y, track_h) to avoid per-frame Cairo allocation
+                grad_key = (margin_y, track_h)
+                if getattr(self, "_cached_grad_key", None) != grad_key:
+                    pat = cairo.LinearGradient(0, margin_y + track_h, 0, margin_y)
+                    pat.add_color_stop_rgba(0.00, 0.24, 0.70, 0.34, 1.0)   # Vivid Emerald Green #3db356
+                    pat.add_color_stop_rgba(0.65, 0.24, 0.70, 0.34, 1.0)  # Green up to 65%
+                    pat.add_color_stop_rgba(0.85, 0.95, 0.75, 0.20, 1.0)  # Warm Yellow at 85%
+                    pat.add_color_stop_rgba(1.00, 0.95, 0.30, 0.25, 1.0)  # Studio Red at 100%
+                    self._cached_grad_key = grad_key
+                    self._cached_grad = pat
 
-                cr.set_source(pat)
+                cr.set_source(self._cached_grad)
                 if meter_h_l > 0.5:
                     cr.rectangle(x_left, margin_y + track_h - meter_h_l, track_w, meter_h_l)
                 if meter_h_r > 0.5:
@@ -253,7 +255,15 @@ class CompactChannelStrip(Gtk.Box):
         self.append(self.icon_img)
 
         # 2. Channel Name Label (wrapped up to 2 lines to fit full channel/submix names)
-        display_name = channel_info.get("name", "Channel")
+        raw_name = str(channel_info.get("name", "Channel") or "Channel").strip()
+        bus_sub = str(channel_info.get("subtitle", "") or "").strip()
+        if bus_sub:
+            short_base = raw_name[7:].strip() if raw_name.lower().startswith("elgato ") else raw_name
+            display_name = f"{short_base}\n{bus_sub}"
+            tooltip_name = f"{raw_name} — {bus_sub}"
+        else:
+            display_name = raw_name
+            tooltip_name = raw_name
         self.name_lbl = Gtk.Label(label=display_name)
         self.name_lbl.add_css_class("compact-channel-name")
         self.name_lbl.set_halign(Gtk.Align.CENTER)
@@ -264,7 +274,7 @@ class CompactChannelStrip(Gtk.Box):
         self.name_lbl.set_ellipsize(Pango.EllipsizeMode.END)
         self.name_lbl.set_max_width_chars(14)
         self.name_lbl.set_size_request(96, 30)
-        self.name_lbl.set_tooltip_text(display_name)
+        self.name_lbl.set_tooltip_text(tooltip_name)
         self.append(self.name_lbl)
 
         # 3. Mute Button
@@ -392,7 +402,15 @@ class CompactChannelRow(Gtk.Box):
         self.append(self.icon_img)
 
         # 2. Channel Name
-        display_name = channel_info.get("name", "Channel")
+        raw_name = str(channel_info.get("name", "Channel") or "Channel").strip()
+        bus_sub = str(channel_info.get("subtitle", "") or "").strip()
+        if bus_sub:
+            short_base = raw_name[7:].strip() if raw_name.lower().startswith("elgato ") else raw_name
+            display_name = f"{short_base} • {bus_sub}"
+            tooltip_name = f"{raw_name} — {bus_sub}"
+        else:
+            display_name = raw_name
+            tooltip_name = raw_name
         self.name_lbl = Gtk.Label(label=display_name)
         self.name_lbl.add_css_class("compact-channel-name")
         self.name_lbl.set_halign(Gtk.Align.START)
@@ -400,7 +418,7 @@ class CompactChannelRow(Gtk.Box):
         self.name_lbl.set_ellipsize(Pango.EllipsizeMode.END)
         self.name_lbl.set_width_chars(15)
         self.name_lbl.set_max_width_chars(20)
-        self.name_lbl.set_tooltip_text(display_name)
+        self.name_lbl.set_tooltip_text(tooltip_name)
         self.append(self.name_lbl)
 
         # 3. Mute Button
@@ -1169,10 +1187,14 @@ class CompactMixerWindow(Adw.Window):
 
     def _on_hardware_sync(self, curr: dict, changed: dict):
         """Called when Elgato hardware dials or capacitive mute change."""
+        if not self.get_visible():
+            return
         self.sync_all_faders()
 
     def _on_external_sync(self, target_type: str = None, target_id: str = None, value = None):
         """Called when VolumeControllerPlus or external IPC modifies channels or mixes."""
+        if not self.get_visible():
+            return
         if target_type == "channel" and target_id:
             widget = self.channel_widgets.get(target_id)
             if widget and hasattr(widget, "sync_state"):

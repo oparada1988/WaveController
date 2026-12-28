@@ -320,15 +320,6 @@ class PipeWireManager:
     def _query_system_source_status(self):
         if hasattr(self, "source_manager") and self.source_manager:
             return self.source_manager.get_system_source_status()
-        try:
-            out = subprocess.check_output(["wpctl", "get-volume", "@DEFAULT_AUDIO_SOURCE@"], text=True, stderr=subprocess.DEVNULL, timeout=3).strip()
-            parts = out.split()
-            if len(parts) >= 2:
-                vol = int(round(float(parts[1]) * 100))
-                muted = "[MUTED]" in out
-                return vol, muted
-        except Exception:
-            pass
         return None, None
 
     def start(self):
@@ -368,7 +359,6 @@ class PipeWireManager:
         # 3. Real-time new-stream watcher (reacts to new app audio streams within ms,
         # instead of waiting for the periodic poll in _external_sync_loop to notice them)
         self._stream_watch_proc = None
-        self._stream_watch_debounce_id = None
         self._stream_watch_thread = threading.Thread(target=self._realtime_stream_watch_loop, daemon=True)
         self._stream_watch_thread.start()
 
@@ -394,12 +384,12 @@ class PipeWireManager:
         log.warning(f"[WaveController.PipeWire] Failed to set global quantum to {quantum} frames")
         return False
 
-    def _ensure_virtual_mix_nodes(self):
+    def _ensure_virtual_mix_nodes(self, sync_routing: bool = True):
         """Runs virtual-node reconciliation as a single PipeWire transaction."""
         with self._virtual_nodes_lock:
-            self._synchronize_virtual_mix_nodes()
+            self._synchronize_virtual_mix_nodes(sync_routing=sync_routing)
 
-    def _synchronize_virtual_mix_nodes(self):
+    def _synchronize_virtual_mix_nodes(self, sync_routing: bool = True):
         """
         Synchronizes PipeWire virtual audio nodes strictly with currently configured mixes.
         Prunes any stale/orphan WaveController virtual devices and provisions only active Source/Sink nodes.
@@ -433,9 +423,6 @@ class PipeWireManager:
                 node_name = f"WaveController_Channel_{ch_id}"
                 # Exposed virtual sound card for Group Channels (visible in GNOME Settings and app pickers)
                 needed_nodes[node_name] = (f"WaveController {ch_name} (Sink)", "Audio/Sink", False)
-
-        # Provision dedicated Fallback cleanup (ensure no orphan fallback nodes remain)
-        needed_nodes.pop("WaveController_Fallback_Sink", None)
 
         existing_active_names = set()
         try:
@@ -538,7 +525,8 @@ class PipeWireManager:
             self._mix_node_ids_cache.clear()
 
         # Real-time synchronization of PipeWire port connections (pw-link)
-        self._sync_channel_audio_routing()
+        if sync_routing:
+            self._sync_channel_audio_routing()
 
         self._apply_configured_system_defaults()
 
@@ -573,8 +561,13 @@ class PipeWireManager:
         if proc:
             try:
                 proc.terminate()
+                proc.wait(timeout=0.3)
             except Exception:
-                pass
+                try:
+                    proc.kill()
+                    proc.wait(timeout=0.2)
+                except Exception:
+                    pass
 
         # 1. Gracefully reconnect all active app streams back to physical default audio sink
         try:
@@ -582,18 +575,23 @@ class PipeWireManager:
             in_ports = pw_list_ports("in", with_ids=False)
 
             # Determine default physical playback ports
+            from wavecontroller.engine.graph.stream_resolver import (
+                device_target_matches,
+                is_physical_output_port,
+                normalize_device_target,
+            )
             default_phys_in = []
             target_device = self.selected_monitor_device or ""
-            clean_target = target_device.replace("alsa_card.", "").replace("alsa_output.", "").strip().lower()
+            clean_target = normalize_device_target(target_device)
 
             if clean_target and clean_target != "none":
                 for p in in_ports:
-                    if p.startswith("alsa_output.") and ":playback_" in p and clean_target in p.lower():
+                    if is_physical_output_port(p) and ":playback_" in p and device_target_matches(clean_target, p):
                         default_phys_in.append(p)
 
             if not default_phys_in:
-                # Fallback to any active alsa_output sink ports
-                default_phys_in = [p for p in in_ports if p.startswith("alsa_output.") and ":playback_" in p][:2]
+                # Fallback to any active physical sink ports (ALSA or BlueZ)
+                default_phys_in = [p for p in in_ports if is_physical_output_port(p) and ":playback_" in p][:2]
 
             if default_phys_in:
                 for ch in self.channels:
@@ -614,13 +612,9 @@ class PipeWireManager:
         except Exception:
             pass
 
-        # 2. Cleanly terminate all submix loopback processes
+        # 2. Cleanly terminate and reap all submix loopback processes
         with self._lock:
-            for p in list(self._submix_procs.values()):
-                try:
-                    p.terminate()
-                except Exception:
-                    pass
+            procs_to_reap = list(self._submix_procs.values())
             self._submix_procs.clear()
             self._submix_node_ids.clear()
             self._submix_volume_queue.clear()
@@ -629,6 +623,17 @@ class PipeWireManager:
             self._last_dispatched_node_vol.clear()
             self._ducking_multipliers.clear()
             self._unmuted_mix_sink_ids.clear()
+
+        for p in procs_to_reap:
+            try:
+                p.terminate()
+                p.wait(timeout=0.2)
+            except Exception:
+                try:
+                    p.kill()
+                    p.wait(timeout=0.1)
+                except Exception:
+                    pass
 
         # Stop any running DSP FX filter chains
         try:
@@ -675,12 +680,6 @@ class PipeWireManager:
                         nid = str(obj["id"])
                         pw_delete_metadata("default", nid, "target.object")
                         pw_delete_metadata("default", nid, "target.node")
-
-            # 6. Stop all channel FX filter chains
-            try:
-                self.fx_manager.stop_all()
-            except Exception:
-                pass
         except Exception:
             pass
 
@@ -819,8 +818,8 @@ class PipeWireManager:
             self._submix_node_ids.clear()
             self._last_cache_time = 0
 
-        # 2. Re-provision virtual mix/channel sink/source nodes (may have been destroyed by PipeWire restart)
-        self._ensure_virtual_mix_nodes()
+        # 2. Re-provision virtual mix/channel sink/source nodes (step 7 runs routing sync after cache/mute refresh)
+        self._ensure_virtual_mix_nodes(sync_routing=False)
         self._refresh_node_cache()
 
         # 2b. Re-bind system default sink/source since node ids are regenerated above
@@ -872,9 +871,11 @@ class PipeWireManager:
             try:
                 changed = False
                 
-                # 1. Sync Microphone (Source) Channel Master (Generic ALSA only; skip if Elgato hardware is managing preamp)
+                # 1. Sync Microphone (Source) Channel Master (Generic ALSA only; 1 Hz via native PipeWire Props / wpctl fallback)
+                sync_tick = getattr(self, "_sync_loop_tick", 0) + 1
+                self._sync_loop_tick = sync_tick
                 is_elgato_mic = self.hardware_mgr and (getattr(self.hardware_mgr, "is_elgato", False) or getattr(self.hardware_mgr, "device_type", "") == "elgato")
-                if not is_elgato_mic:
+                if not is_elgato_mic and (sync_tick % 4 == 1):
                     curr_mic_vol, curr_mic_muted = self._query_system_source_status()
                     if curr_mic_vol is not None:
                         with self._lock:
@@ -890,15 +891,13 @@ class PipeWireManager:
                     GLib.idle_add(self.on_external_change_callback)
 
                 # 2. Periodic real-time stream, guard & mix reconciliation
-                sync_tick = getattr(self, "_sync_loop_tick", 0) + 1
-                self._sync_loop_tick = sync_tick
                 if sync_tick % 6 == 0:
                     self._reconcile_app_streams_fast()
                 if sync_tick % 20 == 0:
                     if not getattr(self, "_resume_mute_shield", False) and not getattr(self, "_is_sleeping", False):
                         self._enforce_exclusive_volume_guard()
                         self._ensure_mix_sinks_unmuted()
-                    self._sync_channel_audio_routing()
+                    self._sync_channel_audio_routing(notify_peak_monitor=False)
             except Exception:
                 pass
             time.sleep(0.25) # 4 Hz source-volume poller; graph work is rate-limited above
@@ -917,6 +916,22 @@ class PipeWireManager:
         if ev_name in ("stream_node_added", "stream_node_running", "stream_port_added"):
             self._schedule_stream_watch_reconcile()
             return
+        if ev_name == "device_profile_changed":
+            invalidate_pw_dump_cache()
+            invalidate_port_metadata_cache()
+            self.invalidate_pw_links_cache()
+            card_id = payload.get("id") if isinstance(payload, dict) else None
+            if self.hardware_mgr:
+                if card_id is not None and hasattr(self.hardware_mgr, "clear_live_card_profile_by_id"):
+                    self.hardware_mgr.clear_live_card_profile_by_id(card_id)
+                if hasattr(self.hardware_mgr, "trigger_hotplug_rescan"):
+                    self.hardware_mgr.trigger_hotplug_rescan()
+            self._schedule_stream_watch_reconcile()
+            return
+        if ev_name == "node_removed":
+            if self.hardware_mgr and hasattr(self.hardware_mgr, "trigger_hotplug_rescan"):
+                self.hardware_mgr.trigger_hotplug_rescan()
+            return
         if ev_name == "reconnected":
             log.info(
                 "[WaveController.PipeWire] Native libpipewire daemon reconnected; re-syncing graph & route guard."
@@ -924,6 +939,8 @@ class PipeWireManager:
             invalidate_pw_dump_cache()
             invalidate_port_metadata_cache()
             self.invalidate_pw_links_cache()
+            if self.hardware_mgr and hasattr(self.hardware_mgr, "trigger_hotplug_rescan"):
+                self.hardware_mgr.trigger_hotplug_rescan()
 
             def _resync_after_reconnect():
                 if not getattr(self, "running", False) or getattr(self, "_is_sleeping", False):
@@ -969,6 +986,10 @@ class PipeWireManager:
                     if not kind or not lines:
                         return
                     text = "\n".join(lines)
+                    if "PipeWire:Interface:Device" in text:
+                        if self.hardware_mgr and hasattr(self.hardware_mgr, "trigger_hotplug_rescan"):
+                            self.hardware_mgr.trigger_hotplug_rescan()
+                        return
                     if kind == "added" and "PipeWire:Interface:Metadata" in text and 'metadata.name = "default"' in text:
                         threading.Thread(
                             target=self._publish_wireplumber_route_guard,
@@ -1132,6 +1153,7 @@ class PipeWireManager:
         # Without soft-mixer enabled in WirePlumber, wpctl set-volume 1.0 writes +75dB / 100%
         # directly to UAC2 hardware mixer controls, causing feedback and poisoning asound.state.
         soft_mixer_nodes = set()
+        node_linear_vols = {}
         need_fallback_scan = (excl_out and not out_node_ids) or (excl_mic and not in_node_ids)
         try:
             objs = safe_pw_dump()
@@ -1144,11 +1166,24 @@ class PipeWireManager:
             for obj in objs:
                 if obj.get("type") != "PipeWire:Interface:Node":
                     continue
-                props = (obj.get("info") or {}).get("props") or {}
+                info = obj.get("info") or {}
+                props = info.get("props") or {}
                 nid = str(obj.get("id"))
                 dev_id = str(props.get("device.id", ""))
                 if str(props.get("api.alsa.soft-mixer", "")).lower() == "true" or dev_id in soft_mixer_devices:
                     soft_mixer_nodes.add(nid)
+                # Extract live cubic->linear volume directly from Props when available (zero wpctl forks!)
+                for p in (info.get("params") or {}).get("Props") or ():
+                    if not isinstance(p, dict):
+                        continue
+                    cvols = p.get("channelVolumes")
+                    if isinstance(cvols, list) and cvols:
+                        avg_c = sum(max(0.0, float(v)) for v in cvols) / len(cvols)
+                        node_linear_vols[nid] = avg_c ** (1.0 / 3.0)
+                        break
+                    if p.get("volume") is not None:
+                        node_linear_vols[nid] = max(0.0, float(p["volume"])) ** (1.0 / 3.0)
+                        break
                 if need_fallback_scan:
                     n_name = props.get("node.name", "").lower()
                     media_class = props.get("media.class", "")
@@ -1162,6 +1197,16 @@ class PipeWireManager:
         except Exception:
             pass
 
+        def _enforce_unity_node(nid_str: str):
+            vol_val = node_linear_vols.get(nid_str)
+            if vol_val is None:
+                out = subprocess.check_output(["wpctl", "get-volume", nid_str], text=True, stderr=subprocess.DEVNULL).strip()
+                m = re.search(r'Volume:\s*([\d\.]+)', out)
+                if m:
+                    vol_val = float(m.group(1))
+            if vol_val is not None and abs(vol_val - 1.0) > 0.005:
+                subprocess.run(["wpctl", "set-volume", nid_str, "1.0"], stderr=subprocess.DEVNULL)
+
         # Enforce Output Sink Lock (100% unity software volume if exclusive_output_lock & soft-mixer are active)
         if excl_out:
             for sink_id in out_node_ids:
@@ -1171,12 +1216,7 @@ class PipeWireManager:
                         log.warning("[WaveController.PipeWire] Skipping wpctl 1.0 lock on Elgato ALSA node (api.alsa.soft-mixer not active yet; restart wireplumber)")
                     continue
                 try:
-                    out = subprocess.check_output(["wpctl", "get-volume", str(sink_id)], text=True, stderr=subprocess.DEVNULL).strip()
-                    m = re.search(r'Volume:\s*([\d\.]+)', out)
-                    if m:
-                        vol_val = float(m.group(1))
-                        if abs(vol_val - 1.0) > 0.005:
-                            subprocess.run(["wpctl", "set-volume", str(sink_id), "1.0"], stderr=subprocess.DEVNULL)
+                    _enforce_unity_node(str(sink_id))
                 except Exception:
                     pass
 
@@ -1189,12 +1229,7 @@ class PipeWireManager:
                         log.warning("[WaveController.PipeWire] Skipping wpctl 1.0 lock on Elgato ALSA node (api.alsa.soft-mixer not active yet; restart wireplumber)")
                     continue
                 try:
-                    out = subprocess.check_output(["wpctl", "get-volume", str(src_id)], text=True, stderr=subprocess.DEVNULL).strip()
-                    m = re.search(r'Volume:\s*([\d\.]+)', out)
-                    if m:
-                        vol_val = float(m.group(1))
-                        if abs(vol_val - 1.0) > 0.005:
-                            subprocess.run(["wpctl", "set-volume", str(src_id), "1.0"], stderr=subprocess.DEVNULL)
+                    _enforce_unity_node(str(src_id))
                 except Exception:
                     pass
 
@@ -1259,10 +1294,6 @@ class PipeWireManager:
     def _port_matches_tokens(self, port_name: str, tokens: set, port_meta: dict = None) -> bool:
         """Checks if a PipeWire port belongs to an application or device matching any token."""
         return port_matches_tokens(port_name, tokens, port_meta)
-
-    def _score_port_match(self, port_name: str, channel_assigned: list, channel_id: str = "", port_meta: dict = None) -> int:
-        """Calculates match confidence score (0-100) between a PipeWire port and a channel's assigned apps."""
-        return score_port_match(port_name, channel_assigned, channel_id, port_meta)
 
     def _build_playback_port_owner_map(self, candidate_ports: list, channels: list, port_meta: dict = None) -> dict:
         """
@@ -1522,9 +1553,7 @@ class PipeWireManager:
     def _bind_app_to_wireplumber_target(self, app_name: str, channel_id: str):
         """Notifies WirePlumber via PipeWire metadata that an application belongs to its dedicated channel sink."""
         try:
-            if "fallback" in channel_id.lower():
-                target_sink = "WaveController_Fallback_Sink"
-            elif channel_id.startswith("WaveController_"):
+            if channel_id.startswith("WaveController_"):
                 target_sink = channel_id
             elif self.is_channel_sink_exposed(channel_id):
                 target_sink = f"WaveController_Channel_{channel_id}"
@@ -1625,14 +1654,24 @@ class PipeWireManager:
                 if sys_matched:
                     return sys_matched[:2]
 
+            from wavecontroller.engine.graph.stream_resolver import (
+                device_target_matches,
+                is_physical_output_port,
+                normalize_device_target,
+            )
             target_device = getattr(self, "selected_monitor_device", None) or ""
-            clean_target = target_device.replace("alsa_card.", "").replace("alsa_output.", "").strip().lower()
+            clean_target = normalize_device_target(target_device)
             if clean_target and clean_target != "none" and "wavecontroller" not in clean_target:
-                phys_matched = [p for p in in_ports if p.startswith("alsa_output.") and (":playback_" in p or ":input_" in p) and clean_target in p.lower()]
+                phys_matched = [
+                    p for p in in_ports
+                    if is_physical_output_port(p)
+                    and (":playback_" in p or ":input_" in p)
+                    and device_target_matches(clean_target, p)
+                ]
                 if phys_matched:
                     return phys_matched[:2]
 
-            return [p for p in in_ports if p.startswith("alsa_output.") and (":playback_" in p or ":input_" in p)][:2]
+            return [p for p in in_ports if is_physical_output_port(p) and (":playback_" in p or ":input_" in p)][:2]
         except Exception:
             return []
 
@@ -1703,13 +1742,14 @@ class PipeWireManager:
                 if not target_ports:
                     return
             else:
+                from wavecontroller.engine.graph.stream_resolver import is_physical_output_port
                 target_ports = self._get_default_sink_playback_ports()
                 target_node_name = next(
                     (
-                        clean_port.split(":")[0]
+                        clean_port.rsplit(":", 1)[0]
                         for port in target_ports
                         for clean_port in [re.sub(r'^\d+\s+', '', port).strip()]
-                        if clean_port.startswith("alsa_output.") and ":" in clean_port
+                        if is_physical_output_port(clean_port) and ":" in clean_port
                     ),
                     "",
                 )
@@ -1892,7 +1932,7 @@ class PipeWireManager:
                             continue
                         stale_clean = re.sub(r'^\d+\s+', '', d_str).strip()
                         stale_target = d_str.split()[0] if d_str.split()[0].isdigit() else stale_clean
-                        if stale_clean.startswith(("alsa_output.", "WaveController_Channel_", "WaveController_personal_Sink:", "input.WaveController_submix_")) and not stale_clean.startswith(f"{target_node_name}:"):
+                        if stale_clean.startswith(("alsa_output.", "bluez_output.", "WaveController_Channel_", "WaveController_personal_Sink:", "input.WaveController_submix_")) and not stale_clean.startswith(f"{target_node_name}:"):
                             pw_unlink_ports(src_target, stale_target)
                     for dest in target_fl:
                         clean_dest = re.sub(r'^\d+\s+', '', dest).strip()
@@ -1912,7 +1952,7 @@ class PipeWireManager:
                             continue
                         stale_clean = re.sub(r'^\d+\s+', '', d_str).strip()
                         stale_target = d_str.split()[0] if d_str.split()[0].isdigit() else stale_clean
-                        if stale_clean.startswith(("alsa_output.", "WaveController_Channel_", "WaveController_personal_Sink:", "input.WaveController_submix_")) and not stale_clean.startswith(f"{target_node_name}:"):
+                        if stale_clean.startswith(("alsa_output.", "bluez_output.", "WaveController_Channel_", "WaveController_personal_Sink:", "input.WaveController_submix_")) and not stale_clean.startswith(f"{target_node_name}:"):
                             pw_unlink_ports(src_target, stale_target)
                     for dest in target_fr:
                         clean_dest = re.sub(r'^\d+\s+', '', dest).strip()
@@ -1941,7 +1981,7 @@ class PipeWireManager:
             app_ports = []
             for p in out_ports:
                 clean_p = re.sub(r'^\d+\s+', '', p).strip()
-                if clean_p.startswith("WaveController_") or clean_p.startswith("output.WaveController_") or clean_p.startswith("alsa_") or clean_p.startswith("wave_"):
+                if clean_p.startswith(("WaveController_", "output.WaveController_", "alsa_", "bluez_", "wave_")):
                     continue
                 if ":output_" in clean_p or ":playback_" in clean_p or ":monitor_" in clean_p:
                     app_ports.append(p)
@@ -2010,7 +2050,7 @@ class PipeWireManager:
                         if not dp_clean or dp_clean.isdigit():
                             continue
                         clean_dests.append(dp_clean)
-                        is_auth = dp_clean.startswith(channel_sink_prefix) or dp_clean.startswith(submix_prefix) or dp_clean.startswith("wave_meter_") or dp_clean.startswith("WaveController_fx_") or dp_clean.startswith("input.WaveController_fx_") or (not has_active_sink_mix and dp_clean.startswith("alsa_output."))
+                        is_auth = dp_clean.startswith(channel_sink_prefix) or dp_clean.startswith(submix_prefix) or dp_clean.startswith("wave_meter_") or dp_clean.startswith("WaveController_fx_") or dp_clean.startswith("input.WaveController_fx_") or (not has_active_sink_mix and dp_clean.startswith(("alsa_output.", "bluez_output.")))
                         if not is_auth:
                             dp_target = dp.split()[0] if dp and dp.split()[0].isdigit() else dp
                             pw_unlink_ports(sp_target, dp_target)
@@ -2143,7 +2183,7 @@ class PipeWireManager:
 
         with self._lock:
             self._node_cache = cache
-            self._last_cache_time = time.time()
+            self._last_cache_time = time.monotonic()
 
     KNOWN_AUDIO_BINARIES = KNOWN_AUDIO_BINARIES
 
@@ -2354,6 +2394,7 @@ class PipeWireManager:
         )
         discovered_proc_apps = []
         proc_seen = set()
+        known_apps = get_known_audio_applications()
         try:
             for proc_entry in os.listdir("/proc"):
                 if not proc_entry.isdigit():
@@ -2373,7 +2414,6 @@ class PipeWireManager:
                         continue
 
                     matched_key = None
-                    known_apps = get_known_audio_applications()
                     if comm in known_apps:
                         matched_key = comm
                     else:
@@ -3051,11 +3091,14 @@ class PipeWireManager:
                     media_class = props.get("media.class", "")
                     obj_id = str(obj["id"])
                     
-                    # 1. Physical Hardware Sink Mix (e.g. Fifine, Mobo, USB DAC, etc.)
+                    # 1. Physical Hardware Sink Mix (e.g. Fifine, Mobo, USB DAC, Bluetooth headset, etc.)
                     if (m_type == "sink" or "personal" in canon_mix) and target_dev and target_dev not in ("none", ""):
                         if "elgato" not in target_dev.lower() and "wave" not in target_dev.lower():
-                            clean_target = target_dev.replace("alsa_card.", "").replace("alsa_output.", "").replace("alsa_input.", "").strip().lower()
-                            if media_class == "Audio/Sink" and (clean_target in n_name or clean_target in props.get("node.description", "").lower()):
+                            from wavecontroller.engine.graph.stream_resolver import device_target_matches
+                            if media_class == "Audio/Sink" and not n_name.startswith("bluez_output_internal.") and (
+                                device_target_matches(target_dev, n_name)
+                                or device_target_matches(target_dev, props.get("node.description", ""))
+                            ):
                                 ids.append(obj_id)
 
                     # 2. Virtual Broadcast Source Mixes (e.g. Stream Mix, Chat Mix) or fallback when no physical dev assigned
@@ -3148,10 +3191,18 @@ class PipeWireManager:
                         break
                 g_val, m_val = target
                 try:
-                    subprocess.run(["wpctl", "set-volume", nid, f"{g_val:.4f}"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                    subprocess.run(["wpctl", "set-mute", nid, "1" if m_val else "0"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                     with self._lock:
-                        self._last_dispatched_node_vol[nid] = (round(float(g_val), 4), bool(m_val))
+                        prev = self._last_dispatched_node_vol.get(nid)
+                    prev_g = prev[0] if prev is not None else None
+                    prev_m = prev[1] if prev is not None else None
+                    q_g = round(float(g_val), 4)
+                    q_m = bool(m_val)
+                    if prev_g is None or prev_g != q_g:
+                        subprocess.run(["wpctl", "set-volume", nid, f"{g_val:.4f}"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    if prev_m is None or prev_m != q_m:
+                        subprocess.run(["wpctl", "set-mute", nid, "1" if q_m else "0"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    with self._lock:
+                        self._last_dispatched_node_vol[nid] = (q_g, q_m)
                 except Exception:
                     pass
 
@@ -3349,10 +3400,14 @@ class PipeWireManager:
             for oid in old_ids:
                 self._last_dispatched_node_vol.pop(str(oid), None)
             proc = self._submix_procs.pop(key, None)
-            if proc:
+        if proc:
+            try:
+                proc.terminate()
+                proc.wait(timeout=0.3)
+            except Exception:
                 try:
-                    proc.terminate()
-                    proc.wait(timeout=0.3)
+                    proc.kill()
+                    proc.wait(timeout=0.1)
                 except Exception:
                     pass
 
@@ -3361,11 +3416,6 @@ class PipeWireManager:
         canon_mix = self._match_mix_id(mix_id)
         vol = max(0, min(100, volume))
         is_linked = self.is_channel_linked(channel_id)
-        is_mic = False
-        with self._lock:
-            ch_obj = next((c for c in self.channels if c["id"] == channel_id), None)
-            if ch_obj and ch_obj.get("type") in ("source", "hardware") or channel_id in ("mic", "elgato_wave_xlr"):
-                is_mic = True
 
         with self._lock:
             if channel_id in self.channel_states:
@@ -3420,7 +3470,7 @@ class PipeWireManager:
             self._volume_event.wait(timeout=0.5)
             self._volume_event.clear()
 
-            if time.time() - self._last_cache_time > 5.0:
+            if time.monotonic() - self._last_cache_time > 5.0:
                 self._refresh_node_cache()
 
             with self._lock:
@@ -3449,17 +3499,27 @@ class PipeWireManager:
                 )
 
                 if is_mic_channel:
+                    from wavecontroller.engine.graph.stream_resolver import (
+                        device_target_matches,
+                        is_physical_input_port,
+                        normalize_device_target,
+                    )
+                    from .elgato_wave import is_elgato_audio_hint
                     linear_frac = max(0.0, min(1.0, float(volume_pct) / 100.0))
-                    last_v, last_m = getattr(self, "_last_mic_dispatch", (-1.0, None))
+                    if not hasattr(self, "_last_mic_dispatch_by_channel"):
+                        self._last_mic_dispatch_by_channel = {}
+                    last_v, last_m = self._last_mic_dispatch_by_channel.get(channel_id, (-1.0, None))
                     if abs(last_v - linear_frac) > 0.001 or last_m != is_muted:
-                        self._last_mic_dispatch = (linear_frac, is_muted)
+                        self._last_mic_dispatch_by_channel[channel_id] = (linear_frac, is_muted)
                         target_source_id = "@DEFAULT_AUDIO_SOURCE@"
-                        def_in = getattr(self, "default_input_device", "")
-                        clean_def = def_in.replace("alsa_card.", "").replace("alsa_input.", "").strip().lower()
+                        target_source_name = ""
+                        assigned_for_ch = self.get_assigned_apps(channel_id)
+                        def_in = getattr(self, "default_input_device", "") if not assigned_for_ch else ""
+                        clean_def = normalize_device_target(def_in)
                         ch_tokens = self._get_match_tokens(channel_id)
                         if ch_obj:
                             ch_tokens.update(self._get_match_tokens(ch_obj.get("name", "")))
-                        for a in self.get_assigned_apps(channel_id):
+                        for a in assigned_for_ch:
                             ch_tokens.update(self._get_match_tokens(a))
 
                         try:
@@ -3468,19 +3528,30 @@ class PipeWireManager:
                                 if obj.get("type") == "PipeWire:Interface:Node":
                                     props = obj.get("info", {}).get("props", {})
                                     m_class = props.get("media.class", "")
-                                    n_name = props.get("node.name", "").lower()
+                                    n_name = props.get("node.name", "")
+                                    n_name_low = n_name.lower()
                                     d_name = props.get("node.description", "").lower()
-                                    if m_class == "Audio/Source" and (n_name.startswith("alsa_input.") or props.get("device.api") == "alsa"):
-                                        if clean_def and clean_def in n_name:
+                                    if m_class == "Audio/Source" and (is_physical_input_port(n_name) or props.get("device.api") in ("alsa", "bluez5")):
+                                        if assigned_for_ch and any(device_target_matches(a, n_name) or device_target_matches(a, d_name) for a in assigned_for_ch):
                                             target_source_id = str(obj["id"])
+                                            target_source_name = n_name
                                             break
-                                        if any(t in n_name or t in d_name for t in ch_tokens if t not in ("mic", "microphone", "input", "source")):
+                                        if clean_def and device_target_matches(clean_def, n_name):
                                             target_source_id = str(obj["id"])
+                                            target_source_name = n_name
+                                            break
+                                        if any(t in n_name_low or t in d_name for t in ch_tokens if t not in ("mic", "microphone", "input", "source")):
+                                            target_source_id = str(obj["id"])
+                                            target_source_name = n_name
                                             break
                         except Exception:
                             pass
-                        is_hw_elgato = hasattr(self, "hardware_mgr") and getattr(self.hardware_mgr, "is_elgato", False)
-                        dispatch_vol = 1.00 if is_hw_elgato else linear_frac
+                        ch_is_elgato = (
+                            is_elgato_audio_hint(target_source_name)
+                            or any(is_elgato_audio_hint(a) for a in assigned_for_ch)
+                            or (not assigned_for_ch and hasattr(self, "hardware_mgr") and getattr(self.hardware_mgr, "is_elgato", False))
+                        )
+                        dispatch_vol = 1.00 if ch_is_elgato else linear_frac
                         self._dispatch_node_volume(target_source_id, dispatch_vol, is_muted)
                     continue
 
@@ -3824,7 +3895,8 @@ class PipeWireManager:
 
     def _sync_channel_audio_routing(self, channel_id: str = None, mix_id: str = None,
                                      out_ports: list = None, in_ports: list = None,
-                                     links_map: dict = None, port_meta: dict = None):
+                                     links_map: dict = None, port_meta: dict = None,
+                                     notify_peak_monitor: bool = True):
         """
         Synchronizes real PipeWire port attachments (pw-link) for all channels and mixes.
         When a channel is enabled for a mix, creates real-time patch links visible in qpwgraph.
@@ -3868,9 +3940,14 @@ class PipeWireManager:
         # Build exclusive single-owner playback port ownership map to prevent audio bleed
         port_owner_map = self._build_playback_port_owner_map(out_ports, channels_copy, port_meta)
 
+        # Build reverse incoming-links lookup ONCE per sync pass (O(all_links) instead of O(ch x mix x ports x links))
+        incoming_by_dest = {}
+        for _src_p, _dests in links_map.items():
+            for _d in _dests:
+                incoming_by_dest.setdefault(_d, []).append(_src_p)
+
         for ch in channels_to_sync:
             ch_id = ch["id"]
-            is_linked = self.is_channel_linked(ch_id)
             ch_type = ch.get("type", "sink")
             is_source_channel = (ch_type == "source") or (ch_type not in ("app", "sink", "group", "virtual") and any(k in ch_id.lower() for k in ("mic", "fefine", "fifine", "microphone", "elgato_wave_xlr", "input", "capture")))
             
@@ -3891,23 +3968,39 @@ class PipeWireManager:
                 for dev in assigned_devs:
                     input_tokens.update(self._get_match_tokens(dev))
 
-                # Include primary hardware microphone if assigned_devs is unassigned or primary mic channel
-                if not assigned_devs or ch_id in ("mic", "elgato_wave_xlr", "microphone"):
+                # Only fall back to hardware_mgr input devices when this channel has NO explicit
+                # assigned device(s). Merging every tracked secondary input device (e.g. Bluetooth
+                # headset mic, Fifine USB mic, webcam) into an already-assigned primary mic channel
+                # causes cross-mic leakage and triggers WirePlumber Bluetooth HFP mono switching.
+                if not assigned_devs:
+                    def_in_key = str(getattr(self, "default_input_device", "") or "").strip()
+                    if def_in_key:
+                        input_tokens.update(self._get_match_tokens(def_in_key))
                     if self.hardware_mgr and getattr(self.hardware_mgr, "device_name", None):
                         input_tokens.update(self._get_match_tokens(self.hardware_mgr.device_name))
-                    if self.hardware_mgr and getattr(self.hardware_mgr, "input_devices", None):
+                    if not input_tokens and self.hardware_mgr and getattr(self.hardware_mgr, "input_devices", None):
                         for in_dev in self.hardware_mgr.input_devices:
                             dev_name = in_dev.get("name") or in_dev.get("description")
                             if dev_name:
                                 input_tokens.update(self._get_match_tokens(dev_name))
 
+                from wavecontroller.engine.graph.stream_resolver import device_target_matches
                 matched_ports = []
                 for p in out_ports:
                     p_clean = re.sub(r'^\s*\d+\s+', '', p).strip()
-                    if p_clean.startswith(("output.WaveController_", "WaveController_", "v4l2_", "libcamera_")) or ":monitor_" in p_clean:
+                    if p_clean.startswith((
+                        "output.WaveController_",
+                        "WaveController_",
+                        "v4l2_",
+                        "libcamera_",
+                        "bluez_input_internal.",
+                        "bluez_capture_internal.",
+                    )) or ":monitor_" in p_clean:
                         continue
                     if ":capture_" in p_clean:
-                        if self._port_matches_tokens(p, input_tokens, port_meta):
+                        if assigned_devs and any(device_target_matches(dev, p_clean) for dev in assigned_devs):
+                            matched_ports.append(p)
+                        elif self._port_matches_tokens(p, input_tokens, port_meta):
                             matched_ports.append(p)
 
                 # Direct hardware fallback: if primary mic channel still has no matched ports,
@@ -3958,7 +4051,7 @@ class PipeWireManager:
                         for linked_dest in list(src_links):
                             dest_clean = re.sub(r'^\d+\s+', '', linked_dest).strip()
                             dest_target = linked_dest.split()[0] if linked_dest and linked_dest.split()[0].isdigit() else linked_dest
-                            if dest_clean.startswith("alsa_output.") and ":playback_" in dest_clean:
+                            if dest_clean.startswith(("alsa_output.", "bluez_output.")) and not dest_clean.startswith("bluez_output_internal.") and ":playback_" in dest_clean:
                                 pw_unlink_ports(src_target, dest_target)
                             # Also sever direct links to mix sinks (prevent unattenuated bypass leaks)
                             elif (
@@ -4077,13 +4170,17 @@ class PipeWireManager:
                     for dest_p in lb_in_ports:
                         dest_target = dest_p.split()[0] if dest_p and dest_p.split()[0].isdigit() else dest_p
                         dest_clean = re.sub(r'^\d+\s+', '', dest_p).strip()
-                        for src_p, dests in links_map.items():
-                            src_target = src_p.split()[0] if src_p and src_p.split()[0].isdigit() else src_p
-                            src_clean = re.sub(r'^\d+\s+', '', src_p).strip()
-                            dest_match = (dest_p in dests or dest_target in dests or dest_clean in dests)
-                            src_in_ch = (src_p in clean_ch_ports or src_target in clean_ch_ports or src_clean in clean_ch_ports)
-                            if dest_match and not src_in_ch:
-                                pw_unlink_ports(src_target, dest_target)
+                        seen_srcs = set()
+                        for key_d in (dest_p, dest_target, dest_clean):
+                            for src_p in incoming_by_dest.get(key_d, ()):
+                                if src_p in seen_srcs:
+                                    continue
+                                seen_srcs.add(src_p)
+                                src_target = src_p.split()[0] if src_p and src_p.split()[0].isdigit() else src_p
+                                src_clean = re.sub(r'^\d+\s+', '', src_p).strip()
+                                src_in_ch = (src_p in clean_ch_ports or src_target in clean_ch_ports or src_clean in clean_ch_ports)
+                                if not src_in_ch:
+                                    pw_unlink_ports(src_target, dest_target)
 
                     # Link Stage 1: Effective Channel Output (processed FX or raw) -> Loopback Input
                     if effective_ch_out_ports:
@@ -4186,7 +4283,7 @@ class PipeWireManager:
         self._publish_wireplumber_route_guard()
 
         # Synchronize physical output target devices for all Sink mixes
-        self._sync_mix_physical_output_routing(mix_id, out_ports, in_ports)
+        self._sync_mix_physical_output_routing(mix_id, out_ports, in_ports, links_map=links_map)
 
         # Strict Channel-to-Mix Isolation: Ensure that applications actively assigned to a channel strip
         # do NOT bypass their channel's faders by linking directly to mix sinks.
@@ -4227,7 +4324,8 @@ class PipeWireManager:
                                     pw_unlink_ports(src_target, dest_target)
 
             self._sync_unassigned_app_streams(out_ports=out_ports, in_ports=in_ports, links_map=fresh_links, port_meta=port_meta)
-            self._notify_peak_monitor_refresh()
+            if notify_peak_monitor:
+                self._notify_peak_monitor_refresh()
         except Exception:
             pass
 
@@ -4260,7 +4358,7 @@ class PipeWireManager:
         except Exception:
             return {}
 
-    def _sync_mix_physical_output_routing(self, mix_id: str = None, out_ports: list = None, in_ports: list = None):
+    def _sync_mix_physical_output_routing(self, mix_id: str = None, out_ports: list = None, in_ports: list = None, links_map: dict = None):
         """
         Routes WaveController Sink mixes (e.g. Personal Mix, Guest Mix)
         to their designated physical output target devices via pw-link.
@@ -4269,7 +4367,8 @@ class PipeWireManager:
         if hasattr(self, "sink_manager") and self.sink_manager:
             with self._lock:
                 mixes_copy = list(self.mixes)
-            links_map = self._get_pw_links_map()
+            if links_map is None:
+                links_map = self._get_pw_links_map()
             self.sink_manager.sync_physical_output_routing(
                 mixes_copy,
                 mix_id=mix_id,
@@ -4296,12 +4395,17 @@ class PipeWireManager:
     def get_channel_volume(self, channel_id: str, mix_id: str) -> int:
         return self.get_channel_state(channel_id, mix_id).get("volume", 80)
 
-    def add_channel(self, name: str, icon: str = None, ch_type: str = "sink", assigned_apps: list = None, sync_meter: bool = False, expose_sink: bool = False, category: str = None, steam_app_id: str = None) -> dict:
+    def add_channel(self, name: str, icon: str = None, ch_type: str = "sink", assigned_apps: list = None, sync_meter: bool = False, expose_sink: bool = False, category: str = None, steam_app_id: str = None, subtitle: str = None) -> dict:
         with self._lock:
-            ch_id = re.sub(r'[^a-z0-9_]+', '_', name.lower()).strip('_') or f"ch_{len(self.channels)}"
-            existing_ids = [c["id"] for c in self.channels]
-            if ch_id in existing_ids:
-                ch_id = f"{ch_id}_{len(self.channels)}"
+            clean_subtitle = str(subtitle or "").strip()
+            id_seed = f"{name}_{clean_subtitle}" if clean_subtitle else name
+            base_id = re.sub(r'[^a-z0-9_]+', '_', id_seed.lower()).strip('_') or f"ch_{len(self.channels)}"
+            ch_id = base_id
+            existing_ids = {c["id"] for c in self.channels}
+            suffix_idx = 2
+            while ch_id in existing_ids:
+                ch_id = f"{base_id}_{suffix_idx}"
+                suffix_idx += 1
 
             resolved_icon = icon or self.resolve_icon_for_app(name)
             s_aid = str(steam_app_id or "").strip() or resolve_steam_app_id(name)
@@ -4328,6 +4432,8 @@ class PipeWireManager:
                 "sync_meter": sync_meter,
                 "expose_sink": bool(expose_sink)
             }
+            if clean_subtitle:
+                new_ch["subtitle"] = clean_subtitle
             if is_game:
                 new_ch["category"] = "game"
                 if s_aid:
@@ -4467,8 +4573,13 @@ class PipeWireManager:
             except Exception:
                 pass
 
+            # Granularly reap only exact loopbacks for this channel_id (never prefix-collide e.g. mic vs mic_2)
             try:
-                subprocess.run(["pkill", "-f", f"WaveController_submix_{channel_id}_"], stderr=subprocess.DEVNULL)
+                with self._lock:
+                    mix_ids_snap = [m["id"] for m in self.mixes]
+                for m_id in mix_ids_snap:
+                    pat = f"WaveController_submix_{re.escape(channel_id)}_{re.escape(m_id)}( |$)"
+                    subprocess.run(["pkill", "-f", pat], stderr=subprocess.DEVNULL)
             except Exception:
                 pass
 
@@ -4547,7 +4658,7 @@ class PipeWireManager:
                     pass
 
             self._refresh_node_cache()
-            self._ensure_virtual_mix_nodes()
+            self._ensure_virtual_mix_nodes(sync_routing=False)
             if was_system_default and config_manager.get("system_defaults_enabled", False):
                 self._restore_physical_system_default("sink")
             self._sync_channel_audio_routing()
@@ -4689,7 +4800,7 @@ class PipeWireManager:
             self._volume_event.set()
 
         def _bg_mix_provision():
-            self._ensure_virtual_mix_nodes()
+            self._ensure_virtual_mix_nodes(sync_routing=False)
             self._publish_wireplumber_route_guard()
             self._refresh_node_cache()
             self._sync_channel_audio_routing(mix_id=mix_id)
@@ -4716,14 +4827,9 @@ class PipeWireManager:
                     self._save_state_to_config(immediate=True)
 
                     def _bg_mix_update():
-                        self._ensure_virtual_mix_nodes()
+                        self._ensure_virtual_mix_nodes(sync_routing=False)
                         self._refresh_node_cache()
                         self._sync_channel_audio_routing(mix_id=mix_id)
-                        if target_device is not None and hasattr(self, "_sync_monitor_output_links"):
-                            try:
-                                self._sync_monitor_output_links()
-                            except Exception:
-                                pass
 
                     threading.Thread(target=_bg_mix_update, daemon=True).start()
                     return True
@@ -4998,10 +5104,13 @@ class PipeWireManager:
                     except Exception:
                         pass
 
+            # Granularly reap only exact loopbacks for this mix_id (never prefix-collide e.g. chat vs chat_mix)
             try:
-                subprocess.run(["pkill", "-f", f"WaveController_submix_.*_{mix_id}"], stderr=subprocess.DEVNULL)
+                pat = f"WaveController_submix_.*_{re.escape(mix_id)}( |$)"
+                subprocess.run(["pkill", "-f", pat], stderr=subprocess.DEVNULL)
                 if canon_mix != mix_id:
-                    subprocess.run(["pkill", "-f", f"WaveController_submix_.*_{canon_mix}"], stderr=subprocess.DEVNULL)
+                    pat_c = f"WaveController_submix_.*_{re.escape(canon_mix)}( |$)"
+                    subprocess.run(["pkill", "-f", pat_c], stderr=subprocess.DEVNULL)
             except Exception:
                 pass
 
@@ -5047,6 +5156,7 @@ class PipeWireManager:
         threading.Thread(target=_bg_mix_teardown, daemon=True).start()
 
     _ICON_RESOLUTION_CACHE = {}
+    _ICON_NEGATIVE_CACHE = {}
 
     @staticmethod
     def resolve_icon_for_app(app_name: str) -> str:
@@ -5060,6 +5170,13 @@ class PipeWireManager:
         cached = PipeWireManager._ICON_RESOLUTION_CACHE.get(app_low)
         if cached and cached != "audio-x-generic-symbolic":
             return cached
+        neg_ts = PipeWireManager._ICON_NEGATIVE_CACHE.get(app_low)
+        if neg_ts is not None and (time.monotonic() - neg_ts) < 30.0:
+            return "audio-x-generic-symbolic"
+        if len(PipeWireManager._ICON_RESOLUTION_CACHE) > 512:
+            PipeWireManager._ICON_RESOLUTION_CACHE.clear()
+        if len(PipeWireManager._ICON_NEGATIVE_CACHE) > 512:
+            PipeWireManager._ICON_NEGATIVE_CACHE.clear()
 
         # 1. Exact / Known application mappings
         res = None
@@ -5162,7 +5279,7 @@ class PipeWireManager:
                 except Exception:
                     pass
 
-        PipeWireManager._ICON_RESOLUTION_CACHE[app_low] = "audio-x-generic-symbolic"
+        PipeWireManager._ICON_NEGATIVE_CACHE[app_low] = time.monotonic()
         return "audio-x-generic-symbolic"
 
     def get_app_volume(self, app_name: str) -> int:
@@ -5394,18 +5511,23 @@ class PipeWireManager:
             log.info(f"[WaveController.PipeWire] Removing source channel '{ch_id}' tied to removed device '{device_key}'")
             self.remove_channel(ch_id)
 
-        # 2. Identify associated sink mixes (e.g. personal mix)
-        to_remove_mix = []
-        for mx in list(self.mixes):
-            if mx.get("type") == "sink":
-                m_id = mx["id"]
-                tgt = str(mx.get("target_device", "")).lower().strip()
-                if dev_k_low in tgt or (dev_name and dev_name in tgt) or (m_id in ("personal", "personal_mix") and ("elgato" in dev_k_low or "wave" in dev_k_low)):
-                    to_remove_mix.append(m_id)
+        # 2. Unassign (do NOT delete!) custom sink mixes targeting this secondary device
+        # Only auto-provisioned primary personal mixes tied to a removed primary device are deleted
+        # (handled by remove_default_device_channels_and_mix). Custom mixes like OBS Mix keep all
+        # their submix faders and routing intact with target_device reset to "none".
+        unassigned_mixes = []
+        with self._lock:
+            for mx in self.mixes:
+                if mx.get("type") == "sink":
+                    m_id = mx["id"]
+                    tgt = str(mx.get("target_device", "")).lower().strip()
+                    if tgt and tgt not in ("none", "default") and (dev_k_low in tgt or tgt in dev_k_low or (dev_name and dev_name in tgt)):
+                        mx["target_device"] = "none"
+                        self._mix_node_ids_cache.pop(m_id, None)
+                        unassigned_mixes.append(m_id)
 
-        for m_id in to_remove_mix:
-            log.info(f"[WaveController.PipeWire] Removing sink mix '{m_id}' tied to removed device '{device_key}'")
-            self.remove_mix(m_id)
+        for m_id in unassigned_mixes:
+            log.info(f"[WaveController.PipeWire] Unassigned target_device on sink mix '{m_id}' after secondary device '{device_key}' was removed (preserving mix)")
 
         with self._lock:
             if dev_k_low in str(self.default_input_device).lower():

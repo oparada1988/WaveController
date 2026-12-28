@@ -28,34 +28,53 @@ from wavecontroller.utils.logger import get_logger
 log = get_logger("NativeDSPClient")
 
 
+_DSP_BIN_CACHE_LOCK = threading.Lock()
+_DSP_BIN_CACHE_KEY: Optional[tuple] = None
+_DSP_BIN_CACHE_VAL: Optional[str] = None
+_DSP_BIN_CACHE_TS: float = 0.0
+
+
 def find_dsp_host_binary() -> Optional[str]:
-    """Locates the compiled `wavecontroller-dsp-host` binary, or None if disabled/missing."""
+    """Locates the compiled `wavecontroller-dsp-host` binary, or None if disabled/missing (cached 30s)."""
+    global _DSP_BIN_CACHE_KEY, _DSP_BIN_CACHE_VAL, _DSP_BIN_CACHE_TS
     if os.environ.get("WAVECONTROLLER_DISABLE_NATIVE_DSP_HOST") == "1":
         return None
 
     override = os.environ.get("WAVECONTROLLER_DSP_HOST_BIN", "").strip()
+    cache_key = (override, os.environ.get("PATH", ""))
+    now = time.monotonic()
+    with _DSP_BIN_CACHE_LOCK:
+        if _DSP_BIN_CACHE_KEY == cache_key and (now - _DSP_BIN_CACHE_TS) < 30.0:
+            if _DSP_BIN_CACHE_VAL is None or os.path.isfile(_DSP_BIN_CACHE_VAL):
+                return _DSP_BIN_CACHE_VAL
+
+    resolved: Optional[str] = None
     if override and os.path.isfile(override) and os.access(override, os.X_OK):
-        return override
+        resolved = override
+    else:
+        here = Path(__file__).resolve()
+        app_root = here.parent.parent.parent.parent  # repo root or ~/.local/share/wavecontroller
+        candidates = [
+            app_root / "bin" / "wavecontroller-dsp-host",
+            app_root / "native" / "dsp-host" / "target" / "release" / "wavecontroller-dsp-host",
+            app_root / "native" / "dsp-host" / "target" / "debug" / "wavecontroller-dsp-host",
+            Path.home() / ".local" / "share" / "wavecontroller" / "bin" / "wavecontroller-dsp-host",
+            Path.home() / ".local" / "bin" / "wavecontroller-dsp-host",
+            Path("/usr/lib/wavecontroller/wavecontroller-dsp-host"),
+            Path("/usr/libexec/wavecontroller-dsp-host"),
+        ]
+        for p in candidates:
+            if p.is_file() and os.access(p, os.X_OK):
+                resolved = str(p)
+                break
+        if resolved is None:
+            resolved = shutil.which("wavecontroller-dsp-host")
 
-    here = Path(__file__).resolve()
-    app_root = here.parent.parent.parent.parent  # repo root or ~/.local/share/wavecontroller
-    candidates = [
-        app_root / "bin" / "wavecontroller-dsp-host",
-        app_root / "native" / "dsp-host" / "target" / "release" / "wavecontroller-dsp-host",
-        app_root / "native" / "dsp-host" / "target" / "debug" / "wavecontroller-dsp-host",
-        Path.home() / ".local" / "share" / "wavecontroller" / "bin" / "wavecontroller-dsp-host",
-        Path.home() / ".local" / "bin" / "wavecontroller-dsp-host",
-        Path("/usr/lib/wavecontroller/wavecontroller-dsp-host"),
-        Path("/usr/libexec/wavecontroller-dsp-host"),
-    ]
-    for p in candidates:
-        if p.is_file() and os.access(p, os.X_OK):
-            return str(p)
-
-    which = shutil.which("wavecontroller-dsp-host")
-    if which:
-        return which
-    return None
+    with _DSP_BIN_CACHE_LOCK:
+        _DSP_BIN_CACHE_KEY = cache_key
+        _DSP_BIN_CACHE_VAL = resolved
+        _DSP_BIN_CACHE_TS = now
+    return resolved
 
 
 def probe_plugin(
@@ -341,6 +360,18 @@ class NativeChannelDSPClient:
 
     def _handle_unexpected_crash(self, returncode: int) -> None:
         sig_desc = f"signal {-returncode}" if returncode < 0 else f"exit code {returncode}"
+        now = time.monotonic()
+        with self._lock:
+            recent = [t for t in getattr(self, "_crash_timestamps", []) if (now - t) < 30.0]
+            recent.append(now)
+            self._crash_timestamps = recent
+            if len(recent) > 4:
+                log.error(
+                    f"[NativeDSP:{self.channel_id}] Host crashed {len(recent)} times within 30s "
+                    f"({sig_desc}); halting auto-respawn to prevent crash loop."
+                )
+                return
+
         log.error(
             f"[NativeDSP:{self.channel_id}] Host process crashed ({sig_desc}); "
             "engaging crash-isolated auto-bypass recovery..."

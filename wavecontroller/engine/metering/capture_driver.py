@@ -13,6 +13,11 @@ import logging
 import subprocess
 import threading
 
+try:
+    import numpy as _np
+except ImportError:
+    _np = None
+
 log = logging.getLogger("WaveController.PeakMonitor")
 
 # pw-record writes a Sun AU header (".snd", or "dns." when little-endian) before PCM sent to a pipe.
@@ -65,10 +70,10 @@ def open_pw_record(node_name: str, target: str = None, channels: int = 2, is_sin
         '--latency=20ms'
     ]
     is_target_sink = is_sink or bool(target and ('sink' in target.lower() or 'wavecontroller_submix_' in target.lower() or 'wavecontroller_channel_' in target.lower()))
-    is_target_alsa_source = bool(target and target.lower().startswith('alsa_input.'))
+    is_target_phys_source = bool(target and target.lower().startswith(('alsa_input.', 'bluez_input.')))
     if is_target_sink:
         cmd.extend(['-P', 'stream.capture.sink=true'])
-    if target and (is_target_sink or is_target_alsa_source):
+    if target and (is_target_sink or is_target_phys_source):
         cmd.extend(['--target', target])
     cmd.append('-')
     proc = None
@@ -178,11 +183,39 @@ def drain_and_calc_peaks_with_activity(
 
     # Analyze the most recent audio window (up to last 8192 bytes ≈ 42ms)
     window = combined[-8192:] if len(combined) > 8192 else combined
+    if _np is not None:
+        arr = _np.frombuffer(window, dtype="<i2")
+        n_samples = int(arr.size)
+        if n_samples < 1:
+            return 0.0, 0.0, True, False
+        has_signal = bool(_np.any(arr))
+        if not has_signal:
+            return 0.0, 0.0, True, False
+        if channels == 1:
+            f = arr.astype(_np.float32)
+            rms = math.sqrt(float(_np.dot(f, f)) / n_samples) / 32768.0
+            peak_raw = float(_np.max(_np.abs(f))) / 32768.0
+            val = calc_perceptual_peak(peak_raw, rms)
+            return val, val, True, True
+        n_pairs = n_samples // 2
+        if n_pairs < 1:
+            return 0.0, 0.0, True, True
+        stereo = arr[: n_pairs * 2].reshape(n_pairs, 2).astype(_np.float32)
+        left_ch = stereo[:, 0]
+        right_ch = stereo[:, 1]
+        rms_l = math.sqrt(float(_np.dot(left_ch, left_ch)) / n_pairs) / 32768.0
+        rms_r = math.sqrt(float(_np.dot(right_ch, right_ch)) / n_pairs) / 32768.0
+        peak_l_raw = float(_np.max(_np.abs(left_ch))) / 32768.0
+        peak_r_raw = float(_np.max(_np.abs(right_ch))) / 32768.0
+        return calc_perceptual_peak(peak_l_raw, rms_l), calc_perceptual_peak(peak_r_raw, rms_r), True, True
+
     samples = array.array('h', window)
     n_samples = len(samples)
     if n_samples < 1:
         return 0.0, 0.0, True, False
     has_signal = any(samples)
+    if not has_signal:
+        return 0.0, 0.0, True, False
 
     # Mono 1-channel capture
     if channels == 1:

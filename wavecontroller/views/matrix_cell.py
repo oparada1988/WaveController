@@ -50,7 +50,6 @@ class MatrixCell(Gtk.Box):
         if target_state == "active":
             self.is_active = True
             self.remove_css_class("matrix-cell-empty")
-            self.remove_css_class("matrix-cell-incompatible")
             self.remove_css_class("matrix-cell-placeholder")
             self.add_css_class("matrix-cell-card")
 
@@ -91,7 +90,6 @@ class MatrixCell(Gtk.Box):
             # Compatible but unrouted slot: render '+' button
             self.is_active = False
             self.remove_css_class("matrix-cell-card")
-            self.remove_css_class("matrix-cell-incompatible")
             self.remove_css_class("matrix-cell-placeholder")
             self.remove_css_class("muted")
             self.add_css_class("matrix-cell-empty")
@@ -118,7 +116,6 @@ class MatrixCell(Gtk.Box):
             # Incompatible stream type: solid matching placeholder card (same color/border as channel card)
             self.is_active = False
             self.remove_css_class("matrix-cell-empty")
-            self.remove_css_class("matrix-cell-incompatible")
             self.remove_css_class("muted")
             self.add_css_class("matrix-cell-card")
             self.add_css_class("matrix-cell-placeholder")

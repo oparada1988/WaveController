@@ -27,7 +27,7 @@ class BootPackagingContractTests(unittest.TestCase):
         run_targets = set(re.findall(r'RUN\+="(.*?)"', data_rules))
         self.assertEqual(run_targets, {"/usr/bin/wavecontroller-hw-init"})
 
-        for pid in ("007d", "00b6", "0070", "0088"):
+        for pid in ("007d", "00b6", "00b4", "0070", "00ca", "006e", "0098", "00a6", "00c7"):
             self.assertRegex(
                 data_rules,
                 rf'ACTION=="add",\s*SUBSYSTEM=="usb".*ATTRS\{{idProduct\}}=="{pid}".*TEST=="/usr/bin/wavecontroller-hw-init".*RUN\+="/usr/bin/wavecontroller-hw-init"',

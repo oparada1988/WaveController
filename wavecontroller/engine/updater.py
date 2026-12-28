@@ -22,12 +22,10 @@ import platform
 import re
 import shlex
 import shutil
-import stat
 import subprocess
 import tarfile
 import tempfile
 import threading
-import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -181,20 +179,6 @@ def find_cargo_binary() -> Optional[Path]:
 def has_libpipewire_dev(path_env: str) -> bool:
     env = dict(os.environ)
     env["PATH"] = path_env
-    # Mirror native/*/build.sh: inject GCC builtin include dir so bindgen finds stddef.h/stdarg.h
-    if not env.get("BINDGEN_EXTRA_CLANG_ARGS") and shutil.which("gcc"):
-        try:
-            gcc_inc = subprocess.check_output(
-                ["gcc", "-print-file-name=include"],
-                stdin=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                text=True,
-                timeout=5,
-            ).strip()
-            if gcc_inc and os.path.isdir(gcc_inc):
-                env["BINDGEN_EXTRA_CLANG_ARGS"] = f"-isystem {gcc_inc}"
-        except Exception:
-            pass
     try:
         res = subprocess.run(
             ["pkg-config", "--exists", "libpipewire-0.3"],
@@ -315,6 +299,123 @@ def releases_web_url(repo: str) -> str:
     return f"https://github.com/{repo}/releases"
 
 
+def dist_version_url(repo: str) -> str:
+    """Returns the atomic `dist` branch version URL published alongside release artifacts."""
+    return f"https://raw.githubusercontent.com/{repo}/refs/heads/dist/version"
+
+
+def dist_artifact_url(repo: str, filename: str, version_tag: str = "") -> str:
+    """
+    Returns a cache-busted `dist` branch artifact URL keyed to `version_tag` so
+    GitHub Raw edge caches cannot serve stale archives or binaries from an earlier release.
+    """
+    ver = urllib.parse.quote(version_tag.strip(), safe="") if version_tag else ""
+    base = f"https://raw.githubusercontent.com/{repo}/refs/heads/dist/{filename}"
+    return f"{base}?v={ver}" if ver else base
+
+
+def detect_rust_target() -> Optional[str]:
+    """
+    Detects the host architecture + C library tuple for pre-built native sidecar selection
+    (e.g. `x86_64-gnu`, `aarch64-gnu`, `x86_64-musl`, `aarch64-musl`), or None if unsupported.
+    """
+    arch = platform.machine().lower()
+    if arch in ("x86_64", "amd64"):
+        arch_short = "x86_64"
+    elif arch in ("aarch64", "arm64"):
+        arch_short = "aarch64"
+    else:
+        return None
+
+    is_musl = False
+    try:
+        env = dict(os.environ)
+        env["LC_ALL"] = "C"
+        res = subprocess.run(
+            ["ldd", "--version"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=env,
+            timeout=5,
+            check=False,
+        )
+        combined = f"{res.stdout or ''}\n{res.stderr or ''}".lower()
+        is_musl = "musl" in combined
+    except Exception:
+        is_musl = False
+
+    libc = "musl" if is_musl else "gnu"
+    return f"{arch_short}-{libc}"
+
+
+def is_ldd_output_compatible(exit_ok: bool, stdout: str, stderr: str) -> bool:
+    """
+    Evaluates `LC_ALL=C ldd -r` output for runtime compatibility.
+    On glibc Linux, `ldd` can exit 0 even when printing `=> not found` or
+    `version 'GLIBC_2.39' not found`, so output text must be checked strictly.
+    """
+    if not exit_ok:
+        return False
+    combined = f"{stdout}\n{stderr}".lower()
+    return (
+        "not found" not in combined
+        and "undefined symbol" not in combined
+        and "not a dynamic executable" not in combined
+    )
+
+
+def check_binary_runtime_compatibility(binary_path: Path, ulog: UpdaterLogger) -> bool:
+    """
+    Runs `LC_ALL=C ldd -r` against a candidate pre-built sidecar binary to verify all
+    shared libraries (`libpipewire-0.3`, `GLIBC_*`, etc.) and symbols resolve cleanly.
+    """
+    try:
+        os.chmod(binary_path, 0o755)
+    except OSError:
+        pass
+    try:
+        env = dict(os.environ)
+        env["LC_ALL"] = "C"
+        res = subprocess.run(
+            ["ldd", "-r", str(binary_path)],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=env,
+            timeout=15,
+            check=False,
+        )
+    except Exception as e:
+        ulog.line(
+            f"[WaveController Updater] Could not run ldd compatibility check on "
+            f"{binary_path.name} ({e}); falling back to source build."
+        )
+        return False
+
+    stdout = res.stdout or ""
+    stderr = res.stderr or ""
+    if is_ldd_output_compatible(res.returncode == 0, stdout, stderr):
+        return True
+
+    diag = [
+        line.strip()
+        for line in (stdout.splitlines() + stderr.splitlines())
+        if any(
+            tok in line.lower()
+            for tok in ("not found", "undefined symbol", "not a dynamic executable")
+        )
+    ][:5]
+    detail = " | ".join(diag) if diag else stderr.strip()
+    ulog.line(
+        f"[WaveController Updater] Pre-built {binary_path.name} failed runtime compatibility check "
+        f"(exit={res.returncode}): {detail}"
+    )
+    return False
+
+
 def fetch_remote_version(repo: str, timeout: float = 12.0) -> str:
     """
     Fetches the latest published updater version atomically from
@@ -327,7 +428,7 @@ def fetch_remote_version(repo: str, timeout: float = 12.0) -> str:
     """
     headers = {"User-Agent": USER_AGENT, "Cache-Control": "no-cache"}
     for version_url in (
-        f"https://raw.githubusercontent.com/{repo}/refs/heads/dist/version",
+        dist_version_url(repo),
         f"https://raw.githubusercontent.com/{repo}/refs/heads/main/version",
     ):
         try:
@@ -481,20 +582,44 @@ def extract_tar_safely(tar_path: Path, extract_dir: Path) -> Path:
             dest_path = (target_root / member.name).resolve()
             if target_root != dest_path and target_root not in dest_path.parents:
                 raise RuntimeError("Native sidecar archive contains unsafe file paths.")
-        tf.extractall(target_root)
+        if hasattr(tarfile, "data_filter"):
+            tf.extractall(target_root, filter="data")
+        else:
+            tf.extractall(target_root)
     return target_root
 
 
-def prebuilt_sidecar_release_urls(repo: str, remote_version: str) -> list[tuple[str, str]]:
-    """Returns candidate `(tarball_url, sha256_url)` pairs for x86_64 prebuilt sidecars."""
+def prebuilt_sidecar_release_urls(
+    repo: str,
+    remote_version: str,
+    rust_target: Optional[str] = None,
+) -> list[tuple[str, str]]:
+    """
+    Returns ordered candidate `(tarball_url, sha256_url)` pairs for pre-built native sidecars:
+      1. Atomic `dist` branch archive matching `rust_target` (cache-busted by `remote_version`),
+      2. Backwards-compatible GitHub Releases fallback on `x86_64-gnu`.
+    """
     clean_ver = remote_version.strip().lstrip("vV")
-    asset = "wavecontroller-native-linux-x86_64.tar.gz"
-    urls = []
-    if clean_ver:
-        base = f"https://github.com/{repo}/releases/download/v{clean_ver}/{asset}"
-        urls.append((base, f"{base}.sha256"))
-    latest = f"https://github.com/{repo}/releases/latest/download/{asset}"
-    urls.append((latest, f"{latest}.sha256"))
+    target = rust_target if rust_target is not None else detect_rust_target()
+    urls: list[tuple[str, str]] = []
+
+    if target:
+        dist_archive = f"wavecontroller-native-{target}.tar.gz"
+        urls.append(
+            (
+                dist_artifact_url(repo, dist_archive, clean_ver),
+                dist_artifact_url(repo, f"{dist_archive}.sha256", clean_ver),
+            )
+        )
+
+    if target in (None, "x86_64-gnu"):
+        asset = "wavecontroller-native-linux-x86_64.tar.gz"
+        if clean_ver:
+            base = f"https://github.com/{repo}/releases/download/v{clean_ver}/{asset}"
+            urls.append((base, f"{base}.sha256"))
+        latest = f"https://github.com/{repo}/releases/latest/download/{asset}"
+        urls.append((latest, f"{latest}.sha256"))
+
     return urls
 
 
@@ -505,27 +630,38 @@ def download_prebuilt_sidecars(
     needed_binaries: tuple[str, ...],
     on_install_progress: Callable[[float], None],
     ulog: UpdaterLogger,
+    rust_target: Optional[str] = None,
 ) -> dict[str, Path]:
     """
-    Best-effort download of SHA256-verified prebuilt x86_64 native sidecars
-    (`wavecontroller-pw-control`, `wavecontroller-dsp-host`) from GitHub Releases
-    when local Rust/libpipewire-0.3-dev are unavailable. Always non-fatal.
+    Downloads, SHA256-verifies, safely extracts, and `ldd -r`-checks pre-built native sidecars
+    (`wavecontroller-pw-control`, `wavecontroller-dsp-host`) from the `dist` branch (with
+    GitHub Releases fallback). Always non-fatal; any missing or incompatible binary falls back
+    cleanly to local Cargo compilation or standard CLI/filter-chain fallbacks.
     """
     if not needed_binaries:
         return {}
-    arch = platform.machine().lower()
-    if arch not in ("x86_64", "amd64"):
+
+    target = rust_target if rust_target is not None else detect_rust_target()
+    if not target:
         ulog.line(
-            f"[WaveController Updater] Skipping prebuilt x86_64 sidecars on architecture '{arch}'."
+            f"[WaveController Updater] Unsupported architecture '{platform.machine()}'; "
+            "skipping pre-built native sidecars."
         )
         return {}
 
+    ulog.line(f"[WaveController Updater] Checking pre-built native sidecars for target '{target}'...")
     dest_dir.mkdir(parents=True, exist_ok=True)
-    for tar_url, sha_url in prebuilt_sidecar_release_urls(repo, remote_version):
-        tar_path = dest_dir / "native-sidecars.tar.gz"
+    for idx, (tar_url, sha_url) in enumerate(
+        prebuilt_sidecar_release_urls(repo, remote_version, rust_target=target)
+    ):
+        tar_path = dest_dir / f"native-sidecars-{idx}.tar.gz"
+        out_dir = dest_dir / f"extracted-{idx}"
         try:
             remote_sha = _fetch_remote_sha256(sha_url, timeout=15.0)
-            req = urllib.request.Request(tar_url, headers={"User-Agent": USER_AGENT})
+            req = urllib.request.Request(
+                tar_url,
+                headers={"User-Agent": USER_AGENT, "Cache-Control": "no-cache"},
+            )
             with urllib.request.urlopen(req, timeout=90.0) as resp:
                 expected = resp.headers.get("Content-Length")
                 total_len = int(expected.strip()) if expected and expected.strip().isdigit() else 0
@@ -538,29 +674,35 @@ def download_prebuilt_sidecars(
                         fp.write(chunk)
                         read_bytes += len(chunk)
                         if total_len > 0:
-                            on_install_progress(0.30 + 0.44 * min(1.0, read_bytes / total_len))
+                            on_install_progress(0.18 + 0.50 * min(1.0, read_bytes / total_len))
             if compute_file_sha256(tar_path) != remote_sha:
                 ulog.line(
-                    f"[WaveController Updater] WARN: Prebuilt sidecar SHA256 mismatch for {tar_url}; skipping."
+                    f"[WaveController Updater] WARN: Pre-built sidecar SHA256 mismatch for {tar_url}; skipping."
                 )
                 tar_path.unlink(missing_ok=True)
                 continue
 
-            out_dir = dest_dir / "extracted"
             extract_tar_safely(tar_path, out_dir)
             found: dict[str, Path] = {}
             for name in needed_binaries:
                 cand = out_dir / name
                 if cand.is_file():
-                    found[name] = cand
+                    if check_binary_runtime_compatibility(cand, ulog):
+                        found[name] = cand
+                    else:
+                        ulog.line(
+                            f"[WaveController Updater] Rejecting incompatible pre-built {name}; "
+                            "will fall back to source build if toolchain is available."
+                        )
             if found:
                 ulog.line(
-                    f"[WaveController Updater] Downloaded & verified prebuilt sidecars: {', '.join(found.keys())}"
+                    f"[WaveController Updater] Verified & accepted pre-built sidecars ({target}): "
+                    f"{', '.join(found.keys())}"
                 )
                 return found
         except Exception as e:
             ulog.line(
-                f"[WaveController Updater] Prebuilt sidecars not available at {tar_url} ({e})."
+                f"[WaveController Updater] Pre-built sidecars unavailable at {tar_url} ({e})."
             )
             tar_path.unlink(missing_ok=True)
     return {}
@@ -880,39 +1022,87 @@ def list_changed_system_files(
     return tuple(changed)
 
 
-def _check_system_files_changed(source_root: Path) -> bool:
-    return bool(list_changed_system_files(source_root))
+def parse_system_files_manifest(raw: str) -> dict[str, str]:
+    """Parses `dist/system-files.sha256` (`<sha256>  <rel_path>`) into `{rel_path: sha256}`."""
+    manifest: dict[str, str] = {}
+    for line in (raw or "").splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        parts = stripped.split(None, 1)
+        if len(parts) != 2:
+            continue
+        sha = parse_sha256_text(parts[0])
+        rel = parts[1].strip().lstrip("*")
+        if sha and rel:
+            manifest[rel] = sha
+    return manifest
 
 
 def check_remote_system_files_changed(
     repo: str,
     timeout: float = 6.0,
     specs: tuple[SystemFileSpec, ...] = SYSTEM_FILE_SPECS,
+    remote_version: str = "",
 ) -> tuple[str, ...]:
     """
     Lightweight pre-download check for Stage 1 ('Update available'):
-    compares SHA-256 of each locally present root-owned system file against
-    its counterpart on GitHub `main`. Fails open cleanly on network errors.
+    prefers the atomic single-file `dist/system-files.sha256` manifest (zero race
+    against `main`) and falls back gracefully on HTTP 404 to comparing each locally
+    present root-owned system file against `main`. Fails open cleanly on network errors.
     """
-    changed: list[str] = []
+    headers = {"User-Agent": USER_AGENT, "Cache-Control": "no-cache"}
+    local_hashes: dict[str, str] = {}
     for spec in specs:
         if not spec.system_dest.is_file():
             continue
         try:
-            local_sha = compute_file_sha256(spec.system_dest)
+            local_hashes[spec.rel_path] = compute_file_sha256(spec.system_dest)
         except OSError:
+            continue
+
+    if not local_hashes:
+        return ()
+
+    # Preferred atomic `dist` manifest (1 single HTTP request, strictly matches `dist/source.zip`)
+    manifest_url = dist_artifact_url(repo, "system-files.sha256", remote_version)
+    try:
+        req = urllib.request.Request(manifest_url, headers=headers)
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            manifest_raw = resp.read().decode("utf-8", errors="replace")
+        remote_manifest = parse_system_files_manifest(manifest_raw)
+        if remote_manifest:
+            changed = [
+                spec.rel_path
+                for spec in specs
+                if spec.rel_path in local_hashes
+                and spec.rel_path in remote_manifest
+                and remote_manifest[spec.rel_path] != local_hashes[spec.rel_path]
+            ]
+            return tuple(changed)
+    except urllib.error.HTTPError as e:
+        if e.code != 404:
+            return ()
+    except Exception:
+        return ()
+
+    # Legacy fallback (before `dist/system-files.sha256` exists)
+    changed_legacy: list[str] = []
+    for spec in specs:
+        local_sha = local_hashes.get(spec.rel_path)
+        if not local_sha:
             continue
         raw_url = f"https://raw.githubusercontent.com/{repo}/refs/heads/main/{spec.rel_path}"
         try:
-            req = urllib.request.Request(raw_url, headers={"User-Agent": USER_AGENT})
+            req = urllib.request.Request(raw_url, headers=headers)
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 remote_bytes = resp.read()
             remote_sha = hashlib.sha256(remote_bytes).hexdigest().lower()
             if remote_sha != local_sha:
-                changed.append(spec.rel_path)
+                changed_legacy.append(spec.rel_path)
         except Exception:
             continue
-    return tuple(changed)
+    return tuple(changed_legacy)
 
 
 def describe_system_files(
@@ -957,7 +1147,9 @@ def apply_system_files_via_pkexec(
         q_dst = shlex.quote(str(spec.system_dest))
         steps.append(f"install -D -m {mode_str} {q_src} {q_dst}")
         if spec.rel_path == "scripts/wavecontroller_hw_init.py":
-            steps.append(f"ln -sf {q_dst} /usr/bin/wavecontroller-hw-init")
+            steps.append(
+                f"if [ -w /usr/bin ]; then ln -sf {q_dst} /usr/bin/wavecontroller-hw-init; fi"
+            )
         elif spec.rel_path == "data/99-elgato-wave.rules":
             reload_udev = True
         elif spec.rel_path == "data/wavecontroller-boot.service":
@@ -993,6 +1185,12 @@ def apply_system_files_via_pkexec(
         return False, "Administrator approval cancelled — run ./install.sh --upgrade when convenient."
     err_detail = (res.stderr or res.stdout or "").strip().splitlines()
     msg = err_detail[-1] if err_detail else f"Exited with status {res.returncode}"
+    if "read-only file system" in msg.lower():
+        return (
+            False,
+            "System directories are read-only on this immutable OS — user-space update succeeded; "
+            "apply udev/boot rules via your distro's overlay/layer workflow if needed.",
+        )
     return False, f"System file update failed ({msg}) — you can still run ./install.sh --upgrade."
 
 
@@ -1021,19 +1219,28 @@ def _install_desktop_icons(install_dir: Path, data_home: Path, ulog: UpdaterLogg
         except Exception:
             pil_image = None
 
-        for res in (48, 64, 128, 256, 512):
-            res_dir = hicolor / f"{res}x{res}" / "apps"
-            res_dir.mkdir(parents=True, exist_ok=True)
-            for name in ("com.oparada.WaveController.png", "WaveController.png"):
-                dst_png = res_dir / name
+        try:
+            for res in (48, 64, 128, 256, 512):
+                res_dir = hicolor / f"{res}x{res}" / "apps"
+                res_dir.mkdir(parents=True, exist_ok=True)
+                primary_dst = res_dir / "com.oparada.WaveController.png"
+                alias_dst = res_dir / "WaveController.png"
                 if pil_image is not None:
                     try:
                         resized = pil_image.resize((res, res), Image.Resampling.LANCZOS)
-                        resized.save(dst_png)
+                        resized.save(primary_dst)
+                        shutil.copy2(primary_dst, alias_dst)
                         continue
                     except Exception:
                         pass
-                shutil.copy2(src_png, dst_png)
+                shutil.copy2(src_png, primary_dst)
+                shutil.copy2(src_png, alias_dst)
+        finally:
+            if pil_image is not None:
+                try:
+                    pil_image.close()
+                except Exception:
+                    pass
 
     subdirs = [
         hicolor / "scalable" / "apps",
@@ -1124,10 +1331,18 @@ def install_user_artifacts(
         if src_dir.is_dir():
             _atomic_swap_dir(src_dir, install_dir / dirname, {"__pycache__"})
 
-    for filename in ("main.py", "requirements.txt"):
+    for filename, mode in (
+        ("main.py", 0o755),
+        ("requirements.txt", 0o644),
+        ("repo", 0o644),
+        ("updater.sh", 0o755),
+    ):
         src_file = source_root / filename
         if src_file.is_file():
-            _atomic_copy_file(src_file, install_dir / filename)
+            _atomic_copy_file(src_file, install_dir / filename, mode=mode)
+
+    if not (install_dir / "repo").is_file():
+        _atomic_write_text(install_dir / "repo", f"{resolve_repo()}\n", mode=0o644)
 
     installed_version = read_extracted_version(source_root) or remote_version
     _atomic_write_text(install_dir / "version", f"{installed_version}\n", mode=0o644)
@@ -1328,9 +1543,8 @@ def _run_update_pipeline_inner(
 ) -> UpdateResult:
     on_event("stage_downloading", None)
 
-    cache_bust = urllib.parse.quote(remote_version.strip(), safe="")
-    zip_url = f"https://raw.githubusercontent.com/{repo}/refs/heads/dist/source.zip?v={cache_bust}"
-    sha_url = f"https://raw.githubusercontent.com/{repo}/refs/heads/dist/source.zip.sha256?v={cache_bust}"
+    zip_url = dist_artifact_url(repo, "source.zip", remote_version)
+    sha_url = dist_artifact_url(repo, "source.zip.sha256", remote_version)
 
     with tempfile.TemporaryDirectory(prefix=f"wavecontroller-update-{os.getpid()}-") as tmp_str:
         tmp_dir = Path(tmp_str)
@@ -1391,66 +1605,72 @@ def _run_update_pipeline_inner(
             )
         on_event("install_progress", 0.16)
 
-        # 4. Optional native Rust sidecar builds in persistent cache dir
+        # 4. Pre-Built-First Native Sidecars (`dist` + SHA256 + `ldd -r`), with Cargo Source Fallback
         built_sidecars: dict[str, Path] = {}
-        cargo_bin = find_cargo_binary()
-        path_env = augmented_path_env()
-        has_pw_dev = has_libpipewire_dev(path_env) if cargo_bin else False
+        sidecar_specs = (
+            ("pw-control", "wavecontroller-pw-control"),
+            ("dsp-host", "wavecontroller-dsp-host"),
+        )
+        all_sidecar_names = tuple(bin_name for _, bin_name in sidecar_specs)
 
-        if cargo_bin and has_pw_dev:
-            cache_src_dir = user_cache_dir() / "wavecontroller" / "updater-src"
-            ulog.line(
-                f"[WaveController Updater] Syncing native sidecar build cache -> {cache_src_dir}"
-            )
-            _sync_source_cache(content_root, cache_src_dir, ulog)
-            on_event("install_progress", 0.22)
+        # 4a. Try SHA256 + `ldd -r` verified pre-built sidecars FIRST (2-3s total update!)
+        prebuilt = download_prebuilt_sidecars(
+            repo=repo,
+            remote_version=extracted_version,
+            dest_dir=tmp_dir / "prebuilt-sidecars",
+            needed_binaries=all_sidecar_names,
+            on_install_progress=lambda p: on_event("install_progress", p),
+            ulog=ulog,
+        )
+        built_sidecars.update(prebuilt)
 
-            sidecar_specs = [
-                ("pw-control", "wavecontroller-pw-control", 0.22, 0.50),
-                ("dsp-host", "wavecontroller-dsp-host", 0.50, 0.78),
-            ]
-            for folder, bin_name, p_start, p_end in sidecar_specs:
-                crate_dir = cache_src_dir / "native" / folder
-                built = _build_optional_rust_sidecar(
-                    crate_dir=crate_dir,
-                    binary_name=bin_name,
-                    cargo_bin=cargo_bin,
-                    path_env=path_env,
-                    progress_start=p_start,
-                    progress_end=p_end,
-                    on_install_progress=lambda p: on_event("install_progress", p),
-                    ulog=ulog,
+        # 4b. Compile from source ONLY for sidecars that were unavailable or failed `ldd -r`
+        missing_specs = [
+            (folder, bin_name)
+            for folder, bin_name in sidecar_specs
+            if bin_name not in built_sidecars
+        ]
+        if missing_specs:
+            cargo_bin = find_cargo_binary()
+            path_env = augmented_path_env()
+            has_pw_dev = has_libpipewire_dev(path_env) if cargo_bin else False
+
+            if cargo_bin and has_pw_dev:
+                cache_src_dir = user_cache_dir() / "wavecontroller" / "updater-src"
+                ulog.line(
+                    f"[WaveController Updater] Building remaining native sidecars from source "
+                    f"({', '.join(b for _, b in missing_specs)}) -> {cache_src_dir}"
                 )
-                if built is not None:
-                    built_sidecars[bin_name] = built
+                _sync_source_cache(content_root, cache_src_dir, ulog)
+                on_event("install_progress", 0.30)
+
+                span = 0.48 / len(missing_specs)
+                for idx, (folder, bin_name) in enumerate(missing_specs):
+                    p_start = 0.30 + idx * span
+                    p_end = p_start + span
+                    crate_dir = cache_src_dir / "native" / folder
+                    built = _build_optional_rust_sidecar(
+                        crate_dir=crate_dir,
+                        binary_name=bin_name,
+                        cargo_bin=cargo_bin,
+                        path_env=path_env,
+                        progress_start=p_start,
+                        progress_end=p_end,
+                        on_install_progress=lambda p: on_event("install_progress", p),
+                        ulog=ulog,
+                    )
+                    if built is not None:
+                        built_sidecars[bin_name] = built
+            else:
+                ulog.line(
+                    "[WaveController Updater] Pre-built sidecars unavailable/incompatible and "
+                    "Rust/libpipewire-0.3-dev not detected; preserving existing binaries / fallbacks."
+                )
         else:
             ulog.line(
-                "[WaveController Updater] Rust/libpipewire-0.3-dev not detected; "
-                "checking GitHub Releases for SHA256-verified prebuilt native sidecars..."
+                "[WaveController Updater] All native sidecars satisfied by verified pre-built "
+                "binaries (skipping Cargo build)."
             )
-            on_event("install_progress", 0.28)
-
-        # Fallback to prebuilt GitHub Release sidecars for any binary not built locally
-        missing_sidecars = tuple(
-            name
-            for name in ("wavecontroller-pw-control", "wavecontroller-dsp-host")
-            if name not in built_sidecars
-        )
-        if missing_sidecars:
-            prebuilt = download_prebuilt_sidecars(
-                repo=repo,
-                remote_version=extracted_version,
-                dest_dir=tmp_dir / "prebuilt-sidecars",
-                needed_binaries=missing_sidecars,
-                on_install_progress=lambda p: on_event("install_progress", p),
-                ulog=ulog,
-            )
-            built_sidecars.update(prebuilt)
-            if not prebuilt:
-                ulog.line(
-                    "[WaveController Updater] Prebuilt sidecars unavailable; "
-                    "preserving any existing binaries / standard fallbacks."
-                )
         on_event("install_progress", 0.78)
 
         # 5. Atomically install Python files, assets, icons, launcher, and user WirePlumber configs

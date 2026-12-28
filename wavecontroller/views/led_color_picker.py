@@ -2,6 +2,7 @@ import gi
 gi.require_version("Gtk", "4.0")
 from gi.repository import Gtk, Gdk, GLib
 from ..utils.css_helpers import install_palette_css
+from ..utils.gtk_helpers import blocked_handler
 
 LED_PALETTE = [
     ("#FFFFFF", "White (Default)"),
@@ -27,9 +28,8 @@ class LEDColorButton(Gtk.MenuButton):
         self.hardware_mgr = hardware_mgr
         self.mode_key = mode_key # "gain", "hp", "mix", "mute"
         self.title_text = title
-        self.parent_popover = parent_popover
         self.popover = None
-        self.custom_dot = None
+        self._rgba_handler_id = None
 
         self.add_css_class("flat")
         self.add_css_class("wave-icon-btn")
@@ -57,10 +57,19 @@ class LEDColorButton(Gtk.MenuButton):
             self.hardware_mgr.add_hardware_listener(self._hw_listener_cb)
 
     def cleanup(self):
-        """Unregisters the hardware listener; call when this widget is torn down."""
+        """Unregisters the hardware listener and global display CSS provider on teardown."""
         if self._hw_listener_cb and self.hardware_mgr and hasattr(self.hardware_mgr, "remove_hardware_listener"):
             self.hardware_mgr.remove_hardware_listener(self._hw_listener_cb)
             self._hw_listener_cb = None
+        prov = getattr(self, "_dot_provider", None)
+        if prov is not None:
+            display = Gdk.Display.get_default()
+            if display:
+                try:
+                    Gtk.StyleContext.remove_provider_for_display(display, prov)
+                except Exception:
+                    pass
+            self._dot_provider = None
 
     def _setup_popover(self):
         popover = Gtk.Popover()
@@ -137,7 +146,7 @@ class LEDColorButton(Gtk.MenuButton):
         rgba = Gdk.RGBA()
         rgba.parse(curr_hex)
         self.color_dialog_btn.set_rgba(rgba)
-        self.color_dialog_btn.connect("notify::rgba", self._on_custom_color_selected)
+        self._rgba_handler_id = self.color_dialog_btn.connect("notify::rgba", self._on_custom_color_selected)
         custom_row.append(self.color_dialog_btn)
         box.append(custom_row)
 
@@ -173,7 +182,8 @@ class LEDColorButton(Gtk.MenuButton):
         if hasattr(self, "color_dialog_btn") and self.color_dialog_btn:
             rgba = Gdk.RGBA()
             rgba.parse(curr_hex)
-            self.color_dialog_btn.set_rgba(rgba)
+            with blocked_handler(self.color_dialog_btn, getattr(self, "_rgba_handler_id", None)):
+                self.color_dialog_btn.set_rgba(rgba)
 
     def _on_hw_sync(self, curr: dict, changed: dict):
         if "led_colors" in changed:

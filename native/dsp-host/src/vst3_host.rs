@@ -11,7 +11,7 @@
 use crate::protocol::{ParamInfo, ProbeResult};
 use crate::stage::DspStage;
 use libloading::Library;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::ffi::{c_char, c_void};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -71,8 +71,8 @@ impl IHostApplicationTrait for WaveHostApplication {
 }
 
 struct SingleParamQueue {
-    id: ParamID,
-    value: RefCell<ParamValue>,
+    id: Cell<ParamID>,
+    value: Cell<ParamValue>,
 }
 
 impl Class for SingleParamQueue {
@@ -81,7 +81,7 @@ impl Class for SingleParamQueue {
 
 impl IParamValueQueueTrait for SingleParamQueue {
     unsafe fn getParameterId(&self) -> ParamID {
-        self.id
+        self.id.get()
     }
 
     unsafe fn getPointCount(&self) -> int32 {
@@ -101,7 +101,7 @@ impl IParamValueQueueTrait for SingleParamQueue {
             *sample_offset = 0;
         }
         if !value.is_null() {
-            *value = *self.value.borrow();
+            *value = self.value.get();
         }
         kResultOk
     }
@@ -112,7 +112,7 @@ impl IParamValueQueueTrait for SingleParamQueue {
         value: ParamValue,
         index: *mut int32,
     ) -> tresult {
-        *self.value.borrow_mut() = value;
+        self.value.set(value);
         if !index.is_null() {
             *index = 0;
         }
@@ -121,32 +121,49 @@ impl IParamValueQueueTrait for SingleParamQueue {
 }
 
 struct HostParamChanges {
+    /// Pre-allocated pool of parameter queues reused across blocks (0 RT allocs/frees).
     queues: RefCell<Vec<ComWrapper<SingleParamQueue>>>,
+    active_count: Cell<usize>,
 }
 
 impl HostParamChanges {
-    fn new() -> Self {
+    fn new(prealloc: usize) -> Self {
+        let mut pool = Vec::with_capacity(prealloc);
+        for _ in 0..prealloc {
+            pool.push(ComWrapper::new(SingleParamQueue {
+                id: Cell::new(0),
+                value: Cell::new(0.0),
+            }));
+        }
         Self {
-            queues: RefCell::new(Vec::new()),
+            queues: RefCell::new(pool),
+            active_count: Cell::new(0),
         }
     }
 
     fn clear(&self) {
-        self.queues.borrow_mut().clear();
+        self.active_count.set(0);
     }
 
     fn push(&self, id: ParamID, val: ParamValue) {
         let mut qs = self.queues.borrow_mut();
-        for q in qs.iter() {
-            if q.id == id {
-                *q.value.borrow_mut() = val;
+        let active = self.active_count.get();
+        for q in &qs[..active] {
+            if q.id.get() == id {
+                q.value.set(val);
                 return;
             }
         }
-        qs.push(ComWrapper::new(SingleParamQueue {
-            id,
-            value: RefCell::new(val),
-        }));
+        if active < qs.len() {
+            qs[active].id.set(id);
+            qs[active].value.set(val);
+        } else {
+            qs.push(ComWrapper::new(SingleParamQueue {
+                id: Cell::new(id),
+                value: Cell::new(val),
+            }));
+        }
+        self.active_count.set(active + 1);
     }
 }
 
@@ -156,14 +173,15 @@ impl Class for HostParamChanges {
 
 impl IParameterChangesTrait for HostParamChanges {
     unsafe fn getParameterCount(&self) -> int32 {
-        self.queues.borrow().len() as int32
+        self.active_count.get() as int32
     }
 
     unsafe fn getParameterData(&self, index: int32) -> *mut IParamValueQueue {
-        let qs = self.queues.borrow();
-        if index < 0 || (index as usize) >= qs.len() {
+        let active = self.active_count.get();
+        if index < 0 || (index as usize) >= active {
             return std::ptr::null_mut();
         }
+        let qs = self.queues.borrow();
         qs[index as usize]
             .as_com_ref::<IParamValueQueue>()
             .map(|r| r.as_ptr())
@@ -176,11 +194,17 @@ impl IParameterChangesTrait for HostParamChanges {
         }
         let pid = *id;
         let mut qs = self.queues.borrow_mut();
-        let idx = qs.len();
-        qs.push(ComWrapper::new(SingleParamQueue {
-            id: pid,
-            value: RefCell::new(0.0),
-        }));
+        let idx = self.active_count.get();
+        if idx < qs.len() {
+            qs[idx].id.set(pid);
+            qs[idx].value.set(0.0);
+        } else {
+            qs.push(ComWrapper::new(SingleParamQueue {
+                id: Cell::new(pid),
+                value: Cell::new(0.0),
+            }));
+        }
+        self.active_count.set(idx + 1);
         if !index.is_null() {
             *index = idx as int32;
         }
@@ -209,7 +233,7 @@ fn utf16_to_string(arr: &[u16]) -> String {
     String::from_utf16_lossy(&units)
 }
 
-pub fn resolve_vst3_binary(path: &Path) -> Result<PathBuf, String> {
+fn resolve_vst3_binary(path: &Path) -> Result<PathBuf, String> {
     if path.is_file() {
         return Ok(path.to_path_buf());
     }
@@ -245,26 +269,27 @@ struct Vst3ParamMeta {
 // ---------------------------------------------------------------------------
 
 pub struct Vst3Stage {
+    // Field drop order matters: plugin COM pointers MUST be released BEFORE
+    // `_host_app` / `ModuleExit()` / `lib` teardown.
+    controller: Option<ComPtr<IEditController>>,
+    separate_controller: bool,
+    processor: Option<ComPtr<IAudioProcessor>>,
+    component: Option<ComPtr<IComponent>>,
+    factory: Option<ComPtr<IPluginFactory>>,
     _host_app: ComWrapper<WaveHostApplication>,
     param_changes: ComWrapper<HostParamChanges>,
     out_param_changes: ComWrapper<HostParamChanges>,
-    controller: Option<ComPtr<IEditController>>,
-    separate_controller: bool,
-    processor: ComPtr<IAudioProcessor>,
-    component: ComPtr<IComponent>,
-    _factory: ComPtr<IPluginFactory>,
-    lib: Library,
     plugin_name: String,
     vendor: String,
     in_channels: usize,
     out_channels: usize,
     params: Vec<Vst3ParamMeta>,
-    sample_rate: u32,
     process_context: ProcessContext,
     in_l: Vec<f32>,
     in_r: Vec<f32>,
     out_l: Vec<f32>,
     out_r: Vec<f32>,
+    lib: Library,
 }
 
 unsafe impl Send for Vst3Stage {}
@@ -280,6 +305,12 @@ impl Vst3Stage {
             if let Ok(entry) = lib.get::<ModuleEntryFn>(b"ModuleEntry\0") {
                 let _ = entry(std::ptr::null_mut());
             }
+
+            let host_app = ComWrapper::new(WaveHostApplication);
+            let host_unk = host_app
+                .as_com_ref::<IHostApplication>()
+                .unwrap()
+                .as_ptr() as *mut FUnknown;
 
             let get_factory: libloading::Symbol<GetPluginFactoryFn> = lib
                 .get(b"GetPluginFactory\0")
@@ -332,12 +363,6 @@ impl Vst3Stage {
             }
             let component = ComPtr::<IComponent>::from_raw(comp_raw as *mut IComponent)
                 .ok_or_else(|| "Null IComponent pointer".to_string())?;
-
-            let host_app = ComWrapper::new(WaveHostApplication);
-            let host_unk = host_app
-                .as_com_ref::<IHostApplication>()
-                .unwrap()
-                .as_ptr() as *mut FUnknown;
 
             if component.initialize(host_unk) != kResultOk {
                 return Err(format!("VST3 IComponent::initialize failed for '{plugin_name}'"));
@@ -440,26 +465,25 @@ impl Vst3Stage {
             process_context.tempo = 120.0;
 
             let mut stage = Self {
-                _host_app: host_app,
-                param_changes: ComWrapper::new(HostParamChanges::new()),
-                out_param_changes: ComWrapper::new(HostParamChanges::new()),
                 controller,
                 separate_controller,
-                processor,
-                component,
-                _factory: factory,
-                lib,
+                processor: Some(processor),
+                component: Some(component),
+                factory: Some(factory),
+                _host_app: host_app,
+                param_changes: ComWrapper::new(HostParamChanges::new(16)),
+                out_param_changes: ComWrapper::new(HostParamChanges::new(16)),
                 plugin_name,
                 vendor,
                 in_channels,
                 out_channels,
                 params,
-                sample_rate,
                 process_context,
-                in_l: vec![0.0; 2048],
-                in_r: vec![0.0; 2048],
-                out_l: vec![0.0; 2048],
-                out_r: vec![0.0; 2048],
+                in_l: vec![0.0; 4096],
+                in_r: vec![0.0; 4096],
+                out_l: vec![0.0; 4096],
+                out_r: vec![0.0; 4096],
+                lib,
             };
             stage.set_intensity(intensity);
             Ok(stage)
@@ -582,7 +606,9 @@ impl DspStage for Vst3Stage {
         };
 
         unsafe {
-            let _ = self.processor.process(&mut data);
+            if let Some(ref processor) = self.processor {
+                let _ = processor.process(&mut data);
+            }
         }
         self.param_changes.clear();
         self.process_context.projectTimeSamples += n as i64;
@@ -596,7 +622,12 @@ impl DspStage for Vst3Stage {
     }
 
     fn latency_samples(&self) -> usize {
-        unsafe { self.processor.getLatencySamples() as usize }
+        unsafe {
+            self.processor
+                .as_ref()
+                .map(|p| p.getLatencySamples() as usize)
+                .unwrap_or(0)
+        }
     }
 
     fn set_intensity(&mut self, intensity: f32) {
@@ -652,16 +683,21 @@ impl DspStage for Vst3Stage {
                 return true;
             }
         }
-        let _ = self.sample_rate;
         false
     }
 
     fn reset(&mut self) {
         unsafe {
-            let _ = self.processor.setProcessing(0);
-            let _ = self.component.setActive(0);
-            let _ = self.component.setActive(1);
-            let _ = self.processor.setProcessing(1);
+            if let Some(ref processor) = self.processor {
+                let _ = processor.setProcessing(0);
+            }
+            if let Some(ref component) = self.component {
+                let _ = component.setActive(0);
+                let _ = component.setActive(1);
+            }
+            if let Some(ref processor) = self.processor {
+                let _ = processor.setProcessing(1);
+            }
         }
     }
 }
@@ -669,14 +705,25 @@ impl DspStage for Vst3Stage {
 impl Drop for Vst3Stage {
     fn drop(&mut self) {
         unsafe {
-            let _ = self.processor.setProcessing(0);
-            let _ = self.component.setActive(0);
+            if let Some(ref processor) = self.processor {
+                let _ = processor.setProcessing(0);
+            }
+            if let Some(ref component) = self.component {
+                let _ = component.setActive(0);
+            }
             if self.separate_controller {
                 if let Some(ref ctrl) = self.controller {
                     let _ = ctrl.terminate();
                 }
             }
-            let _ = self.component.terminate();
+            if let Some(ref component) = self.component {
+                let _ = component.terminate();
+            }
+            // Release ALL plugin COM references BEFORE invoking ModuleExit() and unloading `.so`
+            drop(self.controller.take());
+            drop(self.processor.take());
+            drop(self.component.take());
+            drop(self.factory.take());
             if let Ok(exit_fn) = self.lib.get::<ModuleExitFn>(b"ModuleExit\0") {
                 let _ = exit_fn();
             }
