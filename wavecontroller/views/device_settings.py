@@ -521,14 +521,39 @@ class UnifiedDeviceSettingsView(Gtk.Box):
 
             pref_page.add(grp_out)
 
+        self._led_buttons = []
+
+        # Group 4: Hardware LED Ring Customization (Strictly for devices with controllable RGB ring LEDs)
+        if self.is_elgato and bool(self.elgato_caps.get("has_rgb_led", False)):
+            from .led_color_picker import LEDColorButton
+            grp_led = Adw.PreferencesGroup(
+                title="Hardware LED Ring",
+                description="Customize the physical LED ring color for each operating mode"
+            )
+            for mode_key, row_title, row_sub in (
+                ("gain", "Mic Gain Mode Color", "LED ring color when adjusting microphone preamp gain"),
+                ("hp", "Headphone Mode Color", "LED ring color when adjusting headphone volume"),
+                ("mix", "Monitor Mix Mode Color", "LED ring color when adjusting Mic / PC balance"),
+                ("mute", "Mute Indicator Color", "LED ring color while microphone is muted"),
+            ):
+                led_row = Adw.ActionRow(title=row_title, subtitle=row_sub)
+                led_btn = LEDColorButton(self.hardware_mgr, mode_key, title=row_title)
+                led_btn.set_valign(Gtk.Align.CENTER)
+                led_row.add_suffix(led_btn)
+                self._led_buttons.append(led_btn)
+                grp_led.add(led_row)
+            pref_page.add(grp_led)
+
         # Group 5: Exclusive Volume Guard & Protection (Strictly for Elgato Wave Devices)
         if self.is_elgato:
             grp_guard = Adw.PreferencesGroup(title="Exclusive Volume Guard &amp; Protection")
-            
+            has_dial = bool(self.elgato_caps.get("has_dial_modes", False))
+            ctrl_tail = "Knob and WaveController remain active." if has_dial else "WaveController remains active."
+
             if self.device_type in ["duplex", "input"]:
                 excl_mic_row = Adw.SwitchRow(
                     title="Lock Microphone Gain (Exclusive Control)",
-                    subtitle="Blocks Discord AGC, web browsers, and voice apps from changing mic gain. Knob and WaveController remain active."
+                    subtitle=f"Blocks Discord AGC, web browsers, and voice apps from changing mic gain. {ctrl_tail}"
                 )
                 excl_mic_row.set_active(self.hardware_mgr.get_exclusive_mic_lock())
                 excl_mic_row.connect("notify::active", lambda r, *a: self.hardware_mgr.set_exclusive_mic_lock(r.get_active()))
@@ -537,7 +562,7 @@ class UnifiedDeviceSettingsView(Gtk.Box):
             if self.device_type in ["duplex", "output"]:
                 excl_out_row = Adw.SwitchRow(
                     title="Lock Headphone / Output Volume (Exclusive Control)",
-                    subtitle="Prevents external media players and desktop sliders from overriding physical DAC volume. Knob and WaveController remain active."
+                    subtitle=f"Prevents external media players and desktop sliders from overriding physical DAC volume. {ctrl_tail}"
                 )
                 excl_out_row.set_active(self.hardware_mgr.get_exclusive_output_lock())
                 excl_out_row.connect("notify::active", lambda r, *a: self.hardware_mgr.set_exclusive_output_lock(r.get_active()))
@@ -714,8 +739,12 @@ class UnifiedDeviceSettingsView(Gtk.Box):
             self._live_sync_tick_id = None
 
     def cleanup(self):
-        """Unregisters the hardware listener and timers; call before dropping the last reference to this view."""
+        """Unregisters the hardware listener, LED buttons, and timers; call before dropping the last reference to this view."""
         self._stop_active_timers()
+        for btn in getattr(self, "_led_buttons", ()):
+            if hasattr(btn, "cleanup"):
+                btn.cleanup()
+        self._led_buttons = []
         if self._hw_listener_cb and self.hardware_mgr and hasattr(self.hardware_mgr, "remove_hardware_listener"):
             self.hardware_mgr.remove_hardware_listener(self._hw_listener_cb)
             self._hw_listener_cb = None

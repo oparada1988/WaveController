@@ -384,35 +384,54 @@ class FXSidebar(Gtk.Box):
 
     def _resolve_wave_fx_input_index(self):
         """
-        Returns the 0-based hardware XLR input index (`0` = Input 1, `1` = Input 2) if the open
+        Returns the 0-based hardware XLR/mic input index (`0` = Input 1, `1` = Input 2) if the open
         channel is backed by Elgato MK.2 / Wave FX onboard DSP, or `None` for non-Elgato channels
-        and non-XLR buses (`Line In` / `Aux In`).
+        (e.g. Fifine USB mic, Bluetooth HFP), Gen-1 Elgato models, and non-XLR buses (`Line In` / `Aux In`).
         """
         if not self.hardware_mgr or not self.channel_info:
             return None
-        caps = self.hardware_mgr.get_elgato_capabilities() if hasattr(self.hardware_mgr, "get_elgato_capabilities") else {}
-        if not caps.get("has_wave_fx_dsp", False):
-            return None
         ch_id = str(self.channel_info.get("id", "")).lower()
         ch_type = str(self.channel_info.get("type", "")).lower()
-        ch_name = str(self.channel_info.get("name", "")).lower()
+        if ch_type not in ("source", "hardware", "input", "mic") and ch_id not in ("mic", "elgato_wave_xlr", "microphone"):
+            return None
+        ch_name = str(self.channel_info.get("name", "")).strip()
         ch_sub = str(self.channel_info.get("subtitle", "") or "").strip()
         assigned = (
             self.pipewire_mgr.get_assigned_apps(self.channel_info["id"])
             if (self.pipewire_mgr and hasattr(self.pipewire_mgr, "get_assigned_apps"))
             else []
         )
-        is_elgato_ch = (
-            ch_id in ("mic", "elgato_wave_xlr", "microphone")
-            or ch_type == "input"
-            or any(tok in ch_name for tok in ("elgato", "wave xlr", "wave:3", "wave 3", "xlr dock"))
-            or any("elgato" in str(a).lower() or "wave_xlr" in str(a).lower() for a in assigned)
+
+        get_caps = (
+            getattr(self.hardware_mgr, "get_device_capabilities", None)
+            or getattr(self.hardware_mgr, "get_elgato_capabilities", None)
         )
-        if not is_elgato_ch:
+        if not callable(get_caps):
             return None
+
+        # Resolve capabilities strictly for THIS channel's own backing device
+        ch_caps = {}
+        if assigned:
+            for tok in assigned:
+                c = get_caps(str(tok))
+                if c.get("is_elgato"):
+                    ch_caps = c
+                    break
+        else:
+            c = get_caps(ch_name)
+            if c.get("is_elgato"):
+                ch_caps = c
+            elif ch_id in ("mic", "elgato_wave_xlr", "microphone"):
+                active_c = get_caps(None)
+                if active_c.get("is_elgato"):
+                    ch_caps = active_c
+
+        if not (ch_caps.get("is_elgato") and ch_caps.get("has_wave_fx_dsp", False)):
+            return None
+
         if hasattr(self.hardware_mgr, "resolve_elgato_input_index"):
             return self.hardware_mgr.resolve_elgato_input_index(
-                hint=ch_name, subtitle=ch_sub, assigned_apps=assigned
+                hint=ch_name.lower(), subtitle=ch_sub, assigned_apps=assigned
             )
         return 0
 

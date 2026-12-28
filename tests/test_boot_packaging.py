@@ -65,7 +65,12 @@ class BootPackagingContractTests(unittest.TestCase):
         self.assertIn("systemctl enable wavecontroller-boot.service", install_sh)
         self.assertIn("systemctl disable wavecontroller-boot.service", install_sh)
         self.assertIn('/etc/wireplumber/wireplumber.conf.d', install_sh)
-        self.assertIn('/usr/bin/wavecontroller-hw-init --sync-alsa-only --persist-alsa-state', install_sh)
+        self.assertIn('--sync-alsa-only --persist-alsa-state', install_sh)
+        # Immutable OS support (Bazzite / Silverblue / Kinoite / Aeon / SteamOS / NixOS)
+        self.assertIn("is_immutable_os()", install_sh)
+        self.assertIn("/run/ostree-booted", install_sh)
+        self.assertIn('sed "s|/usr/bin/wavecontroller-hw-init|${init_dest}|g"', install_sh)
+        self.assertIn("--user-only", install_sh)
 
     def test_deb_and_rpm_packaging_include_boot_service(self):
         build_sh = (REPO_ROOT / "scripts" / "build_packages.sh").read_text(encoding="utf-8")

@@ -75,19 +75,23 @@ class ChannelCard(Gtk.Box):
         self.right_controls_box.set_size_request(195, -1)
         self.header_box.append(self.right_controls_box)
 
-        # Identify if this channel corresponds to Elgato Wave hardware
+        # Resolve exact per-channel hardware capabilities via canonical profile lookup
         ch_id = str(channel_info.get("id", ""))
         ch_name = str(channel_info.get("name", "")).lower()
         ch_type = str(channel_info.get("type", "sink")).lower()
         is_source = ch_type in ("source", "hardware")
         assigned_apps = self.pipewire_mgr.get_assigned_apps(ch_id) if self.pipewire_mgr else []
-        has_elgato_token = any("elgato" in a.lower() or "wave xlr" in a.lower() or "wave:3" in a.lower() or "wave:1" in a.lower() or "0fd9" in a.lower() for a in assigned_apps) or any(k in ch_name for k in ("elgato", "wave xlr", "wave:3", "wave:1", "wave neo"))
-        is_hardware_elgato = bool(self.hardware_mgr and getattr(self.hardware_mgr, "is_elgato", False))
         self.is_mic_channel = is_source or (ch_type != "virtual" and any(k in ch_id.lower() for k in ("mic", "fefine", "fifine", "capture", "input"))) or (ch_type not in ("sink", "app", "group", "virtual") and any(k in ch_name for k in ("mic", "fefine", "fifine", "capture", "input", "microphone")))
 
         card_title, bus_subtitle = self._resolve_title_and_bus_subtitle()
 
-        # 48V Phantom Power is exclusively available on XLR microphone preamps (never Line In / Aux In)
+        self.device_caps = self._resolve_channel_device_capabilities(
+            ch_id, ch_name, is_source, assigned_apps
+        )
+        self.is_wave_channel = bool(is_source and self.device_caps.get("is_elgato", False))
+
+        # 48V Phantom Power & RGB Ring LEDs are strictly gated on real hardware capabilities
+        # and active XLR/mic input buses (never Line In / Aux In or generic USB mics)
         _non_xlr_bus = any(
             tok in s
             for s in (
@@ -98,13 +102,6 @@ class ChannelCard(Gtk.Box):
             )
             for tok in ("line_in", "line in", "line input", "aux_in", "aux in", "aux input")
         )
-        has_xlr_token = any("wave xlr" in a.lower() or "wave_xlr" in a.lower() or "0fd9:007d" in a.lower() for a in assigned_apps) or any(k in ch_name for k in ("wave xlr", "wave_xlr", "xlr"))
-        self.supports_phantom_power = is_source and not _non_xlr_bus and (has_xlr_token or (is_hardware_elgato and getattr(self.hardware_mgr, "is_wave_xlr", True) and not any(k in ch_name for k in ("fifine", "fefine", "usb", "hyperx", "yeti", "shure", "rode", "realtek", "pci", "analog", "headset", "wave:3", "wave:1"))))
-
-        if assigned_apps:
-            self.is_wave_channel = is_source and has_elgato_token
-        else:
-            self.is_wave_channel = is_source and (has_elgato_token or (is_hardware_elgato and not any(k in ch_name for k in ("fifine", "fefine", "usb", "hyperx", "yeti", "shure", "rode", "realtek", "pci", "analog", "headset"))))
 
         if self.is_wave_channel and self.hardware_mgr and hasattr(self.hardware_mgr, "resolve_elgato_input_index"):
             self.elgato_input_idx = self.hardware_mgr.resolve_elgato_input_index(
@@ -115,8 +112,18 @@ class ChannelCard(Gtk.Box):
         else:
             self.elgato_input_idx = None
 
-        if self.is_wave_channel and self.elgato_input_idx is None:
-            self.supports_phantom_power = False
+        self.supports_phantom_power = bool(
+            self.is_wave_channel
+            and not _non_xlr_bus
+            and self.elgato_input_idx is not None
+            and self.device_caps.get("has_phantom", False)
+        )
+        self.supports_rgb_led = bool(
+            self.is_wave_channel
+            and not _non_xlr_bus
+            and self.elgato_input_idx is not None
+            and self.device_caps.get("has_rgb_led", False)
+        )
 
         # 1. Dedicated Vertical 6-Dots Drag Grip Handle (list-drag-handle-symbolic)
         self.drag_grip = Gtk.Image.new_from_icon_name("list-drag-handle-symbolic")
@@ -1289,8 +1296,8 @@ class ChannelCard(Gtk.Box):
             hide_title_row.append(hide_title_sw)
             vbox.append(hide_title_row)
 
-        # Hardware LED Controls for Elgato Wave device
-        if self.is_wave_channel and self.hardware_mgr:
+        # Hardware LED Controls strictly for Elgato devices with customizable RGB ring LEDs
+        if self.supports_rgb_led and self.hardware_mgr:
             vbox.append(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL))
             from .led_color_picker import build_led_color_row
 
@@ -1365,7 +1372,55 @@ class ChannelCard(Gtk.Box):
         dialog.connect("response", _on_response)
         dialog.present()
 
+    def _resolve_channel_device_capabilities(self, ch_id: str, ch_name: str, is_source: bool, assigned_apps: list) -> dict:
+        """Resolves exact hardware capabilities for this specific channel without bleeding across devices."""
+        from ..engine.elgato_wave import NON_ELGATO_CAPABILITIES, identify_elgato_profile
+
+        if not is_source:
+            return dict(NON_ELGATO_CAPABILITIES)
+
+        hw = self.hardware_mgr
+        get_caps = getattr(hw, "get_device_capabilities", None) if hw else None
+
+        def _lookup(token: str):
+            if not token:
+                return None
+            if callable(get_caps):
+                c = get_caps(token)
+                if c.get("is_elgato"):
+                    return c
+            else:
+                prof = identify_elgato_profile(token)
+                if prof is not None:
+                    return dict(prof.capabilities)
+            return None
+
+        # 1. Inspect explicit assigned device/source tokens first (never bleed onto generic USB mics)
+        if assigned_apps:
+            for app_tok in assigned_apps:
+                c = _lookup(str(app_tok))
+                if c is not None:
+                    return c
+            return dict(NON_ELGATO_CAPABILITIES)
+
+        # 2. Unassigned legacy mic channel: match channel name directly first
+        c = _lookup(ch_name)
+        if c is not None:
+            return c
+
+        # 3. Default "mic" / "elgato_wave_xlr" slot falls back to active connected Elgato only
+        # when its title hasn't been assigned to a different generic device
+        if ch_id.lower() in ("mic", "elgato_wave_xlr") and callable(get_caps):
+            active_caps = get_caps(None)
+            if active_caps.get("is_elgato"):
+                return active_caps
+
+        return dict(NON_ELGATO_CAPABILITIES)
+
     def _get_max_gain_db(self) -> float:
+        cap_gain = float((getattr(self, "device_caps", None) or {}).get("gain_max_db", 0.0))
+        if cap_gain > 0.0:
+            return cap_gain
         if self.hardware_mgr and hasattr(self.hardware_mgr, "get_max_gain_db"):
             try:
                 return max(1.0, float(self.hardware_mgr.get_max_gain_db()))

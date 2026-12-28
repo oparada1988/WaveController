@@ -35,6 +35,55 @@ else
     REPO_DIR=""
 fi
 
+USER_ONLY=false
+BUILD_FROM_SOURCE=false
+
+# Detect immutable Linux distributions (Bazzite, Fedora Silverblue/Kinoite/Aurora/Bluefin,
+# openSUSE Aeon/Kalpa/MicroOS, SteamOS, NixOS, or any system with a read-only /usr mount).
+is_immutable_os() {
+    if [ -e /run/ostree-booted ] \
+        || [ -e /etc/NIXOS ] \
+        || command -v rpm-ostree &>/dev/null \
+        || command -v transactional-update &>/dev/null \
+        || command -v steamos-readonly &>/dev/null; then
+        return 0
+    fi
+    if [ ! -w /usr/bin ] && awk '$2 == "/usr" && $4 ~ /(^|,)ro(,|$)/ { found=1 } END { exit !found }' /proc/mounts 2>/dev/null; then
+        return 0
+    fi
+    return 1
+}
+
+immutable_os_label() {
+    if [ -e /run/ostree-booted ] || command -v rpm-ostree &>/dev/null; then
+        local pretty=""
+        if [ -f /etc/os-release ]; then
+            pretty="$(. /etc/os-release 2>/dev/null && echo "${PRETTY_NAME:-Fedora Atomic}" || echo "Fedora Atomic")"
+        fi
+        echo "${pretty:-Fedora Atomic} (ostree)"
+    elif command -v transactional-update &>/dev/null; then
+        echo "openSUSE Atomic (transactional-update)"
+    elif command -v steamos-readonly &>/dev/null; then
+        echo "SteamOS"
+    elif [ -e /etc/NIXOS ]; then
+        echo "NixOS"
+    else
+        echo "Immutable Linux (read-only /usr)"
+    fi
+}
+
+can_sudo_write_dir() {
+    local target_dir="$1"
+    if [ "${EUID:-$(id -u)}" -eq 0 ]; then
+        mkdir -p "${target_dir}" 2>/dev/null && [ -w "${target_dir}" ]
+        return $?
+    fi
+    if ! command -v sudo &>/dev/null; then
+        return 1
+    fi
+    sudo mkdir -p "${target_dir}" 2>/dev/null && sudo test -w "${target_dir}" 2>/dev/null
+}
+
 # Ensure repository source directory exists (auto-fetches from GitHub if running via curl | bash)
 ensure_repo_dir() {
     if [ -n "${REPO_DIR}" ] && [ -f "${REPO_DIR}/main.py" ] && [ -d "${REPO_DIR}/wavecontroller" ]; then
@@ -82,6 +131,8 @@ show_help() {
     echo -e "  ${RED}--uninstall, -r${NC}      Remove WaveController, systemd service, desktop icons, and launcher wrapper"
     echo -e "  ${YELLOW}--autostart${NC}          Enable systemd user service for background launch on desktop login"
     echo -e "  ${YELLOW}--disable-autostart${NC}  Disable systemd background auto-start service"
+    echo -e "  ${YELLOW}--user-only${NC}          Skip all sudo/root system file steps (install strictly into ~/.local & ~/.config)"
+    echo -e "  ${YELLOW}--build-from-source${NC}  Prefer local Cargo compilation over prebuilt native sidecar downloads"
     echo -e "  ${CYAN}--help, -h${NC}             Show this help message and exit"
     echo ""
     echo -e "${BOLD}Installation Paths:${NC}"
@@ -146,28 +197,41 @@ check_dependencies() {
             distro=$(source /etc/os-release 2>/dev/null && echo "${ID} ${ID_LIKE}" || true)
         fi
 
-        case "${distro}" in
-            *ubuntu*|*debian*|*pop*|*mint*)
-                echo -e "${BOLD}Ubuntu / Debian:${NC}"
-                echo "  sudo apt update && sudo apt install -y python3-gi python3-gi-cairo gir1.2-gtk-4.0 gir1.2-adw-1 python3-pil pipewire wireplumber pipewire-bin rsync"
-                ;;
-            *fedora*|*rhel*|*centos*)
-                echo -e "${BOLD}Fedora / RHEL:${NC}"
-                echo "  sudo dnf install -y python3-gobject gtk4 libadwaita python3-pillow pipewire wireplumber rsync"
-                ;;
-            *arch*|*manjaro*)
-                echo -e "${BOLD}Arch Linux:${NC}"
-                echo "  sudo pacman -S --needed python-gobject gtk4 libadwaita python-pillow pipewire wireplumber rsync"
-                ;;
-            *suse*|*opensuse*)
-                echo -e "${BOLD}openSUSE:${NC}"
-                echo "  sudo zypper install -y python3-gobject gtk4 typelib-1_0-Adw-1 python3-Pillow pipewire wireplumber rsync"
-                ;;
-            *)
-                echo -e "${BOLD}Required packages:${NC}"
-                echo "  Python 3 (>=3.10), PyGObject, GTK 4, Libadwaita 1, Pillow, PipeWire, WirePlumber, pipewire-tools (pw-link, pw-loopback), rsync"
-                ;;
-        esac
+        if [ -e /run/ostree-booted ] || command -v rpm-ostree &>/dev/null; then
+            echo -e "${BOLD}Fedora Atomic / Bazzite / Silverblue / Kinoite (ostree):${NC}"
+            echo "  rpm-ostree install python3-gobject gtk4 libadwaita python3-pillow pipewire wireplumber rsync"
+            echo "  (Then reboot to apply the layered packages and re-run ./install.sh)"
+        elif command -v transactional-update &>/dev/null; then
+            echo -e "${BOLD}openSUSE Aeon / Kalpa / MicroOS:${NC}"
+            echo "  sudo transactional-update pkg install python3-gobject gtk4 typelib-1_0-Adw-1 python3-Pillow pipewire wireplumber rsync"
+            echo "  (Then reboot to apply the snapshot and re-run ./install.sh)"
+        elif [ -e /etc/NIXOS ]; then
+            echo -e "${BOLD}NixOS:${NC}"
+            echo "  Add python3, pygobject3, gtk4, libadwaita, pillow, pipewire, wireplumber, and rsync to your Nix configuration or nix-shell."
+        else
+            case "${distro}" in
+                *ubuntu*|*debian*|*pop*|*mint*)
+                    echo -e "${BOLD}Ubuntu / Debian:${NC}"
+                    echo "  sudo apt update && sudo apt install -y python3-gi python3-gi-cairo gir1.2-gtk-4.0 gir1.2-adw-1 python3-pil pipewire wireplumber pipewire-bin rsync"
+                    ;;
+                *fedora*|*rhel*|*centos*)
+                    echo -e "${BOLD}Fedora / RHEL:${NC}"
+                    echo "  sudo dnf install -y python3-gobject gtk4 libadwaita python3-pillow pipewire wireplumber rsync"
+                    ;;
+                *arch*|*manjaro*)
+                    echo -e "${BOLD}Arch Linux:${NC}"
+                    echo "  sudo pacman -S --needed python-gobject gtk4 libadwaita python-pillow pipewire wireplumber rsync"
+                    ;;
+                *suse*|*opensuse*)
+                    echo -e "${BOLD}openSUSE:${NC}"
+                    echo "  sudo zypper install -y python3-gobject gtk4 typelib-1_0-Adw-1 python3-Pillow pipewire wireplumber rsync"
+                    ;;
+                *)
+                    echo -e "${BOLD}Required packages:${NC}"
+                    echo "  Python 3 (>=3.10), PyGObject, GTK 4, Libadwaita 1, Pillow, PipeWire, WirePlumber, pipewire-tools (pw-link, pw-loopback), rsync"
+                    ;;
+            esac
+        fi
         echo ""
         exit 1
     fi
@@ -179,6 +243,12 @@ check_dependencies() {
 install_udev_rules() {
     ensure_repo_dir
     echo -e "${BLUE}[2/6] Checking hardware USB permissions, boot pre-init helper, and boot service...${NC}"
+
+    if [ "${USER_ONLY}" = true ]; then
+        echo -e "${YELLOW}[INFO] --user-only enabled; skipping root-owned udev rules, hw-init helper, and boot service.${NC}"
+        return 0
+    fi
+
     local udev_file="${REPO_DIR}/data/99-elgato-wave.rules"
     local udev_dest="/etc/udev/rules.d/99-elgato-wave.rules"
     local init_script="${REPO_DIR}/scripts/wavecontroller_hw_init.py"
@@ -187,57 +257,133 @@ install_udev_rules() {
     local boot_service_src="${REPO_DIR}/data/wavecontroller-boot.service"
     local boot_service_dest="/etc/systemd/system/wavecontroller-boot.service"
 
-    if [ -f "${init_script}" ]; then
-        if [ -L "${init_dest}" ] || [ ! -f "${init_dest}" ] || ! cmp -s "${init_script}" "${init_dest}"; then
-            echo -e "${YELLOW}Installing WaveController hardware boot pre-init helper (sudo password required)...${NC}"
-            if [ -L "${init_dest}" ]; then
-                sudo rm -f "${init_dest}"
-            fi
-            sudo cp "${init_script}" "${init_dest}"
-            sudo chmod +x "${init_dest}"
-        fi
+    local immutable=false
+    if is_immutable_os; then
+        immutable=true
+        echo -e "${CYAN}[INFO] Immutable OS detected ($(immutable_os_label)) — installing helper under /usr/local/bin and rules under writable /etc (never modifying read-only /usr/bin).${NC}"
+    fi
 
-        # Ensure /usr/bin/wavecontroller-hw-init resolves for udev rules & wavecontroller-boot.service
-        if [ ! -e "${init_usr_link}" ] || { [ -L "${init_usr_link}" ] && [ "$(readlink "${init_usr_link}" 2>/dev/null || true)" != "${init_dest}" ]; }; then
-            echo -e "${YELLOW}Linking ${init_usr_link} -> ${init_dest}...${NC}"
-            sudo ln -sf "${init_dest}" "${init_usr_link}"
+    local hw_init_installed=false
+    if [ -f "${init_script}" ]; then
+        if [ "${immutable}" = true ]; then
+            if can_sudo_write_dir "/usr/local/bin"; then
+                if [ -L "${init_dest}" ] || [ ! -f "${init_dest}" ] || ! cmp -s "${init_script}" "${init_dest}"; then
+                    echo -e "${YELLOW}Installing WaveController hardware boot pre-init helper to ${init_dest} (sudo password required)...${NC}"
+                    if [ -L "${init_dest}" ]; then
+                        sudo rm -f "${init_dest}"
+                    fi
+                    sudo cp "${init_script}" "${init_dest}"
+                    sudo chmod +x "${init_dest}"
+                fi
+                hw_init_installed=true
+                echo -e "${GREEN}[OK] Hardware boot pre-init helper installed at ${init_dest} (immutable OS — skipped /usr/bin symlink).${NC}"
+            else
+                echo -e "${YELLOW}[WARN] /usr/local/bin is read-only on this immutable OS; skipping hardware boot pre-init helper.${NC}"
+            fi
+        else
+            # Standard mutable OS: preserve exact existing install layout
+            if [ -L "${init_dest}" ] || [ ! -f "${init_dest}" ] || ! cmp -s "${init_script}" "${init_dest}"; then
+                echo -e "${YELLOW}Installing WaveController hardware boot pre-init helper (sudo password required)...${NC}"
+                sudo mkdir -p "/usr/local/bin"
+                if [ -L "${init_dest}" ]; then
+                    sudo rm -f "${init_dest}"
+                fi
+                sudo cp "${init_script}" "${init_dest}"
+                sudo chmod +x "${init_dest}"
+            fi
+
+            # Ensure /usr/bin/wavecontroller-hw-init resolves for udev rules & wavecontroller-boot.service
+            if [ ! -e "${init_usr_link}" ] || { [ -L "${init_usr_link}" ] && [ "$(readlink "${init_usr_link}" 2>/dev/null || true)" != "${init_dest}" ]; }; then
+                echo -e "${YELLOW}Linking ${init_usr_link} -> ${init_dest}...${NC}"
+                sudo ln -sf "${init_dest}" "${init_usr_link}"
+            fi
+            hw_init_installed=true
         fi
     fi
 
+    # Stage udev rules (rewriting /usr/bin/wavecontroller-hw-init -> /usr/local/bin/wavecontroller-hw-init on immutable OSes)
+    local udev_staged=""
+    local udev_tmp=""
     if [ -f "${udev_file}" ]; then
-        if [ ! -f "${udev_dest}" ] || ! cmp -s "${udev_file}" "${udev_dest}"; then
+        udev_staged="${udev_file}"
+    else
+        udev_tmp="$(mktemp)"
+        echo -e "${YELLOW}Downloading latest udev rules from GitHub...${NC}"
+        curl -fsSL https://raw.githubusercontent.com/oparada1988/WaveController/main/data/99-elgato-wave.rules -o "${udev_tmp}"
+        udev_staged="${udev_tmp}"
+    fi
+
+    if [ "${immutable}" = true ]; then
+        local udev_imm_tmp
+        udev_imm_tmp="$(mktemp)"
+        sed "s|/usr/bin/wavecontroller-hw-init|${init_dest}|g" "${udev_staged}" > "${udev_imm_tmp}"
+        if [ -n "${udev_tmp}" ]; then
+            rm -f "${udev_tmp}"
+        fi
+        udev_tmp="${udev_imm_tmp}"
+        udev_staged="${udev_imm_tmp}"
+    fi
+
+    if [ "${immutable}" = false ] || can_sudo_write_dir "/etc/udev/rules.d"; then
+        if [ ! -f "${udev_dest}" ] || ! cmp -s "${udev_staged}" "${udev_dest}"; then
             echo -e "${YELLOW}Installing Elgato Wave hardware udev rules...${NC}"
-            sudo cp "${udev_file}" "${udev_dest}"
-            sudo udevadm control --reload-rules
+            sudo mkdir -p "/etc/udev/rules.d"
+            sudo cp "${udev_staged}" "${udev_dest}"
+            sudo chmod 644 "${udev_dest}"
+            sudo udevadm control --reload-rules || true
+            sudo udevadm trigger --subsystem-match=usb --attr-match=idVendor=0fd9 || true
             echo -e "${GREEN}[OK] udev rules & boot pre-init helper installed and reloaded.${NC}"
         else
             echo -e "${GREEN}[OK] Hardware udev rules are up to date.${NC}"
         fi
     else
-        echo -e "${YELLOW}Downloading latest udev rules from GitHub...${NC}"
-        curl -fsSL https://raw.githubusercontent.com/oparada1988/WaveController/main/data/99-elgato-wave.rules | sudo tee "${udev_dest}" > /dev/null
-        sudo udevadm control --reload-rules
-        echo -e "${GREEN}[OK] udev rules installed and reloaded.${NC}"
+        echo -e "${YELLOW}[WARN] /etc/udev/rules.d is read-only on this immutable OS; skipping udev rules (user-space install will continue).${NC}"
+    fi
+    if [ -n "${udev_tmp}" ]; then
+        rm -f "${udev_tmp}"
     fi
 
     # Install & enable system-level boot pre-init service (runs after alsa-restore.service, before display-manager)
     if command -v systemctl &>/dev/null; then
-        local boot_unit_changed=false
+        if [ "${immutable}" = true ] && { [ "${hw_init_installed}" != true ] || ! can_sudo_write_dir "/etc/systemd/system"; }; then
+            echo -e "${YELLOW}[WARN] Skipping wavecontroller-boot.service (requires writable /usr/local/bin and /etc/systemd/system).${NC}"
+            return 0
+        fi
+
+        local boot_staged=""
+        local boot_tmp=""
         if [ -f "${boot_service_src}" ]; then
-            if [ -L "${boot_service_dest}" ] || [ ! -f "${boot_service_dest}" ] || ! cmp -s "${boot_service_src}" "${boot_service_dest}"; then
-                echo -e "${YELLOW}Installing wavecontroller-boot.service for early boot hardware restoration...${NC}"
-                if [ -L "${boot_service_dest}" ]; then
-                    sudo rm -f "${boot_service_dest}"
-                fi
-                sudo cp "${boot_service_src}" "${boot_service_dest}"
-                sudo chmod 644 "${boot_service_dest}"
-                boot_unit_changed=true
-            fi
+            boot_staged="${boot_service_src}"
         else
+            boot_tmp="$(mktemp)"
             echo -e "${YELLOW}Downloading wavecontroller-boot.service from GitHub...${NC}"
-            curl -fsSL https://raw.githubusercontent.com/oparada1988/WaveController/main/data/wavecontroller-boot.service | sudo tee "${boot_service_dest}" > /dev/null
+            curl -fsSL https://raw.githubusercontent.com/oparada1988/WaveController/main/data/wavecontroller-boot.service -o "${boot_tmp}"
+            boot_staged="${boot_tmp}"
+        fi
+
+        if [ "${immutable}" = true ]; then
+            local boot_imm_tmp
+            boot_imm_tmp="$(mktemp)"
+            sed "s|/usr/bin/wavecontroller-hw-init|${init_dest}|g" "${boot_staged}" > "${boot_imm_tmp}"
+            if [ -n "${boot_tmp}" ]; then
+                rm -f "${boot_tmp}"
+            fi
+            boot_tmp="${boot_imm_tmp}"
+            boot_staged="${boot_imm_tmp}"
+        fi
+
+        local boot_unit_changed=false
+        if [ -L "${boot_service_dest}" ] || [ ! -f "${boot_service_dest}" ] || ! cmp -s "${boot_staged}" "${boot_service_dest}"; then
+            echo -e "${YELLOW}Installing wavecontroller-boot.service for early boot hardware restoration...${NC}"
+            if [ -L "${boot_service_dest}" ]; then
+                sudo rm -f "${boot_service_dest}"
+            fi
+            sudo cp "${boot_staged}" "${boot_service_dest}"
             sudo chmod 644 "${boot_service_dest}"
             boot_unit_changed=true
+        fi
+        if [ -n "${boot_tmp}" ]; then
+            rm -f "${boot_tmp}"
         fi
 
         if [ "${boot_unit_changed}" = true ]; then
@@ -291,128 +437,135 @@ install_core_files() {
             cp -n "${REPO_DIR}/wavecontroller/assets/plugins"/*.so "${HOME}/.ladspa/" 2>/dev/null || true
         fi
 
-        # Build & install native Rust libpipewire control plane sidecar (optional, falls back to pw-* CLI)
-        local need_prebuilt_pw=false
-        local need_prebuilt_dsp=false
-        if [ -f "${REPO_DIR}/native/pw-control/build.sh" ]; then
-            local pw_bin_src="${REPO_DIR}/native/pw-control/target/release/wavecontroller-pw-control"
+        # Provision native Rust sidecars (wavecontroller-pw-control & wavecontroller-dsp-host).
+        # Strategy: Pre-Built-First (SHA256 + ldd -r verified) unless --build-from-source is passed,
+        # falling back selectively to local Cargo compilation for any missing/incompatible binary.
+        local need_prebuilt_pw=true
+        local need_prebuilt_dsp=true
+        local pw_bin_src="${REPO_DIR}/native/pw-control/target/release/wavecontroller-pw-control"
+        local dsp_bin_src="${REPO_DIR}/native/dsp-host/target/release/wavecontroller-dsp-host"
+
+        if [ "${BUILD_FROM_SOURCE}" != true ]; then
+            # Use already-compiled local release binaries if present in the repo checkout
+            if [ -x "${pw_bin_src}" ]; then
+                mkdir -p "${INSTALL_DIR}/bin"
+                install -m 0755 "${pw_bin_src}" "${INSTALL_DIR}/bin/wavecontroller-pw-control"
+                need_prebuilt_pw=false
+                echo -e "${GREEN}[OK] Local release wavecontroller-pw-control installed to ${INSTALL_DIR}/bin/wavecontroller-pw-control.${NC}"
+            fi
+            if [ -x "${dsp_bin_src}" ]; then
+                mkdir -p "${INSTALL_DIR}/bin"
+                install -m 0755 "${dsp_bin_src}" "${INSTALL_DIR}/bin/wavecontroller-dsp-host"
+                need_prebuilt_dsp=false
+                echo -e "${GREEN}[OK] Local release wavecontroller-dsp-host installed to ${INSTALL_DIR}/bin/wavecontroller-dsp-host.${NC}"
+            fi
+
+            # Pre-Built-First download (SHA256 + ldd -r verified) for x86_64 & aarch64
+            local host_arch=""
+            case "$(uname -m)" in
+                x86_64|amd64) host_arch="x86_64" ;;
+                aarch64|arm64) host_arch="aarch64" ;;
+                *) host_arch="" ;;
+            esac
+            local host_libc="gnu"
+            if [ -n "${host_arch}" ]; then
+                local ldd_ver_out=""
+                ldd_ver_out="$(LC_ALL=C ldd --version 2>&1 || true)"
+                if printf '%s\n' "${ldd_ver_out}" | grep -qi "musl"; then
+                    host_libc="musl"
+                fi
+            fi
+
+            if { [ "${need_prebuilt_pw}" = true ] || [ "${need_prebuilt_dsp}" = true ]; } && [ -n "${host_arch}" ] && command -v curl &>/dev/null && command -v tar &>/dev/null; then
+                echo -e "${BLUE}Checking prebuilt native sidecars (${host_arch}-${host_libc})...${NC}"
+                local prebuilt_tmp=""
+                prebuilt_tmp="$(mktemp -d)"
+                local bundle_candidates=(
+                    "https://raw.githubusercontent.com/oparada1988/WaveController/refs/heads/dist/wavecontroller-native-${host_arch}-${host_libc}.tar.gz"
+                )
+                if [ "${host_arch}-${host_libc}" = "x86_64-gnu" ]; then
+                    bundle_candidates+=(
+                        "https://github.com/oparada1988/WaveController/releases/latest/download/wavecontroller-native-linux-x86_64.tar.gz"
+                    )
+                fi
+                for bundle_url in "${bundle_candidates[@]}"; do
+                    local sha_url="${bundle_url}.sha256"
+                    rm -f "${prebuilt_tmp}/native.tar.gz" "${prebuilt_tmp}/native.tar.gz.sha256"
+                    rm -rf "${prebuilt_tmp}/ext"
+                    if curl -fsSL --max-time 60 -H "Cache-Control: no-cache" -o "${prebuilt_tmp}/native.tar.gz" "${bundle_url}" 2>/dev/null \
+                        && curl -fsSL --max-time 20 -H "Cache-Control: no-cache" -o "${prebuilt_tmp}/native.tar.gz.sha256" "${sha_url}" 2>/dev/null; then
+                        local expected_sha=""
+                        local actual_sha=""
+                        expected_sha="$(awk '{print tolower($1)}' "${prebuilt_tmp}/native.tar.gz.sha256" 2>/dev/null || true)"
+                        actual_sha="$(sha256sum "${prebuilt_tmp}/native.tar.gz" | awk '{print tolower($1)}' 2>/dev/null || true)"
+                        if [ -n "${expected_sha}" ] && [ "${expected_sha}" = "${actual_sha}" ]; then
+                            mkdir -p "${prebuilt_tmp}/ext"
+                            if tar -xzf "${prebuilt_tmp}/native.tar.gz" -C "${prebuilt_tmp}/ext" 2>/dev/null; then
+                                mkdir -p "${INSTALL_DIR}/bin"
+                                if [ "${need_prebuilt_pw}" = true ] && [ -f "${prebuilt_tmp}/ext/wavecontroller-pw-control" ]; then
+                                    chmod +x "${prebuilt_tmp}/ext/wavecontroller-pw-control"
+                                    local ldd_pw=""
+                                    if ldd_pw="$(LC_ALL=C ldd -r "${prebuilt_tmp}/ext/wavecontroller-pw-control" 2>&1)" \
+                                        && ! printf '%s\n' "${ldd_pw}" | grep -Eqi "not found|undefined symbol|not a dynamic executable"; then
+                                        install -m 0755 "${prebuilt_tmp}/ext/wavecontroller-pw-control" "${INSTALL_DIR}/bin/wavecontroller-pw-control"
+                                        need_prebuilt_pw=false
+                                        echo -e "${GREEN}[OK] Downloaded & verified prebuilt wavecontroller-pw-control.${NC}"
+                                    else
+                                        echo -e "${YELLOW}[WARN] Prebuilt wavecontroller-pw-control incompatible with host libraries; will fall back to source build if available.${NC}"
+                                    fi
+                                fi
+                                if [ "${need_prebuilt_dsp}" = true ] && [ -f "${prebuilt_tmp}/ext/wavecontroller-dsp-host" ]; then
+                                    chmod +x "${prebuilt_tmp}/ext/wavecontroller-dsp-host"
+                                    local ldd_dsp=""
+                                    if ldd_dsp="$(LC_ALL=C ldd -r "${prebuilt_tmp}/ext/wavecontroller-dsp-host" 2>&1)" \
+                                        && ! printf '%s\n' "${ldd_dsp}" | grep -Eqi "not found|undefined symbol|not a dynamic executable"; then
+                                        install -m 0755 "${prebuilt_tmp}/ext/wavecontroller-dsp-host" "${INSTALL_DIR}/bin/wavecontroller-dsp-host"
+                                        need_prebuilt_dsp=false
+                                        echo -e "${GREEN}[OK] Downloaded & verified prebuilt wavecontroller-dsp-host.${NC}"
+                                    else
+                                        echo -e "${YELLOW}[WARN] Prebuilt wavecontroller-dsp-host incompatible with host libraries; will fall back to source build if available.${NC}"
+                                    fi
+                                fi
+                                if [ "${need_prebuilt_pw}" = false ] && [ "${need_prebuilt_dsp}" = false ]; then
+                                    break
+                                fi
+                            fi
+                        else
+                            echo -e "${YELLOW}[WARN] Prebuilt native sidecar checksum mismatch; skipping download.${NC}"
+                        fi
+                    fi
+                done
+                rm -rf "${prebuilt_tmp}"
+            fi
+        fi
+
+        # Selective Cargo source build fallback (or primary when --build-from-source is set)
+        if [ "${need_prebuilt_pw}" = true ] && [ -f "${REPO_DIR}/native/pw-control/build.sh" ]; then
             if command -v cargo &>/dev/null && command -v pkg-config &>/dev/null && pkg-config --exists libpipewire-0.3 2>/dev/null; then
                 echo -e "${BLUE}Building native libpipewire control plane daemon (wavecontroller-pw-control)...${NC}"
                 if "${REPO_DIR}/native/pw-control/build.sh" release >/dev/null 2>&1 && [ -x "${pw_bin_src}" ]; then
                     mkdir -p "${INSTALL_DIR}/bin"
                     install -m 0755 "${pw_bin_src}" "${INSTALL_DIR}/bin/wavecontroller-pw-control"
-                    echo -e "${GREEN}[OK] Native libpipewire daemon installed to ${INSTALL_DIR}/bin/wavecontroller-pw-control.${NC}"
+                    need_prebuilt_pw=false
+                    echo -e "${GREEN}[OK] Native libpipewire daemon built and installed.${NC}"
                 else
-                    echo -e "${YELLOW}[WARN] Native libpipewire daemon build failed; checking prebuilt release binary...${NC}"
-                    need_prebuilt_pw=true
+                    echo -e "${YELLOW}[WARN] Native libpipewire daemon build failed.${NC}"
                 fi
-            elif [ -x "${pw_bin_src}" ]; then
-                mkdir -p "${INSTALL_DIR}/bin"
-                install -m 0755 "${pw_bin_src}" "${INSTALL_DIR}/bin/wavecontroller-pw-control"
-                echo -e "${GREEN}[OK] Prebuilt native libpipewire daemon installed to ${INSTALL_DIR}/bin/wavecontroller-pw-control.${NC}"
-            else
-                need_prebuilt_pw=true
             fi
         fi
 
-        # Build & install native Rust DSP insert host (LV2/VST3/CLAP + DeepFilterNet 3)
-        if [ -f "${REPO_DIR}/native/dsp-host/build.sh" ]; then
-            local dsp_bin_src="${REPO_DIR}/native/dsp-host/target/release/wavecontroller-dsp-host"
+        if [ "${need_prebuilt_dsp}" = true ] && [ -f "${REPO_DIR}/native/dsp-host/build.sh" ]; then
             if command -v cargo &>/dev/null && command -v pkg-config &>/dev/null && pkg-config --exists libpipewire-0.3 2>/dev/null; then
                 echo -e "${BLUE}Building native DSP insert host (wavecontroller-dsp-host: DeepFilterNet 3 + LV2/VST3/CLAP)...${NC}"
                 if "${REPO_DIR}/native/dsp-host/build.sh" release >/dev/null 2>&1 && [ -x "${dsp_bin_src}" ]; then
                     mkdir -p "${INSTALL_DIR}/bin"
                     install -m 0755 "${dsp_bin_src}" "${INSTALL_DIR}/bin/wavecontroller-dsp-host"
-                    echo -e "${GREEN}[OK] Native DSP insert host installed to ${INSTALL_DIR}/bin/wavecontroller-dsp-host.${NC}"
+                    need_prebuilt_dsp=false
+                    echo -e "${GREEN}[OK] Native DSP insert host built and installed.${NC}"
                 else
-                    echo -e "${YELLOW}[WARN] Native DSP insert host build failed; checking prebuilt release binary...${NC}"
-                    need_prebuilt_dsp=true
+                    echo -e "${YELLOW}[WARN] Native DSP insert host build failed.${NC}"
                 fi
-            elif [ -x "${dsp_bin_src}" ]; then
-                mkdir -p "${INSTALL_DIR}/bin"
-                install -m 0755 "${dsp_bin_src}" "${INSTALL_DIR}/bin/wavecontroller-dsp-host"
-                echo -e "${GREEN}[OK] Prebuilt native DSP insert host installed to ${INSTALL_DIR}/bin/wavecontroller-dsp-host.${NC}"
-            else
-                need_prebuilt_dsp=true
             fi
-        fi
-
-        # Fallback: download SHA256-verified & ldd-checked prebuilt native sidecars (x86_64 & aarch64)
-        local host_arch=""
-        case "$(uname -m)" in
-            x86_64|amd64) host_arch="x86_64" ;;
-            aarch64|arm64) host_arch="aarch64" ;;
-            *) host_arch="" ;;
-        esac
-        local host_libc="gnu"
-        if [ -n "${host_arch}" ]; then
-            local ldd_ver_out=""
-            ldd_ver_out="$(LC_ALL=C ldd --version 2>&1 || true)"
-            if printf '%s\n' "${ldd_ver_out}" | grep -qi "musl"; then
-                host_libc="musl"
-            fi
-        fi
-
-        if { [ "${need_prebuilt_pw}" = true ] || [ "${need_prebuilt_dsp}" = true ]; } && [ -n "${host_arch}" ] && command -v curl &>/dev/null && command -v tar &>/dev/null; then
-            echo -e "${BLUE}Rust/libpipewire-0.3-dev not detected; attempting to download prebuilt native sidecars (${host_arch}-${host_libc})...${NC}"
-            local prebuilt_tmp=""
-            prebuilt_tmp="$(mktemp -d)"
-            local bundle_candidates=(
-                "https://raw.githubusercontent.com/oparada1988/WaveController/refs/heads/dist/wavecontroller-native-${host_arch}-${host_libc}.tar.gz"
-            )
-            if [ "${host_arch}-${host_libc}" = "x86_64-gnu" ]; then
-                bundle_candidates+=(
-                    "https://github.com/oparada1988/WaveController/releases/latest/download/wavecontroller-native-linux-x86_64.tar.gz"
-                )
-            fi
-            for bundle_url in "${bundle_candidates[@]}"; do
-                local sha_url="${bundle_url}.sha256"
-                rm -f "${prebuilt_tmp}/native.tar.gz" "${prebuilt_tmp}/native.tar.gz.sha256"
-                rm -rf "${prebuilt_tmp}/ext"
-                if curl -fsSL --max-time 60 -H "Cache-Control: no-cache" -o "${prebuilt_tmp}/native.tar.gz" "${bundle_url}" 2>/dev/null \
-                    && curl -fsSL --max-time 20 -H "Cache-Control: no-cache" -o "${prebuilt_tmp}/native.tar.gz.sha256" "${sha_url}" 2>/dev/null; then
-                    local expected_sha=""
-                    local actual_sha=""
-                    expected_sha="$(awk '{print tolower($1)}' "${prebuilt_tmp}/native.tar.gz.sha256" 2>/dev/null || true)"
-                    actual_sha="$(sha256sum "${prebuilt_tmp}/native.tar.gz" | awk '{print tolower($1)}' 2>/dev/null || true)"
-                    if [ -n "${expected_sha}" ] && [ "${expected_sha}" = "${actual_sha}" ]; then
-                        mkdir -p "${prebuilt_tmp}/ext"
-                        if tar -xzf "${prebuilt_tmp}/native.tar.gz" -C "${prebuilt_tmp}/ext" 2>/dev/null; then
-                            mkdir -p "${INSTALL_DIR}/bin"
-                            if [ "${need_prebuilt_pw}" = true ] && [ -f "${prebuilt_tmp}/ext/wavecontroller-pw-control" ]; then
-                                chmod +x "${prebuilt_tmp}/ext/wavecontroller-pw-control"
-                                local ldd_pw=""
-                                if ldd_pw="$(LC_ALL=C ldd -r "${prebuilt_tmp}/ext/wavecontroller-pw-control" 2>&1)" \
-                                    && ! printf '%s\n' "${ldd_pw}" | grep -Eqi "not found|undefined symbol|not a dynamic executable"; then
-                                    install -m 0755 "${prebuilt_tmp}/ext/wavecontroller-pw-control" "${INSTALL_DIR}/bin/wavecontroller-pw-control"
-                                    need_prebuilt_pw=false
-                                    echo -e "${GREEN}[OK] Downloaded & verified prebuilt wavecontroller-pw-control.${NC}"
-                                else
-                                    echo -e "${YELLOW}[WARN] Prebuilt wavecontroller-pw-control incompatible with host libraries; skipping.${NC}"
-                                fi
-                            fi
-                            if [ "${need_prebuilt_dsp}" = true ] && [ -f "${prebuilt_tmp}/ext/wavecontroller-dsp-host" ]; then
-                                chmod +x "${prebuilt_tmp}/ext/wavecontroller-dsp-host"
-                                local ldd_dsp=""
-                                if ldd_dsp="$(LC_ALL=C ldd -r "${prebuilt_tmp}/ext/wavecontroller-dsp-host" 2>&1)" \
-                                    && ! printf '%s\n' "${ldd_dsp}" | grep -Eqi "not found|undefined symbol|not a dynamic executable"; then
-                                    install -m 0755 "${prebuilt_tmp}/ext/wavecontroller-dsp-host" "${INSTALL_DIR}/bin/wavecontroller-dsp-host"
-                                    need_prebuilt_dsp=false
-                                    echo -e "${GREEN}[OK] Downloaded & verified prebuilt wavecontroller-dsp-host.${NC}"
-                                else
-                                    echo -e "${YELLOW}[WARN] Prebuilt wavecontroller-dsp-host incompatible with host libraries; skipping.${NC}"
-                                fi
-                            fi
-                            if [ "${need_prebuilt_pw}" = false ] && [ "${need_prebuilt_dsp}" = false ]; then
-                                break
-                            fi
-                        fi
-                    else
-                        echo -e "${YELLOW}[WARN] Prebuilt native sidecar checksum mismatch; skipping download.${NC}"
-                    fi
-                fi
-            done
-            rm -rf "${prebuilt_tmp}"
         fi
 
         if [ "${need_prebuilt_pw}" = true ]; then
@@ -426,12 +579,14 @@ install_core_files() {
         exit 1
     fi
 
-    # Create CLI Wrapper in ~/.local/bin
+    # Create CLI Wrapper in ~/.local/bin (prefers /usr/bin/python3 to avoid conda/pyenv gi shadowing, falls back to PATH python3 on NixOS/Guix)
     echo -e "${BLUE}Creating executable wrapper in ${BIN_DIR}/wavecontroller...${NC}"
     cat << 'EOF' > "${BIN_DIR}/wavecontroller"
 #!/usr/bin/env bash
 export PATH="${HOME}/.local/bin:${PATH}"
-exec /usr/bin/python3 "${HOME}/.local/share/wavecontroller/main.py" "$@"
+PY_BIN="/usr/bin/python3"
+[ -x "${PY_BIN}" ] || PY_BIN="$(command -v python3)"
+exec "${PY_BIN}" "${HOME}/.local/share/wavecontroller/main.py" "$@"
 EOF
     chmod +x "${BIN_DIR}/wavecontroller"
 
@@ -575,12 +730,18 @@ install_wireplumber_config() {
             wp_changed=true
         fi
         # Install system-wide so GDM greeter and all sessions apply soft-mixer isolation on boot
-        if [ ! -f "${sys_wp_dest}" ] || ! cmp -s "${wp_src}" "${sys_wp_dest}"; then
-            echo -e "${YELLOW}Installing system-wide WirePlumber profile to ${sys_wp_dest} (for GDM & all sessions)...${NC}"
-            sudo mkdir -p "${sys_wp_dir}"
-            sudo cp "${wp_src}" "${sys_wp_dest}"
-            sudo chmod 644 "${sys_wp_dest}"
-            wp_changed=true
+        if [ "${USER_ONLY}" != true ]; then
+            if ! is_immutable_os || can_sudo_write_dir "${sys_wp_dir}"; then
+                if [ ! -f "${sys_wp_dest}" ] || ! cmp -s "${wp_src}" "${sys_wp_dest}"; then
+                    echo -e "${YELLOW}Installing system-wide WirePlumber profile to ${sys_wp_dest} (for GDM & all sessions)...${NC}"
+                    sudo mkdir -p "${sys_wp_dir}"
+                    sudo cp "${wp_src}" "${sys_wp_dest}"
+                    sudo chmod 644 "${sys_wp_dest}"
+                    wp_changed=true
+                fi
+            else
+                echo -e "${YELLOW}[WARN] ${sys_wp_dir} is read-only; relying on user WirePlumber profile in ${user_wp_dest}.${NC}"
+            fi
         fi
         echo -e "${GREEN}[OK] WirePlumber studio & soft-mixer isolation profile installed.${NC}"
 
@@ -598,9 +759,19 @@ install_wireplumber_config() {
         fi
 
         # Sync live ALSA UAC2 mixer controls & scrub /var/lib/alsa/asound.state to saved gain/HP
-        if [ -x "/usr/bin/wavecontroller-hw-init" ]; then
-            echo -e "${YELLOW}Syncing ALSA mixer state & persisting safe boot levels...${NC}"
-            sudo /usr/bin/wavecontroller-hw-init --sync-alsa-only --persist-alsa-state || true
+        if [ "${USER_ONLY}" != true ]; then
+            local hw_init_bin=""
+            if is_immutable_os && [ -x "/usr/local/bin/wavecontroller-hw-init" ]; then
+                hw_init_bin="/usr/local/bin/wavecontroller-hw-init"
+            elif [ -x "/usr/bin/wavecontroller-hw-init" ]; then
+                hw_init_bin="/usr/bin/wavecontroller-hw-init"
+            elif [ -x "/usr/local/bin/wavecontroller-hw-init" ]; then
+                hw_init_bin="/usr/local/bin/wavecontroller-hw-init"
+            fi
+            if [ -n "${hw_init_bin}" ]; then
+                echo -e "${YELLOW}Syncing ALSA mixer state & persisting safe boot levels...${NC}"
+                sudo "${hw_init_bin}" --sync-alsa-only --persist-alsa-state || true
+            fi
         fi
 
         # Restart WaveController daemon after WirePlumber & ALSA sync so exact USB DSP config is applied last
@@ -713,10 +884,12 @@ uninstall_app() {
         sudo rm -f "/etc/systemd/system/wavecontroller-boot.service" 2>/dev/null || true
         sudo systemctl daemon-reload 2>/dev/null || true
     fi
-    if [ -L "/usr/bin/wavecontroller-hw-init" ]; then
+    if [ -L "/usr/bin/wavecontroller-hw-init" ] && ! is_immutable_os; then
         sudo rm -f "/usr/bin/wavecontroller-hw-init" 2>/dev/null || true
     fi
-    sudo rm -f "/usr/local/bin/wavecontroller-hw-init" 2>/dev/null || true
+    if [ -e "/usr/local/bin/wavecontroller-hw-init" ] || [ -L "/usr/local/bin/wavecontroller-hw-init" ]; then
+        sudo rm -f "/usr/local/bin/wavecontroller-hw-init" 2>/dev/null || true
+    fi
     if [ -f "/etc/udev/rules.d/99-elgato-wave.rules" ]; then
         sudo rm -f "/etc/udev/rules.d/99-elgato-wave.rules" 2>/dev/null || true
         sudo udevadm control --reload-rules 2>/dev/null || true
@@ -756,9 +929,52 @@ uninstall_app() {
     echo -e "${GREEN}${BOLD}[OK] Uninstallation complete.${NC}"
 }
 
-# Main Execution Routing
-case "$1" in
-    --install|-i|"")
+# Main Execution Routing (supports combining --user-only / --build-from-source with actions)
+ACTION="install"
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --install|-i)
+            ACTION="install"
+            shift
+            ;;
+        --upgrade|-u)
+            ACTION="upgrade"
+            shift
+            ;;
+        --uninstall|-r)
+            ACTION="uninstall"
+            shift
+            ;;
+        --autostart)
+            ACTION="autostart"
+            shift
+            ;;
+        --disable-autostart)
+            ACTION="disable-autostart"
+            shift
+            ;;
+        --user-only|--skip-system)
+            USER_ONLY=true
+            shift
+            ;;
+        --build-from-source)
+            BUILD_FROM_SOURCE=true
+            shift
+            ;;
+        --help|-h)
+            show_help
+            exit 0
+            ;;
+        *)
+            echo -e "${RED}Unknown option: $1${NC}"
+            show_help
+            exit 1
+            ;;
+    esac
+done
+
+case "${ACTION}" in
+    install)
         print_banner
         check_dependencies
         ensure_repo_dir
@@ -768,24 +984,16 @@ case "$1" in
         install_systemd_service
         finalize_install
         ;;
-    --upgrade|-u)
+    upgrade)
         upgrade_app
         ;;
-    --uninstall|-r)
+    uninstall)
         uninstall_app
         ;;
-    --autostart)
+    autostart)
         enable_autostart
         ;;
-    --disable-autostart)
+    disable-autostart)
         disable_autostart
-        ;;
-    --help|-h)
-        show_help
-        ;;
-    *)
-        echo -e "${RED}Unknown option: $1${NC}"
-        show_help
-        exit 1
         ;;
 esac

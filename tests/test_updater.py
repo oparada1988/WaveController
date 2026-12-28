@@ -633,3 +633,76 @@ def test_updater_dialog_session_dismissal_and_inflight_dedup(monkeypatch):
     )
     assert shown == ["0.2.0.0"]
     updater_dialog.reset_updater_session_state()
+
+
+def test_immutable_os_system_file_hash_normalization_and_pkexec_rewrite(monkeypatch, tmp_path):
+    """
+    On immutable OSes (e.g. Bazzite / Fedora Silverblue / Aeon), udev rules and boot service
+    installed under /etc reference /usr/local/bin/wavecontroller-hw-init instead of /usr/bin.
+    Verify zero false-positive hash diffs AND that pkexec rewrites paths without touching /usr/bin.
+    """
+    src_root = tmp_path / "src"
+    (src_root / "data").mkdir(parents=True)
+    (src_root / "scripts").mkdir(parents=True)
+    (src_root / "data" / "99-elgato-wave.rules").write_text(
+        'ACTION=="add", TEST=="/usr/bin/wavecontroller-hw-init", RUN+="/usr/bin/wavecontroller-hw-init"\n',
+        encoding="utf-8",
+    )
+    (src_root / "data" / "wavecontroller-boot.service").write_text(
+        "ExecStart=/usr/bin/wavecontroller-hw-init --persist-alsa-state\n",
+        encoding="utf-8",
+    )
+    (src_root / "scripts" / "wavecontroller_hw_init.py").write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+
+    # Local installed files on Bazzite have /usr/local/bin/wavecontroller-hw-init
+    sys_rules = tmp_path / "etc_rules"
+    sys_boot = tmp_path / "etc_boot"
+    sys_hw = tmp_path / "usr_local_hw"
+    sys_rules.write_text(
+        'ACTION=="add", TEST=="/usr/local/bin/wavecontroller-hw-init", RUN+="/usr/local/bin/wavecontroller-hw-init"\n',
+        encoding="utf-8",
+    )
+    sys_boot.write_text(
+        "ExecStart=/usr/local/bin/wavecontroller-hw-init --persist-alsa-state\n",
+        encoding="utf-8",
+    )
+    sys_hw.write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+
+    specs = (
+        updater.SystemFileSpec("data/99-elgato-wave.rules", sys_rules, 0o644, "udev", "udev"),
+        updater.SystemFileSpec("data/wavecontroller-boot.service", sys_boot, 0o644, "boot", "boot"),
+        updater.SystemFileSpec("scripts/wavecontroller_hw_init.py", sys_hw, 0o755, "hw", "hw"),
+    )
+
+    # Immutable OS -> zero false positives when contents differ only by /usr/local/bin vs /usr/bin
+    monkeypatch.setattr(updater, "is_immutable_os", lambda: True)
+    assert updater.list_changed_system_files(src_root, specs=specs) == ()
+
+    # Real content change in rules -> still detected cleanly
+    (src_root / "data" / "99-elgato-wave.rules").write_text(
+        'ACTION=="add", ATTRS{idProduct}=="00c7", RUN+="/usr/bin/wavecontroller-hw-init"\n',
+        encoding="utf-8",
+    )
+    assert updater.list_changed_system_files(src_root, specs=specs) == ("data/99-elgato-wave.rules",)
+
+    # Applying via pkexec on immutable OS rewrites /usr/bin -> /usr/local/bin and skips /usr/bin symlink
+    class _FakeRes:
+        returncode = 0
+        stdout = ""
+        stderr = ""
+
+    captured: list[str] = []
+    monkeypatch.setattr(updater.shutil, "which", lambda name: "/usr/bin/pkexec" if name == "pkexec" else None)
+    monkeypatch.setattr(updater.subprocess, "run", lambda cmd, **kw: (captured.extend(cmd), _FakeRes())[1])
+
+    ok, _msg = updater.apply_system_files_via_pkexec(
+        src_root,
+        ("data/99-elgato-wave.rules", "data/wavecontroller-boot.service", "scripts/wavecontroller_hw_init.py"),
+        specs=specs,
+    )
+    assert ok is True
+    script = captured[3]
+    assert "sed 's|/usr/bin/wavecontroller-hw-init|/usr/local/bin/wavecontroller-hw-init|g'" in script
+    assert "ln -sf" not in script
+    assert "udevadm control --reload-rules" in script
+    assert "systemctl daemon-reload" in script
