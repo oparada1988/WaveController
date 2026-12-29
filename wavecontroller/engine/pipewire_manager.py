@@ -4395,7 +4395,7 @@ class PipeWireManager:
     def get_channel_volume(self, channel_id: str, mix_id: str) -> int:
         return self.get_channel_state(channel_id, mix_id).get("volume", 80)
 
-    def add_channel(self, name: str, icon: str = None, ch_type: str = "sink", assigned_apps: list = None, sync_meter: bool = False, expose_sink: bool = False, category: str = None, steam_app_id: str = None, subtitle: str = None) -> dict:
+    def add_channel(self, name: str, icon: str = None, ch_type: str = "sink", assigned_apps: list = None, sync_meter: bool = False, expose_sink: bool = False, category: str = None, steam_app_id: str = None, subtitle: str = None, color: str = "#3584e4") -> dict:
         with self._lock:
             clean_subtitle = str(subtitle or "").strip()
             id_seed = f"{name}_{clean_subtitle}" if clean_subtitle else name
@@ -4428,6 +4428,7 @@ class PipeWireManager:
                 "name": name,
                 "type": ch_type,
                 "icon": resolved_icon,
+                "color": color,
                 "default_vol": default_vol,
                 "sync_meter": sync_meter,
                 "expose_sink": bool(expose_sink)
@@ -4762,13 +4763,29 @@ class PipeWireManager:
         else:
             return "audio-input-microphone-symbolic"
 
+    def update_channel_color(self, channel_id: str, color: str) -> bool:
+        """Updates and persists a channel's custom accent color (#RRGGBB)."""
+        clean = str(color or "").strip()
+        if not re.match(r"^#(?:[0-9a-fA-F]{6}|[0-9a-fA-F]{3})$", clean):
+            return False
+        if len(clean) == 4:
+            clean = "#" + "".join(c * 2 for c in clean[1:])
+        clean = clean.lower()
+        with self._lock:
+            for ch in self.channels:
+                if ch.get("id") == channel_id:
+                    ch["color"] = clean
+                    self._save_state_to_config(immediate=True)
+                    return True
+        return False
+
     def add_mix(self, name: str, subtitle: str = "Custom Mix", mix_type: str = "source", icon: str = None, color: str = "#3584e4", target_device: str = "none") -> dict:
         with self._lock:
             mix_id = re.sub(r'[^a-z0-9_]+', '_', name.lower()).strip('_') or f"mix_{len(self.mixes)}"
             existing_ids = [m["id"] for m in self.mixes]
             if mix_id in existing_ids:
                 mix_id = f"{mix_id}_{len(self.mixes)}"
-            
+
             if not icon:
                 icon = self.resolve_smart_mix_icon(name, mix_type)
 

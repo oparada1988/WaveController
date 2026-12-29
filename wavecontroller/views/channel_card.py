@@ -1,4 +1,5 @@
 import os
+import re
 import time
 import gi
 gi.require_version("Gtk", "4.0")
@@ -20,6 +21,7 @@ from ..utils.game_artwork import (
     purge_channel_artwork,
 )
 from ..utils.logger import get_logger
+from ..utils.css_helpers import default_channel_color, hex_to_rgb_ints, normalize_hex_color
 
 log = get_logger("ChannelCard")
 
@@ -30,7 +32,7 @@ class ChannelCard(Gtk.Box):
     48V phantom power quick toggle badge, mute button, dual-track stereo volume slider
     with real-time VU meters, and link toggle.
     """
-    def __init__(self, channel_info: dict, pipewire_mgr, hardware_mgr=None, on_link_toggle_callback=None, on_sync_meter_callback=None, on_channel_renamed_callback=None, on_channel_removed_callback=None, on_reorder_callback=None, on_hover_row_callback=None, on_fx_requested=None):
+    def __init__(self, channel_info: dict, pipewire_mgr, hardware_mgr=None, on_link_toggle_callback=None, on_sync_meter_callback=None, on_channel_renamed_callback=None, on_channel_removed_callback=None, on_reorder_callback=None, on_hover_row_callback=None, on_fx_requested=None, on_channel_color_changed_callback=None):
         super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=0)
         self.channel_info = channel_info
         self.pipewire_mgr = pipewire_mgr
@@ -42,6 +44,7 @@ class ChannelCard(Gtk.Box):
         self.on_reorder_callback = on_reorder_callback
         self.on_hover_row_callback = on_hover_row_callback
         self.on_fx_requested = on_fx_requested
+        self.on_channel_color_changed_callback = on_channel_color_changed_callback
 
         self._rebuild_sgdb_actions = None
         self._rebuild_app_list = None
@@ -287,6 +290,9 @@ class ChannelCard(Gtk.Box):
         self.settings_btn.set_tooltip_text(f"Configure '{display_name}'")
         self._setup_channel_popover()
         self.right_controls_box.append(self.settings_btn)
+
+        # Apply subtle left-fade glass tint + 3px accent strip for channel color
+        self._apply_ch_accent_color(default_channel_color(self.channel_info))
 
         # 6. Mute button
         self.mute_btn = Gtk.Button.new_from_icon_name("audio-volume-high-symbolic")
@@ -728,6 +734,40 @@ class ChannelCard(Gtk.Box):
         self.channel_info["icon"] = resolved
         return resolved
 
+    def set_accent_color(self, hex_code: str):
+        """Updates the channel's live card accent tint and left border."""
+        clean_hex = normalize_hex_color(hex_code, default=default_channel_color(self.channel_info))
+        self.channel_info["color"] = clean_hex
+        self.selected_ch_color = clean_hex
+        self._apply_ch_accent_color(clean_hex)
+
+    def _apply_ch_accent_color(self, hex_code: str):
+        """Applies Option 1 subtle left-fade glass tint + crisp 3px accent strip to the channel card."""
+        clean_hex = normalize_hex_color(hex_code, default="#3584e4")
+        if getattr(self, "_last_ch_accent_color", None) == clean_hex and getattr(self, "_ch_accent_color_provider", None):
+            return
+        self._last_ch_accent_color = clean_hex
+        if not hasattr(self, "_ch_accent_color_provider") or not self._ch_accent_color_provider:
+            self._ch_accent_color_provider = Gtk.CssProvider()
+            display = Gdk.Display.get_default()
+            if display:
+                Gtk.StyleContext.add_provider_for_display(display, self._ch_accent_color_provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION + 10)
+        clean_id = re.sub(r"[^a-zA-Z0-9_]+", "_", str(self.channel_info.get("id", "default"))).strip("_") or "default"
+        css_class = f"ch-accent-{clean_id}"
+        r, g, b = hex_to_rgb_ints(clean_hex, default="#3584e4")
+        css = (
+            f"window .channel-row-card.{css_class}, .channel-row-card.{css_class} {{\n"
+            f"    background-image: linear-gradient(90deg, rgba({r}, {g}, {b}, 0.12) 0%, rgba({r}, {g}, {b}, 0.01) 65%, rgba({r}, {g}, {b}, 0.0) 100%);\n"
+            f"    border-color: rgba({r}, {g}, {b}, 0.18);\n"
+            f"    border-left: 3px solid {clean_hex};\n"
+            f"}}\n"
+        )
+        if hasattr(self._ch_accent_color_provider, "load_from_string"):
+            self._ch_accent_color_provider.load_from_string(css)
+        else:
+            self._ch_accent_color_provider.load_from_data(css.encode())
+        self.header_box.add_css_class(css_class)
+
     def _on_phantom_clicked(self, btn):
         if not self.hardware_mgr or self.elgato_input_idx is None:
             return
@@ -859,6 +899,76 @@ class ChannelCard(Gtk.Box):
         rename_box.append(entry)
         rename_box.append(rename_btn)
         vbox.append(rename_box)
+
+        # Channel Accent Color
+        from ..views.mix_header import AVAILABLE_MIX_COLORS, _ensure_swatch_css
+        _ensure_swatch_css()
+        self.selected_ch_color = default_channel_color(self.channel_info)
+        ch_color_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        ch_color_box.set_margin_top(6)
+        ch_color_lbl = Gtk.Label(label="Channel Color:")
+        ch_color_lbl.add_css_class("mix-header-subtitle")
+        ch_color_lbl.set_halign(Gtk.Align.START)
+        ch_color_box.append(ch_color_lbl)
+
+        ch_color_swatch_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        ch_color_swatch_box.add_css_class("color-palette-grid")
+        ch_color_buttons = {}
+
+        def ch_select_color(hex_code):
+            clean_hex = normalize_hex_color(hex_code, default=self.selected_ch_color)
+            self.selected_ch_color = clean_hex
+            self.channel_info["color"] = clean_hex
+            self._apply_ch_accent_color(clean_hex)
+            if self.pipewire_mgr and hasattr(self.pipewire_mgr, "update_channel_color"):
+                self.pipewire_mgr.update_channel_color(self.channel_info["id"], clean_hex)
+            if self.on_channel_color_changed_callback:
+                self.on_channel_color_changed_callback()
+            for c_hex, btn in ch_color_buttons.items():
+                if c_hex.lower() == clean_hex.lower():
+                    btn.add_css_class("selected")
+                else:
+                    btn.remove_css_class("selected")
+
+        for ch_hex, ch_name in AVAILABLE_MIX_COLORS:
+            c_btn = Gtk.Button()
+            c_btn.add_css_class("flat")
+            c_btn.add_css_class("color-palette-btn")
+            c_btn.set_size_request(24, 24)
+            c_btn.set_tooltip_text(ch_name)
+            c_btn.add_css_class(f"mix-c-{ch_hex.replace('#', '')}")
+            if ch_hex.lower() == self.selected_ch_color.lower():
+                c_btn.add_css_class("selected")
+            c_btn.connect("clicked", lambda b, h=ch_hex: ch_select_color(h))
+            ch_color_buttons[ch_hex] = c_btn
+            ch_color_swatch_box.append(c_btn)
+
+        # Custom color picker button matching Mix Settings
+        ch_custom_btn = Gtk.ColorDialogButton()
+        ch_custom_dlg = Gtk.ColorDialog.new()
+        ch_custom_dlg.set_title(f"Custom Color for '{self.channel_info.get('name', 'Channel')}'")
+        ch_custom_dlg.set_with_alpha(False)
+        ch_custom_btn.set_dialog(ch_custom_dlg)
+        ch_custom_btn.add_css_class("flat")
+        ch_custom_btn.add_css_class("color-palette-btn")
+        ch_custom_btn.set_size_request(24, 24)
+        ch_custom_btn.set_tooltip_text("Custom Color...")
+        ch_init_rgba = Gdk.RGBA()
+        ch_init_rgba.parse(self.selected_ch_color)
+        ch_custom_btn.set_rgba(ch_init_rgba)
+
+        def on_ch_custom_rgba(btn, *_args):
+            rgba = btn.get_rgba()
+            r = max(0, min(255, int(round(rgba.red * 255))))
+            g = max(0, min(255, int(round(rgba.green * 255))))
+            b = max(0, min(255, int(round(rgba.blue * 255))))
+            ch_select_color(f"#{r:02x}{g:02x}{b:02x}")
+
+        ch_custom_btn.connect("notify::rgba", on_ch_custom_rgba)
+        ch_color_swatch_box.append(ch_custom_btn)
+
+        ch_color_box.append(ch_color_swatch_box)
+        vbox.append(ch_color_box)
 
         # Peak meter sync toggle switch
         sync_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
@@ -1619,10 +1729,19 @@ class ChannelCard(Gtk.Box):
                 self.badge_lbl.add_css_class("online")
 
     def cleanup(self):
-        """Unregisters hardware listeners; call before dropping the last reference to this card."""
+        """Unregisters hardware listeners and detaches display CSS providers on teardown."""
         if self._hw_listener_cb and self.hardware_mgr and hasattr(self.hardware_mgr, "remove_hardware_listener"):
             self.hardware_mgr.remove_hardware_listener(self._hw_listener_cb)
             self._hw_listener_cb = None
+        accent_prov = getattr(self, "_ch_accent_color_provider", None)
+        if accent_prov is not None:
+            display = Gdk.Display.get_default()
+            if display:
+                try:
+                    Gtk.StyleContext.remove_provider_for_display(display, accent_prov)
+                except Exception:
+                    pass
+            self._ch_accent_color_provider = None
         if hasattr(self, "gain_led_btn") and self.gain_led_btn:
             self.gain_led_btn.cleanup()
 

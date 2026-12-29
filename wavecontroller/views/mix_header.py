@@ -1,9 +1,10 @@
+import re
 import gi
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
 from gi.repository import Gtk, Gdk, GObject, Adw, Pango
 from wavecontroller.engine.config_manager import config_manager
-from ..utils.css_helpers import install_palette_css
+from ..utils.css_helpers import hex_to_rgb_ints, install_palette_css, normalize_hex_color
 from ..utils.gtk_helpers import blocked_handler
 
 AVAILABLE_MIX_COLORS = [
@@ -168,8 +169,8 @@ class MixHeaderCard(Gtk.Box):
 
         self.append(fader_box)
 
-        # Mix Accent Color Indicator Line
-        self.color_bar = Gtk.Box()
+        # Mix Accent Color Indicator Line (subtle 3px bar paired with card glass tint)
+        self.color_bar = Gtk.Box(hexpand=True)
         self.color_bar.set_size_request(-1, 3)
         self.color_bar.add_css_class("mix-color-indicator")
         self._apply_indicator_color(mix_info.get("color", "#9146ff"))
@@ -267,6 +268,7 @@ class MixHeaderCard(Gtk.Box):
                 self.subtitle_lbl.set_text(self._resolve_subtitle())
         if hasattr(self, "_refresh_default_badge"):
             self._refresh_default_badge()
+        self._apply_indicator_color(self.mix_info.get("color", "#9146ff"))
 
     def cleanup(self):
         """Detaches global display CSS provider and child LEDColorButton listener on teardown."""
@@ -311,19 +313,32 @@ class MixHeaderCard(Gtk.Box):
                 self.hardware_mgr.set_output_volume(volume_pct=vol, transient=True)
 
     def _apply_indicator_color(self, hex_code: str):
+        clean_hex = normalize_hex_color(hex_code, default="#9146ff")
+        if getattr(self, "_last_indicator_color", None) == clean_hex and getattr(self, "_color_provider", None):
+            return
+        self._last_indicator_color = clean_hex
         if not hasattr(self, "_color_provider") or not self._color_provider:
             self._color_provider = Gtk.CssProvider()
             display = Gdk.Display.get_default()
             if display:
                 Gtk.StyleContext.add_provider_for_display(display, self._color_provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION + 10)
-        clean_id = self.mix_info.get("id", "default").replace(" ", "_").replace("-", "_")
-        css_class = f"mix-ind-{clean_id}"
-        css = f".{css_class} {{ background-color: {hex_code}; border-radius: 2px; }}"
+        clean_id = re.sub(r"[^a-zA-Z0-9_]+", "_", str(self.mix_info.get("id", "default"))).strip("_") or "default"
+        ind_class = f"mix-ind-{clean_id}"
+        card_class = f"mix-card-{clean_id}"
+        r, g, b = hex_to_rgb_ints(clean_hex, default="#9146ff")
+        css = (
+            f".{ind_class} {{ background-color: {clean_hex}; border-radius: 2px; }}\n"
+            f"window .mix-header-card.{card_class}, .mix-header-card.{card_class} {{\n"
+            f"    background-image: linear-gradient(180deg, rgba({r}, {g}, {b}, 0.16) 0%, rgba({r}, {g}, {b}, 0.05) 100%);\n"
+            f"    border-color: rgba({r}, {g}, {b}, 0.38);\n"
+            f"}}\n"
+        )
         if hasattr(self._color_provider, "load_from_string"):
             self._color_provider.load_from_string(css)
         else:
             self._color_provider.load_from_data(css.encode())
-        self.color_bar.add_css_class(css_class)
+        self.color_bar.add_css_class(ind_class)
+        self.add_css_class(card_class)
 
     def _on_delete_clicked(self, b):
         mix_name = self.mix_info.get("name", "Mix")
@@ -564,6 +579,7 @@ class MixHeaderCard(Gtk.Box):
             popover.connect("notify::visible", lambda p, *args: refresh_header_targets() if p.get_visible() else None)
             self._refresh_header_targets = refresh_header_targets
 
+
         # Minimal Symbolic Icon Palette (Pure Vector Icons, No Text Labels, Zero Emojis)
         AVAILABLE_MIX_ICONS = [
             "personal-symbolic",               # Personal Mix (User silhouette)
@@ -641,7 +657,7 @@ class MixHeaderCard(Gtk.Box):
         btn_move_left.add_css_class("flat")
         btn_move_left.add_css_class("wave-icon-btn")
         btn_move_left.set_tooltip_text("Move Mix Left")
-        
+
         btn_move_right = Gtk.Button.new_from_icon_name("go-next-symbolic")
         btn_move_right.add_css_class("flat")
         btn_move_right.add_css_class("wave-icon-btn")
@@ -665,7 +681,7 @@ class MixHeaderCard(Gtk.Box):
 
         save_btn = Gtk.Button(label="Save Changes")
         save_btn.add_css_class("suggested-action")
-        
+
         def on_save(b):
             new_name = name_entry.get_text().strip()
             if target_dev_combo and target_dev_keys:
@@ -709,7 +725,11 @@ class MixHeaderCard(Gtk.Box):
         cancel_btn = Gtk.Button(label="Cancel")
         cancel_btn.add_css_class("destructive-action")
         cancel_btn.set_hexpand(True)
-        cancel_btn.connect("clicked", lambda b: popover.popdown())
+        def on_cancel(b):
+            self.selected_color = self.mix_info.get("color", "#9146ff")
+            self._apply_indicator_color(self.selected_color)
+            popover.popdown()
+        cancel_btn.connect("clicked", on_cancel)
         actions_box.append(cancel_btn)
 
         save_btn.set_hexpand(True)
@@ -720,17 +740,6 @@ class MixHeaderCard(Gtk.Box):
 
         popover.set_child(box)
         menu_btn.set_popover(popover)
-
-    @staticmethod
-    def _format_output_endpoint_subtitle(d: dict) -> str:
-        """Formats multi-output endpoints concisely (e.g. 'Wave XLR Pro • HP 1') so the mix header never clips."""
-        if d.get("is_multi"):
-            card = str(d.get("card_name") or "").strip()
-            compact = str(d.get("compact_label") or d.get("short_label") or "").strip()
-            if card and compact:
-                short_card = card[7:].strip() if card.lower().startswith("elgato ") else card
-                return f"{short_card} • {compact}"
-        return d.get("display_name", d.get("name", "Audio Device"))
 
     def _resolve_subtitle(self) -> str:
         if self.mix_info.get("id") in ("personal", "personal_mix"):
@@ -759,7 +768,6 @@ class MixHeaderCard(Gtk.Box):
         return self.mix_info.get("subtitle", "Custom Mix")
 
     def _resolve_subtitle_tooltip(self) -> str:
-        """Returns the full untruncated target device description for hover tooltips."""
         if self.mix_info.get("id") in ("personal", "personal_mix"):
             dev_key = self.mix_info.get("target_device") or config_manager.get("default_output_device", "default")
             if dev_key == "none":
@@ -783,6 +791,17 @@ class MixHeaderCard(Gtk.Box):
                 if tracked:
                     return tracked[0].get("display_name", tracked[0].get("name", "Default Output"))
         return self._resolve_subtitle()
+
+    @staticmethod
+    def _format_output_endpoint_subtitle(d: dict) -> str:
+        """Formats multi-output endpoints concisely (e.g. 'Wave XLR Pro • HP 1') so the mix header never clips."""
+        if d.get("is_multi"):
+            card = str(d.get("card_name") or "").strip()
+            compact = str(d.get("compact_label") or d.get("short_label") or "").strip()
+            if card and compact:
+                short_card = card[7:].strip() if card.lower().startswith("elgato ") else card
+                return f"{short_card} • {compact}"
+        return d.get("display_name", d.get("name", "Audio Device"))
 
     def refresh_device_targets(self):
         if self.mix_info.get("id") in ("personal", "personal_mix"):
