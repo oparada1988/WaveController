@@ -4,7 +4,7 @@ gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
 from gi.repository import Gtk, Gdk, GObject, Adw, Pango
 from wavecontroller.engine.config_manager import config_manager
-from ..utils.css_helpers import hex_to_rgb_ints, install_palette_css, normalize_hex_color
+from ..utils.css_helpers import install_palette_css, normalize_hex_color
 from ..utils.gtk_helpers import blocked_handler
 
 AVAILABLE_MIX_COLORS = [
@@ -169,8 +169,8 @@ class MixHeaderCard(Gtk.Box):
 
         self.append(fader_box)
 
-        # Mix Accent Color Indicator Line (subtle 3px bar paired with card glass tint)
-        self.color_bar = Gtk.Box(hexpand=True)
+        # Mix Accent Color Indicator Line
+        self.color_bar = Gtk.Box()
         self.color_bar.set_size_request(-1, 3)
         self.color_bar.add_css_class("mix-color-indicator")
         self._apply_indicator_color(mix_info.get("color", "#9146ff"))
@@ -324,21 +324,12 @@ class MixHeaderCard(Gtk.Box):
                 Gtk.StyleContext.add_provider_for_display(display, self._color_provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION + 10)
         clean_id = re.sub(r"[^a-zA-Z0-9_]+", "_", str(self.mix_info.get("id", "default"))).strip("_") or "default"
         ind_class = f"mix-ind-{clean_id}"
-        card_class = f"mix-card-{clean_id}"
-        r, g, b = hex_to_rgb_ints(clean_hex, default="#9146ff")
-        css = (
-            f".{ind_class} {{ background-color: {clean_hex}; border-radius: 2px; }}\n"
-            f"window .mix-header-card.{card_class}, .mix-header-card.{card_class} {{\n"
-            f"    background-image: linear-gradient(180deg, rgba({r}, {g}, {b}, 0.16) 0%, rgba({r}, {g}, {b}, 0.05) 100%);\n"
-            f"    border-color: rgba({r}, {g}, {b}, 0.38);\n"
-            f"}}\n"
-        )
+        css = f".{ind_class} {{ background-color: {clean_hex}; border-radius: 2px; }}"
         if hasattr(self._color_provider, "load_from_string"):
             self._color_provider.load_from_string(css)
         else:
             self._color_provider.load_from_data(css.encode())
         self.color_bar.add_css_class(ind_class)
-        self.add_css_class(card_class)
 
     def _on_delete_clicked(self, b):
         mix_name = self.mix_info.get("name", "Mix")

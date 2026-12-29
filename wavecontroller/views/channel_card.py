@@ -21,7 +21,7 @@ from ..utils.game_artwork import (
     purge_channel_artwork,
 )
 from ..utils.logger import get_logger
-from ..utils.css_helpers import default_channel_color, hex_to_rgb_ints, normalize_hex_color
+from ..utils.css_helpers import default_channel_color, normalize_hex_color
 
 log = get_logger("ChannelCard")
 
@@ -64,6 +64,7 @@ class ChannelCard(Gtk.Box):
 
         # 1. Left Info Zone (Drag Handle, Icon, Title, Badges)
         self.left_info_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self.left_info_box.add_css_class("channel-left-info")
         self.left_info_box.set_hexpand(True)
         self.left_info_box.set_halign(Gtk.Align.START)
         self.left_info_box.set_valign(Gtk.Align.CENTER)
@@ -291,7 +292,7 @@ class ChannelCard(Gtk.Box):
         self._setup_channel_popover()
         self.right_controls_box.append(self.settings_btn)
 
-        # Apply subtle left-fade glass tint + 3px accent strip for channel color
+        # Apply crisp 3px left accent strip only (neutral card background & border)
         self._apply_ch_accent_color(default_channel_color(self.channel_info))
 
         # 6. Mute button
@@ -735,14 +736,14 @@ class ChannelCard(Gtk.Box):
         return resolved
 
     def set_accent_color(self, hex_code: str):
-        """Updates the channel's live card accent tint and left border."""
+        """Updates the channel's live 3px left accent strip."""
         clean_hex = normalize_hex_color(hex_code, default=default_channel_color(self.channel_info))
         self.channel_info["color"] = clean_hex
         self.selected_ch_color = clean_hex
         self._apply_ch_accent_color(clean_hex)
 
     def _apply_ch_accent_color(self, hex_code: str):
-        """Applies Option 1 subtle left-fade glass tint + crisp 3px accent strip to the channel card."""
+        """Applies a crisp 3px left accent strip to the channel card without tinting the card background."""
         clean_hex = normalize_hex_color(hex_code, default="#3584e4")
         if getattr(self, "_last_ch_accent_color", None) == clean_hex and getattr(self, "_ch_accent_color_provider", None):
             return
@@ -754,11 +755,8 @@ class ChannelCard(Gtk.Box):
                 Gtk.StyleContext.add_provider_for_display(display, self._ch_accent_color_provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION + 10)
         clean_id = re.sub(r"[^a-zA-Z0-9_]+", "_", str(self.channel_info.get("id", "default"))).strip("_") or "default"
         css_class = f"ch-accent-{clean_id}"
-        r, g, b = hex_to_rgb_ints(clean_hex, default="#3584e4")
         css = (
             f"window .channel-row-card.{css_class}, .channel-row-card.{css_class} {{\n"
-            f"    background-image: linear-gradient(90deg, rgba({r}, {g}, {b}, 0.12) 0%, rgba({r}, {g}, {b}, 0.01) 65%, rgba({r}, {g}, {b}, 0.0) 100%);\n"
-            f"    border-color: rgba({r}, {g}, {b}, 0.18);\n"
             f"    border-left: 3px solid {clean_hex};\n"
             f"}}\n"
         )

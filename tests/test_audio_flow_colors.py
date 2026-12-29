@@ -130,3 +130,16 @@ def test_audio_flow_popover_uses_explicit_gdk_rectangle_and_no_undefined_ch():
     tree = ast.parse(src)
     fn_names = {n.name for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)}
     assert "_open_color_popover" in fn_names
+
+
+def test_channel_row_card_css_avoids_background_image_transition_tiling():
+    css = Path("/home/oscar/Github Projects/WaveController/wavecontroller/utils/style.css").read_text(encoding="utf-8")
+    # Extract the .channel-row-card { ... } rule block
+    start = css.index("/* Channel Row Cards (Left Column) */")
+    block = css[start:css.index("}", start) + 1]
+    assert "transition: all" not in block
+    assert "background-repeat: no-repeat;" in block
+    assert "background-size: 100% 100%;" in block
+    # Banner contrast styles must be scoped to > .channel-left-info so they never leak into Gtk.Popover labels
+    assert ".channel-row-card.banner-light-fg .mix-header-subtitle" not in css
+    assert ".channel-row-card.banner-light-fg > .channel-left-info .mix-header-subtitle" in css
