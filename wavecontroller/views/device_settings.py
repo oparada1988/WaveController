@@ -183,7 +183,6 @@ class UnifiedDeviceSettingsView(Gtk.Box):
         hw_row = Adw.ActionRow(title="Hardware Identifier", subtitle=str(self.device_key))
         grp_ident.add(hw_row)
 
-
         # PipeWire Audio Profile Selector (Bluetooth A2DP/HFP codecs, USB/PCI/HDMI profiles)
         if hasattr(self.hardware_mgr, "get_device_profiles"):
             profs, active_idx = self.hardware_mgr.get_device_profiles(self.device_key, force_refresh=False)

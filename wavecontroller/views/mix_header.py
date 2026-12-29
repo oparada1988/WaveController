@@ -1,9 +1,10 @@
+import re
 import gi
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
 from gi.repository import Gtk, Gdk, GObject, Adw, Pango
 from wavecontroller.engine.config_manager import config_manager
-from ..utils.css_helpers import install_palette_css
+from ..utils.css_helpers import hex_to_rgb_ints, install_palette_css, normalize_hex_color
 from ..utils.gtk_helpers import blocked_handler
 
 AVAILABLE_MIX_COLORS = [
@@ -67,13 +68,6 @@ class MixHeaderCard(Gtk.Box):
         self.title_lbl.set_halign(Gtk.Align.START)
         self.title_lbl.set_ellipsize(Pango.EllipsizeMode.END)
         header_title_row.append(self.title_lbl)
-
-        # Colored mix dot (visible accent color indicator next to mix name)
-        self.color_dot = Gtk.Box()
-        self.color_dot.set_size_request(8, 8)
-        self.color_dot.add_css_class("mix-color-dot")
-        self._apply_dot_color(mix_info.get("color", "#9146ff"))
-        header_title_row.append(self.color_dot)
 
         self.default_badge = Gtk.Label()
         self.default_badge.add_css_class("device-badge")
@@ -175,9 +169,9 @@ class MixHeaderCard(Gtk.Box):
 
         self.append(fader_box)
 
-        # Mix Accent Color Indicator Line
+        # Mix Accent Color Indicator Line (subtle 3px bar paired with card glass tint)
         self.color_bar = Gtk.Box(hexpand=True)
-        self.color_bar.set_size_request(-1, 6)
+        self.color_bar.set_size_request(-1, 3)
         self.color_bar.add_css_class("mix-color-indicator")
         self._apply_indicator_color(mix_info.get("color", "#9146ff"))
         self.append(self.color_bar)
@@ -275,7 +269,6 @@ class MixHeaderCard(Gtk.Box):
         if hasattr(self, "_refresh_default_badge"):
             self._refresh_default_badge()
         self._apply_indicator_color(self.mix_info.get("color", "#9146ff"))
-        self._apply_dot_color(self.mix_info.get("color", "#9146ff"))
 
     def cleanup(self):
         """Detaches global display CSS provider and child LEDColorButton listener on teardown."""
@@ -288,15 +281,6 @@ class MixHeaderCard(Gtk.Box):
                 except Exception:
                     pass
             self._color_provider = None
-        dot_prov = getattr(self, "_dot_color_provider", None)
-        if dot_prov is not None:
-            display = Gdk.Display.get_default()
-            if display:
-                try:
-                    Gtk.StyleContext.remove_provider_for_display(display, dot_prov)
-                except Exception:
-                    pass
-            self._dot_color_provider = None
         led_btn = getattr(self, "hp_led_btn", None)
         if led_btn is not None and hasattr(led_btn, "cleanup"):
             led_btn.cleanup()
@@ -329,35 +313,32 @@ class MixHeaderCard(Gtk.Box):
                 self.hardware_mgr.set_output_volume(volume_pct=vol, transient=True)
 
     def _apply_indicator_color(self, hex_code: str):
+        clean_hex = normalize_hex_color(hex_code, default="#9146ff")
+        if getattr(self, "_last_indicator_color", None) == clean_hex and getattr(self, "_color_provider", None):
+            return
+        self._last_indicator_color = clean_hex
         if not hasattr(self, "_color_provider") or not self._color_provider:
             self._color_provider = Gtk.CssProvider()
             display = Gdk.Display.get_default()
             if display:
                 Gtk.StyleContext.add_provider_for_display(display, self._color_provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION + 10)
-        clean_id = self.mix_info.get("id", "default").replace(" ", "_").replace("-", "_")
-        css_class = f"mix-ind-{clean_id}"
-        css = f".{css_class} {{ background-color: {hex_code}; border-radius: 2px; }}"
+        clean_id = re.sub(r"[^a-zA-Z0-9_]+", "_", str(self.mix_info.get("id", "default"))).strip("_") or "default"
+        ind_class = f"mix-ind-{clean_id}"
+        card_class = f"mix-card-{clean_id}"
+        r, g, b = hex_to_rgb_ints(clean_hex, default="#9146ff")
+        css = (
+            f".{ind_class} {{ background-color: {clean_hex}; border-radius: 2px; }}\n"
+            f"window .mix-header-card.{card_class}, .mix-header-card.{card_class} {{\n"
+            f"    background-image: linear-gradient(180deg, rgba({r}, {g}, {b}, 0.16) 0%, rgba({r}, {g}, {b}, 0.05) 100%);\n"
+            f"    border-color: rgba({r}, {g}, {b}, 0.38);\n"
+            f"}}\n"
+        )
         if hasattr(self._color_provider, "load_from_string"):
             self._color_provider.load_from_string(css)
         else:
             self._color_provider.load_from_data(css.encode())
-        self.color_bar.add_css_class(css_class)
-
-    def _apply_dot_color(self, hex_code: str):
-        """Apply accent color to the visible mix-color-dot next to the mix name."""
-        if not hasattr(self, "_dot_color_provider") or not self._dot_color_provider:
-            self._dot_color_provider = Gtk.CssProvider()
-            display = Gdk.Display.get_default()
-            if display:
-                Gtk.StyleContext.add_provider_for_display(display, self._dot_color_provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION + 10)
-        clean_id = self.mix_info.get("id", "default").replace(" ", "_").replace("-", "_")
-        css_class = f"mix-dot-{clean_id}"
-        css = f".{css_class} {{ background-color: {hex_code}; border-radius: 4px; }}"
-        if hasattr(self._dot_color_provider, "load_from_string"):
-            self._dot_color_provider.load_from_string(css)
-        else:
-            self._dot_color_provider.load_from_data(css.encode())
-        self.color_dot.add_css_class(css_class)
+        self.color_bar.add_css_class(ind_class)
+        self.add_css_class(card_class)
 
     def _on_delete_clicked(self, b):
         mix_name = self.mix_info.get("name", "Mix")
@@ -466,7 +447,6 @@ class MixHeaderCard(Gtk.Box):
                 else:
                     btn.remove_css_class("selected")
             self._apply_indicator_color(hex_code)
-            self._apply_dot_color(hex_code)
 
         for hex_code, col_name in AVAILABLE_MIX_COLORS:
             c_btn = Gtk.Button()
@@ -735,7 +715,6 @@ class MixHeaderCard(Gtk.Box):
                 self.subtitle_lbl.set_tooltip_text(self._resolve_subtitle_tooltip())
                 self.icon_img.set_from_icon_name(new_icon)
                 self._apply_indicator_color(new_color)
-                self._apply_dot_color(new_color)
                 popover.popdown()
                 if self.on_edit_callback:
                     self.on_edit_callback(self.mix_info["id"])
@@ -746,7 +725,11 @@ class MixHeaderCard(Gtk.Box):
         cancel_btn = Gtk.Button(label="Cancel")
         cancel_btn.add_css_class("destructive-action")
         cancel_btn.set_hexpand(True)
-        cancel_btn.connect("clicked", lambda b: popover.popdown())
+        def on_cancel(b):
+            self.selected_color = self.mix_info.get("color", "#9146ff")
+            self._apply_indicator_color(self.selected_color)
+            popover.popdown()
+        cancel_btn.connect("clicked", on_cancel)
         actions_box.append(cancel_btn)
 
         save_btn.set_hexpand(True)
@@ -811,6 +794,7 @@ class MixHeaderCard(Gtk.Box):
 
     @staticmethod
     def _format_output_endpoint_subtitle(d: dict) -> str:
+        """Formats multi-output endpoints concisely (e.g. 'Wave XLR Pro • HP 1') so the mix header never clips."""
         if d.get("is_multi"):
             card = str(d.get("card_name") or "").strip()
             compact = str(d.get("compact_label") or d.get("short_label") or "").strip()
@@ -818,3 +802,11 @@ class MixHeaderCard(Gtk.Box):
                 short_card = card[7:].strip() if card.lower().startswith("elgato ") else card
                 return f"{short_card} • {compact}"
         return d.get("display_name", d.get("name", "Audio Device"))
+
+    def refresh_device_targets(self):
+        if self.mix_info.get("id") in ("personal", "personal_mix"):
+            self.subtitle_lbl.set_text(self._resolve_subtitle())
+            self.subtitle_lbl.set_tooltip_text(self._resolve_subtitle_tooltip())
+        if hasattr(self, "_refresh_header_targets"):
+            self._refresh_header_targets()
+        self._refresh_default_badge()
