@@ -1,13 +1,56 @@
+import hashlib
+import io
 import os
 import threading
 import time
+import cairo
 import gi
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
-from gi.repository import Gtk, Adw, GLib
+gi.require_version("GdkPixbuf", "2.0")
+from gi.repository import Gtk, Adw, Gdk, GdkPixbuf, Gio, GLib, Pango
+from ..engine.config_manager import config_manager
 from ..engine.graph.stream_resolver import device_target_matches
 from ..utils.gtk_helpers import blocked_handler
 from .wave_fx_eq_dialog import WaveFxEqDialog
+
+
+def _load_hero_cairo_surface(path: str, max_px: int = 480, trim_alpha: bool = False):
+    """Loads an image (PNG/WebP/JPEG/SVG) into a HiDPI cairo.ImageSurface capped at max_px."""
+    if not path or not os.path.isfile(path):
+        return None
+    ext = os.path.splitext(path)[1].lower()
+    if ext == ".svg":
+        try:
+            pb = GdkPixbuf.Pixbuf.new_from_file_at_scale(path, max_px, max_px, True)
+            ok, data = pb.save_to_bufferv("png", [], [])
+            if ok and data:
+                return cairo.ImageSurface.create_from_png(io.BytesIO(bytes(data)))
+        except Exception:
+            return None
+        return None
+    try:
+        from PIL import Image, ImageOps
+        with Image.open(path) as raw_im:
+            im = ImageOps.exif_transpose(raw_im).convert("RGBA")
+            if trim_alpha:
+                bbox = im.getbbox()
+                if bbox:
+                    im = im.crop(bbox)
+            im.thumbnail((max_px, max_px), Image.Resampling.LANCZOS)
+            buf = io.BytesIO()
+            im.save(buf, format="PNG")
+            buf.seek(0)
+            return cairo.ImageSurface.create_from_png(buf)
+    except Exception:
+        try:
+            pb = GdkPixbuf.Pixbuf.new_from_file_at_scale(path, max_px, max_px, True)
+            ok, data = pb.save_to_bufferv("png", [], [])
+            if ok and data:
+                return cairo.ImageSurface.create_from_png(io.BytesIO(bytes(data)))
+        except Exception:
+            return None
+    return None
 
 
 def mix_routes_to_device(mix: dict, device_key: str, hardware_mgr=None, endpoint_key: str = None, is_primary_endpoint: bool = True) -> tuple:
@@ -95,70 +138,635 @@ class UnifiedDeviceSettingsView(Gtk.Box):
             else {"is_bluetooth": False}
         )
 
-        self.set_margin_top(16)
-        self.set_margin_bottom(16)
-        self.set_margin_start(24)
-        self.set_margin_end(24)
+        self.set_margin_top(14)
+        self.set_margin_bottom(14)
+        self.set_margin_start(18)
+        self.set_margin_end(18)
 
-        # 1. Main Scrollable Preferences Page (Unified Scroll Container)
-        pref_page = Adw.PreferencesPage()
-        pref_page.set_vexpand(True)
-        pref_page.set_hexpand(True)
+        # Resolve endpoints & device capabilities up front so stage and tabs adapt cleanly
+        self._input_endpoints = [
+            s for s in (self.device_info.get("sources") or [])
+            if s.get("name") and not (
+                hasattr(self.hardware_mgr, "_is_loopback_source_node")
+                and self.hardware_mgr._is_loopback_source_node(s)
+            )
+        ]
+        self._selected_input_idx = 0
+        self._selected_input_endpoint = self._input_endpoints[0]["name"] if len(self._input_endpoints) > 1 else None
+        self._output_endpoints = [s for s in (self.device_info.get("sinks") or []) if s.get("name")]
+        self._selected_output_idx = 0
+        self._led_buttons = []
 
-        # Top Header Group (Centered Title, Status Subtitle & Device Badge Graphic)
-        grp_header = Adw.PreferencesGroup()
-        header_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
-        header_box.set_halign(Gtk.Align.CENTER)
-        header_box.set_margin_top(8)
-        header_box.set_margin_bottom(8)
+        show_bt_mic_section = bool(self.is_bluetooth and self._bt_status.get("has_hfp_profile") and not self.is_profile_off)
+        has_input = bool((self.device_type in ["duplex", "input"] or show_bt_mic_section) and not self.is_profile_off)
+        has_output = bool(self.device_type in ["duplex", "output"] and not self.is_profile_off)
+        has_wave_fx = bool(self.is_elgato and self.elgato_caps.get("has_wave_fx_dsp", False) and has_input)
+        has_phantom = bool(self.elgato_caps.get("has_phantom", False))
+        has_clipguard = bool(self.elgato_caps.get("has_clipguard", True))
+        has_low_cut = bool(self.elgato_caps.get("has_low_cut", True))
+        gain_max_db = int(round(float(self.elgato_caps.get("gain_max_db", 75.0))))
 
-        title_vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
-        title_vbox.set_halign(Gtk.Align.CENTER)
+        # =====================================================================
+        # Centered & Clamped 2-Column Studio Layout (Max 1280px on Ultrawides)
+        # =====================================================================
+        self._split_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=24)
+        self._split_box.set_vexpand(True)
+        self._split_box.set_hexpand(True)
+
+        # ----- LEFT COLUMN: Top-Aligned Studio Hero Stage + Hardware Diagnostics -----
+        self._stage_scroll = Gtk.ScrolledWindow()
+        self._stage_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        self._stage_scroll.set_hexpand(True)
+        self._stage_scroll.set_vexpand(True)
+        self._stage_scroll.set_valign(Gtk.Align.FILL)
+        self._stage_scroll.set_min_content_width(360)
+        self._stage_scroll.set_min_content_height(120)
+        self._stage_scroll.add_css_class("device-stage-scroll")
+
+        self._left_col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=20)
+        self._left_col.set_hexpand(True)
+        self._left_col.set_vexpand(False)
+        self._left_col.set_valign(Gtk.Align.START)
+        self._left_col.set_margin_bottom(16)
+
+        self._stage_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        self._stage_card.set_hexpand(True)
+        self._stage_card.set_vexpand(False)
+        self._stage_card.set_valign(Gtk.Align.START)
+        self._stage_card.add_css_class("device-stage-card")
+
+        dev_hint_low = f"{self.device_key} {dev_name_raw}".lower()
+        show_hero = self.is_elgato or ("voxara" in dev_hint_low) or ("wave go" in dev_hint_low) or ("wavego" in dev_hint_low)
+        self._stage_card.add_css_class("elgato-stage" if show_hero else "generic-stage")
+
+        stage_inner = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        stage_inner.set_halign(Gtk.Align.CENTER)
+        stage_inner.set_valign(Gtk.Align.CENTER)
 
         display_name = self.hardware_mgr.get_device_display_name(self.device_key)
         self.title_lbl = Gtk.Label(label=display_name)
-        self.title_lbl.add_css_class("wave-main-title")
+        self.title_lbl.add_css_class("device-stage-title")
         self.title_lbl.set_halign(Gtk.Align.CENTER)
-        title_vbox.append(self.title_lbl)
+        self.title_lbl.set_justify(Gtk.Justification.CENTER)
+        self.title_lbl.set_wrap(True)
+        self.title_lbl.set_max_width_chars(28)
 
-        # Status & Capabilities subtitle
-        self.sub_lbl = Gtk.Label(label=self._format_status_subtitle())
-        self.sub_lbl.add_css_class("mix-header-subtitle")
-        self.sub_lbl.set_halign(Gtk.Align.CENTER)
-        title_vbox.append(self.sub_lbl)
+        # Hero Area (Strict 320x280px bounding box across BOTH Wave and Non-Wave devices)
+        builtin_hero_path = self._get_device_hero_image_path() if show_hero else ""
+        self._is_builtin_hero = bool(show_hero and builtin_hero_path and os.path.exists(builtin_hero_path))
+        self._hero_surface = None
+        self._hero_drawing_area = Gtk.DrawingArea()
+        self._hero_drawing_area.set_content_width(320)
+        self._hero_drawing_area.set_content_height(280)
+        self._hero_drawing_area.set_hexpand(False)
+        self._hero_drawing_area.set_vexpand(False)
+        self._hero_drawing_area.set_halign(Gtk.Align.CENTER)
+        self._hero_drawing_area.set_valign(Gtk.Align.CENTER)
+        self._hero_drawing_area.set_draw_func(self._draw_hero_surface)
 
-        header_box.append(title_vbox)
+        self._hero_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        self._hero_box.set_size_request(320, 280)
+        self._hero_box.set_hexpand(False)
+        self._hero_box.set_vexpand(False)
+        self._hero_box.set_halign(Gtk.Align.CENTER)
+        self._hero_box.set_valign(Gtk.Align.CENTER)
+        self._hero_box.set_margin_bottom(8)
 
-        # Device Hero Graphic for Elgato Wave & Corsair Voxara Devices
-        dev_hint_low = f"{self.device_key} {dev_name_raw}".lower()
-        show_hero = self.is_elgato or ("voxara" in dev_hint_low) or ("wave go" in dev_hint_low) or ("wavego" in dev_hint_low)
-        if show_hero:
-            hero_path = self._get_device_hero_image_path()
-            if hero_path and os.path.exists(hero_path):
-                self.hero_pic = Gtk.Picture.new_for_filename(hero_path)
-                if hasattr(self.hero_pic, "set_content_fit") and hasattr(Gtk, "ContentFit"):
-                    self.hero_pic.set_content_fit(Gtk.ContentFit.CONTAIN)
-                self.hero_pic.set_size_request(240, 136)
-                self.hero_pic.set_can_shrink(True)
-                self.hero_pic.set_halign(Gtk.Align.CENTER)
-                self.hero_pic.set_valign(Gtk.Align.CENTER)
-                self.hero_pic.set_margin_top(4)
-                self.hero_pic.set_margin_bottom(6)
-                self.hero_pic.add_css_class("wave-device-hero-image")
-                header_box.append(self.hero_pic)
+        if self._is_builtin_hero:
+            self._hero_surface = _load_hero_cairo_surface(builtin_hero_path, max_px=640, trim_alpha=True)
+            self._hero_box.append(self._hero_drawing_area)
+        else:
+            self._hero_stack = Gtk.Stack()
+            self._hero_stack.set_transition_type(Gtk.StackTransitionType.CROSSFADE)
+            self._hero_stack.set_transition_duration(140)
+            self._hero_stack.set_size_request(320, 280)
+            self._hero_stack.set_hexpand(False)
+            self._hero_stack.set_vexpand(False)
 
-        grp_header.add(header_box)
-        pref_page.add(grp_header)
+            # Placeholder page: Symbolic icon medallion + "Add Device Image" button
+            self._hero_placeholder = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+            self._hero_placeholder.set_size_request(320, 280)
+            self._hero_placeholder.set_halign(Gtk.Align.FILL)
+            self._hero_placeholder.set_valign(Gtk.Align.FILL)
+            self._hero_placeholder.add_css_class("device-hero-placeholder")
 
-        self.pref_page = pref_page
+            ph_center = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+            ph_center.set_halign(Gtk.Align.CENTER)
+            ph_center.set_valign(Gtk.Align.CENTER)
+            ph_center.set_vexpand(True)
+
+            self._stage_medallion = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
+            self._stage_medallion.set_halign(Gtk.Align.CENTER)
+            self._stage_medallion.set_valign(Gtk.Align.CENTER)
+            self._stage_medallion.add_css_class("device-stage-medallion")
+            curr_stage_icon = self.hardware_mgr.get_device_icon(self.device_key)
+            self.stage_icon_img = Gtk.Image.new_from_icon_name(curr_stage_icon)
+            self.stage_icon_img.set_pixel_size(40)
+            self.stage_icon_img.set_hexpand(True)
+            self.stage_icon_img.set_vexpand(True)
+            self.stage_icon_img.set_halign(Gtk.Align.CENTER)
+            self.stage_icon_img.set_valign(Gtk.Align.CENTER)
+            self._stage_medallion.append(self.stage_icon_img)
+            ph_center.append(self._stage_medallion)
+
+            add_img_btn = Gtk.Button()
+            add_img_btn.add_css_class("device-add-image-btn")
+            add_img_btn.set_halign(Gtk.Align.CENTER)
+            add_img_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            add_img_ico = Gtk.Image.new_from_icon_name("insert-image-symbolic")
+            add_img_ico.set_pixel_size(14)
+            add_img_box.append(add_img_ico)
+            add_img_box.append(Gtk.Label(label="Add Device Image"))
+            add_img_btn.set_child(add_img_box)
+            add_img_btn.set_tooltip_text("Upload a custom PNG, WebP, JPEG, or SVG image for this device")
+            add_img_btn.connect("clicked", self._on_choose_device_image_clicked)
+            ph_center.append(add_img_btn)
+
+            self._hero_placeholder.append(ph_center)
+            self._hero_stack.add_named(self._hero_placeholder, "placeholder")
+
+            # Custom image page: clean unobstructed render (managed via Settings -> Device Image)
+            self._hero_stack.add_named(self._hero_drawing_area, "custom")
+            self._hero_box.append(self._hero_stack)
+            self._refresh_custom_device_image_ui()
+
+        stage_inner.append(self._hero_box)
+        stage_inner.append(self.title_lbl)
+
+        # Live Status Pill (dot + concise capability/connection text)
+        status_pill = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=7)
+        status_pill.set_halign(Gtk.Align.CENTER)
+        status_pill.set_valign(Gtk.Align.CENTER)
+        status_pill.add_css_class("device-stage-status-pill")
+
+        self._stage_status_dot = Gtk.Box()
+        self._stage_status_dot.set_size_request(8, 8)
+        self._stage_status_dot.set_valign(Gtk.Align.CENTER)
+        self._stage_status_dot.add_css_class("device-stage-status-dot")
+        status_pill.append(self._stage_status_dot)
+
+        self.sub_lbl = Gtk.Label()
+        self.sub_lbl.add_css_class("device-stage-status-text")
+        self.sub_lbl.set_ellipsize(Pango.EllipsizeMode.END)
+        self.sub_lbl.set_max_width_chars(34)
+        status_pill.append(self.sub_lbl)
+        self._refresh_stage_status_pill()
+        stage_inner.append(status_pill)
+
+        # Prominent Stage Quick-Mute Button (~45-50% of wider stage width = 340px)
+        self._stage_mute_mode = "input" if has_input else ("output" if has_output else None)
+        if self._stage_mute_mode is not None:
+            self.stage_mute_btn = Gtk.Button()
+            self.stage_mute_btn.set_size_request(340, 38)
+            self.stage_mute_btn.set_halign(Gtk.Align.CENTER)
+            self.stage_mute_btn.set_margin_top(10)
+            self.stage_mute_btn.add_css_class("device-stage-mute-btn")
+
+            sm_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            sm_box.set_halign(Gtk.Align.CENTER)
+            self._stage_mute_icon = Gtk.Image.new_from_icon_name(
+                "audio-input-microphone-symbolic" if self._stage_mute_mode == "input" else "audio-volume-high-symbolic"
+            )
+            self._stage_mute_icon.set_pixel_size(16)
+            self._stage_mute_label = Gtk.Label(
+                label="Mute Mic" if self._stage_mute_mode == "input" else "Mute Output"
+            )
+            sm_box.append(self._stage_mute_icon)
+            sm_box.append(self._stage_mute_label)
+            self.stage_mute_btn.set_child(sm_box)
+
+            if self._stage_mute_mode == "input":
+                self.stage_mute_btn.connect("clicked", self._on_input_mute_clicked)
+                self._update_input_mute_button_state()
+            else:
+                self.stage_mute_btn.connect("clicked", self._on_output_mute_clicked)
+            stage_inner.append(self.stage_mute_btn)
+
+        # Live Vocal Input VU Meter (~45-50% of wider stage width = 340px)
+        if has_input:
+            self._vu_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+            self._vu_box.set_size_request(340, -1)
+            self._vu_box.set_halign(Gtk.Align.CENTER)
+            self._vu_box.set_margin_top(6)
+
+            self.meter_bar = Gtk.ProgressBar()
+            self.meter_bar.set_fraction(0.0)
+            self.meter_bar.set_size_request(340, 8)
+            self.meter_bar.add_css_class("device-stage-vu")
+            self._vu_box.append(self.meter_bar)
+
+            vu_meta = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            self._vu_caption_lbl = Gtk.Label(label="Vocal Input Signal")
+            self._vu_caption_lbl.add_css_class("mix-header-subtitle")
+            self._vu_caption_lbl.set_halign(Gtk.Align.START)
+            self._vu_caption_lbl.set_hexpand(True)
+            vu_meta.append(self._vu_caption_lbl)
+
+            self.db_label = Gtk.Label(label="-∞ dB")
+            self.db_label.add_css_class("device-stage-vu-db")
+            self.db_label.set_halign(Gtk.Align.END)
+            vu_meta.append(self.db_label)
+
+            self._vu_box.append(vu_meta)
+            stage_inner.append(self._vu_box)
+
+        self._stage_card.append(stage_inner)
+        self._left_col.append(self._stage_card)
+        self._stage_scroll.set_child(self._left_col)
+        self._split_box.append(self._stage_scroll)
+
+        # ----- RIGHT PANEL: Full-Height Clamped Tabbed Inspector (600px wide) -----
+        self._inspector_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        self._inspector_card.set_size_request(600, -1)
+        self._inspector_card.set_hexpand(False)
+        self._inspector_card.set_vexpand(True)
+        self._inspector_card.set_valign(Gtk.Align.FILL)
+        self._inspector_card.add_css_class("device-inspector-card")
+
+        self._tab_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self._tab_bar.add_css_class("device-tab-bar")
+        self._inspector_card.append(self._tab_bar)
+
+        self._tab_stack = Gtk.Stack()
+        self._tab_stack.set_transition_type(Gtk.StackTransitionType.CROSSFADE)
+        self._tab_stack.set_transition_duration(140)
+        self._tab_stack.set_vexpand(True)
+        self._tab_stack.set_hexpand(True)
+        self._inspector_card.append(self._tab_stack)
+
+        self._tab_buttons = {}
+        self._first_tab_btn = None
+
+        def _add_inspector_tab(tab_key: str, tab_label: str) -> Adw.PreferencesPage:
+            page = Adw.PreferencesPage()
+            page.set_vexpand(True)
+            page.set_hexpand(True)
+            self._tab_stack.add_named(page, tab_key)
+
+            btn = Gtk.ToggleButton(label=tab_label)
+            btn.add_css_class("device-tab-btn")
+            if self._first_tab_btn is None:
+                self._first_tab_btn = btn
+                btn.set_active(True)
+            else:
+                btn.set_group(self._first_tab_btn)
+
+            def _on_tab_toggled(tbtn, key=tab_key):
+                if tbtn.get_active():
+                    self._tab_stack.set_visible_child_name(key)
+
+            btn.connect("toggled", _on_tab_toggled)
+            self._tab_bar.append(btn)
+            self._tab_buttons[tab_key] = btn
+            return page
+
+        # =====================================================================
+        # TAB 1: Input & Monitoring (or Input / Monitoring depending on device)
+        # =====================================================================
+        io_page = None
+        if has_input or has_output:
+            if has_input and has_output:
+                io_tab_label = "Input & Monitoring"
+            elif has_input:
+                io_tab_label = "Input"
+            else:
+                io_tab_label = "Monitoring"
+            io_page = _add_inspector_tab("io", io_tab_label)
+
+        has_dial = bool(self.elgato_caps.get("has_dial_modes", False))
+        ctrl_tail = "Knob and WaveController remain active." if has_dial else "WaveController remains active."
+
+        if has_input and io_page is not None:
+            grp_mic = Adw.PreferencesGroup(title="Input")
+
+            # Multi-Input Hardware Bus Selector (e.g. Wave XLR Pro: Mic 1, Mic 2, Line In, Aux In; Scarlett 2i2/4i4)
+            if len(self._input_endpoints) > 1:
+                self.input_bus_row = Adw.ComboRow(
+                    title="Hardware Input Bus",
+                    subtitle="Select which input channel on this interface to monitor & configure",
+                )
+                in_labels = [
+                    str(s.get("nick") or s.get("description") or s.get("name") or f"Input {i + 1}")
+                    for i, s in enumerate(self._input_endpoints)
+                ]
+                self.input_bus_row.set_model(Gtk.StringList.new(in_labels))
+                self.input_bus_row.set_selected(0)
+                self.input_bus_row.set_tooltip_text(in_labels[0])
+                self.input_bus_row.connect("notify::selected", self._on_input_bus_changed)
+                grp_mic.add(self.input_bus_row)
+
+            # Bluetooth A2DP vs HFP Microphone Mode Notice & One-Click Toggle
+            if show_bt_mic_section:
+                self.bt_mic_mode_row = Adw.ActionRow()
+                self.bt_mic_mode_btn = Gtk.Button()
+                self.bt_mic_mode_btn.set_valign(Gtk.Align.CENTER)
+                self.bt_mic_mode_btn.connect("clicked", self._on_bt_mic_mode_toggle_clicked)
+                self.bt_mic_mode_row.add_suffix(self.bt_mic_mode_btn)
+                self._refresh_bt_mic_mode_row()
+                grp_mic.add(self.bt_mic_mode_row)
+
+            if self.is_elgato:
+                # Hardware Preamp Gain Slider (0–40 / 0–75 / 0–80 dB)
+                curr_gain_db = max(0, min(gain_max_db, int(round(float(getattr(self.hardware_mgr, "hardware_gain_db", 45))))))
+                self.gain_row = Adw.ActionRow(
+                    title=f"Hardware Preamp Gain (0–{gain_max_db} dB)",
+                    subtitle=f"{curr_gain_db} dB",
+                )
+                self.gain_adj = Gtk.Adjustment(value=curr_gain_db, lower=0, upper=gain_max_db, step_increment=1, page_increment=5)
+                self.gain_slider = Gtk.Scale(orientation=Gtk.Orientation.HORIZONTAL, adjustment=self.gain_adj)
+                self.gain_slider.set_size_request(180, -1)
+                self.gain_slider.set_valign(Gtk.Align.CENTER)
+                self._gain_handler_id = self.gain_slider.connect("value-changed", self._on_gain_changed)
+                self.gain_row.add_suffix(self.gain_slider)
+                grp_mic.add(self.gain_row)
+
+                # Gain Lock (Exclusive Control) right under Input Gain
+                excl_mic_row = Adw.SwitchRow(
+                    title="Gain Lock (Exclusive Control)",
+                    subtitle=f"Blocks Discord AGC, browsers, and voice apps from changing mic gain. {ctrl_tail}",
+                )
+                excl_mic_row.set_active(self.hardware_mgr.get_exclusive_mic_lock())
+                excl_mic_row.connect("notify::active", lambda r, *a: self.hardware_mgr.set_exclusive_mic_lock(r.get_active()))
+                grp_mic.add(excl_mic_row)
+
+                # 48V Phantom Power Switch (capability-gated)
+                if has_phantom:
+                    self.phantom_row = Adw.SwitchRow(
+                        title="48V Phantom Power",
+                        subtitle="Provides 48V DC power to XLR condenser microphones",
+                    )
+                    self.phantom_row.set_active(self.hardware_mgr.phantom_power_48v)
+                    self._phantom_handler_id = self.phantom_row.connect("notify::active", self._on_phantom_toggled)
+                    grp_mic.add(self.phantom_row)
+
+                # Clipguard Protection (capability-gated)
+                if has_clipguard:
+                    cg_title = "Clipguard 2.0 Protection" if has_wave_fx else "Clipguard Protection"
+                    cg_sub = (
+                        "Dual-stage hardware limiter prevents vocal clipping"
+                        if has_wave_fx
+                        else "Dual-stage analog limiter prevents vocal clipping"
+                    )
+                    self.clipguard_row = Adw.SwitchRow(title=cg_title, subtitle=cg_sub)
+                    self.clipguard_row.set_active(self.hardware_mgr.clipguard_enabled)
+                    self._clipguard_handler_id = self.clipguard_row.connect("notify::active", self._on_clipguard_toggled)
+                    grp_mic.add(self.clipguard_row)
+
+                # Gen 1 Enhanced Low-Cut stays cleanly in Input & Monitoring (MK.2 Low-Cut lives in Effects tab)
+                if has_low_cut and not has_wave_fx:
+                    self.low_cut_row = Adw.ComboRow(
+                        title="Enhanced Low-Cut Filter",
+                        subtitle="Hardware DSP high-pass filter removing desk rumble",
+                    )
+                    self.low_cut_model = Gtk.StringList.new(["Off", "80 Hz", "120 Hz"])
+                    self.low_cut_row.set_model(self.low_cut_model)
+                    self.low_cut_row.set_selected(
+                        1 if self.hardware_mgr.low_cut_filter == "80Hz" else (2 if self.hardware_mgr.low_cut_filter == "120Hz" else 0)
+                    )
+                    self._low_cut_handler_id = self.low_cut_row.connect("notify::selected", self._on_low_cut_changed)
+                    grp_mic.add(self.low_cut_row)
+            elif self.device_type in ["duplex", "input"]:
+                # Generic Device Input Capture Level (0 to 100%)
+                curr_inp_vol = self.hardware_mgr.get_input_volume(self.device_key)
+                self.gain_row = Adw.ActionRow(title="Input Capture Level", subtitle=f"{curr_inp_vol}%")
+                self.gain_adj = Gtk.Adjustment(value=curr_inp_vol, lower=0, upper=100, step_increment=1, page_increment=5)
+                self.gain_slider = Gtk.Scale(orientation=Gtk.Orientation.HORIZONTAL, adjustment=self.gain_adj)
+                self.gain_slider.set_size_request(180, -1)
+                self.gain_slider.set_valign(Gtk.Align.CENTER)
+                self._gain_handler_id = self.gain_slider.connect("value-changed", self._on_gain_changed)
+                self.gain_row.add_suffix(self.gain_slider)
+                grp_mic.add(self.gain_row)
+
+            # Mic Test Direct Loopback
+            listen_row = Adw.ActionRow(
+                title="Mic Test (Direct Loopback)",
+                subtitle="Hear your live voice in headphones to verify levels",
+            )
+            is_mon = bool(hasattr(self.hardware_mgr, "is_mic_monitoring") and self.hardware_mgr.is_mic_monitoring(self.device_key))
+            self.listen_btn = Gtk.Button(label="Stop Listening" if is_mon else "Listen to Mic")
+            self.listen_btn.set_icon_name("audio-headset-symbolic")
+            self.listen_btn.set_valign(Gtk.Align.CENTER)
+            if is_mon:
+                self.listen_btn.add_css_class("suggested-action")
+            self.listen_btn.connect("clicked", self._on_toggle_mic_listen)
+            listen_row.add_suffix(self.listen_btn)
+            grp_mic.add(listen_row)
+
+            io_page.add(grp_mic)
+
+        if has_output and io_page is not None:
+            grp_out = Adw.PreferencesGroup(title="Monitoring")
+
+            # Multi-Output Hardware Bus Selector
+            if len(self._output_endpoints) > 1:
+                self.output_bus_row = Adw.ComboRow(
+                    title="Hardware Output Bus",
+                    subtitle="Select which physical output on this interface to control & test",
+                )
+                out_labels = [
+                    str(s.get("nick") or s.get("description") or s.get("name") or f"Output {i + 1}")
+                    for i, s in enumerate(self._output_endpoints)
+                ]
+                self.output_bus_row.set_model(Gtk.StringList.new(out_labels))
+                self.output_bus_row.set_selected(0)
+                self.output_bus_row.set_tooltip_text(out_labels[0])
+                self.output_bus_row.connect("notify::selected", self._on_output_bus_changed)
+                grp_out.add(self.output_bus_row)
+
+            # Output Volume with inline quick speaker mute toggle
+            curr_vol = int(round(float(self.hardware_mgr.get_output_volume(self._get_active_output_target_key()))))
+            self.vol_row = Adw.ActionRow(title="Output / Monitor Volume", subtitle=f"{curr_vol}%")
+            vol_suffix = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            vol_suffix.set_valign(Gtk.Align.CENTER)
+
+            self.mute_btn = Gtk.Button.new_from_icon_name("audio-volume-high-symbolic")
+            self.mute_btn.add_css_class("flat")
+            self.mute_btn.add_css_class("wave-icon-btn")
+            self.mute_btn.set_valign(Gtk.Align.CENTER)
+            self.mute_btn.connect("clicked", self._on_output_mute_clicked)
+            vol_suffix.append(self.mute_btn)
+
+            self.vol_adj = Gtk.Adjustment(value=curr_vol, lower=0, upper=100, step_increment=1, page_increment=5)
+            self.vol_slider = Gtk.Scale(orientation=Gtk.Orientation.HORIZONTAL, adjustment=self.vol_adj)
+            self.vol_slider.set_size_request(180, -1)
+            self.vol_slider.set_valign(Gtk.Align.CENTER)
+            self._vol_handler_id = self.vol_slider.connect("value-changed", self._on_output_volume_changed)
+            vol_suffix.append(self.vol_slider)
+
+            self._update_mute_button_state()
+            self.vol_row.add_suffix(vol_suffix)
+            grp_out.add(self.vol_row)
+
+            if self.is_elgato:
+                # Output Lock (Exclusive Control)
+                excl_out_row = Adw.SwitchRow(
+                    title="Output Lock (Exclusive Control)",
+                    subtitle=f"Prevents media players and desktop sliders from overriding DAC volume. {ctrl_tail}",
+                )
+                excl_out_row.set_active(self.hardware_mgr.get_exclusive_output_lock())
+                excl_out_row.connect("notify::active", lambda r, *a: self.hardware_mgr.set_exclusive_output_lock(r.get_active()))
+                grp_out.add(excl_out_row)
+
+                # Self-Monitoring / Direct Mic-PC Crossfader
+                if bool(self.elgato_caps.get("has_monitor_mix", True)):
+                    bal_row = Adw.ActionRow(
+                        title="Self-Monitoring (Mic / PC Balance)",
+                        subtitle="Hardware zero-latency sidetone crossfader",
+                    )
+                    curr_mix = self.hardware_mgr.get_monitor_mix()
+                    self.bal_adj = Gtk.Adjustment(value=curr_mix, lower=0, upper=100, step_increment=1, page_increment=5)
+                    self.bal_slider = Gtk.Scale(orientation=Gtk.Orientation.HORIZONTAL, adjustment=self.bal_adj)
+                    self.bal_slider.set_size_request(180, -1)
+                    self.bal_slider.set_valign(Gtk.Align.CENTER)
+                    self.bal_slider.set_draw_value(False)
+                    self.bal_slider.add_mark(50, Gtk.PositionType.BOTTOM, None)
+                    self.bal_slider.add_css_class("wave-balance-fader")
+                    self._bal_handler_id = self.bal_slider.connect("value-changed", self._on_balance_changed)
+                    bal_row.add_suffix(self.bal_slider)
+                    grp_out.add(bal_row)
+
+                # Low-Impedance Headphone Mode (IEMs)
+                if bool(self.elgato_caps.get("has_low_z", False)):
+                    self.low_z_row = Adw.SwitchRow(
+                        title="Low-Impedance Headphone Mode",
+                        subtitle="Optimized for sensitive In-Ear Monitors (IEMs)",
+                    )
+                    self.low_z_row.set_active(self.hardware_mgr.low_impedance_mode)
+                    self._low_z_handler_id = self.low_z_row.connect(
+                        "notify::active", lambda r, *a: self.hardware_mgr.toggle_low_impedance()
+                    )
+                    grp_out.add(self.low_z_row)
+
+            # Audio Test Chime
+            test_row = Adw.ActionRow(
+                title="Audio Test Chime",
+                subtitle="Play clean stereo chime to verify output",
+            )
+            test_sound_btn = Gtk.Button(label="Test Output")
+            test_sound_btn.set_icon_name("media-playback-start-symbolic")
+            test_sound_btn.set_valign(Gtk.Align.CENTER)
+            test_sound_btn.connect(
+                "clicked", lambda b: self.hardware_mgr.test_output_chime(self._get_active_output_target_key())
+            )
+            test_row.add_suffix(test_sound_btn)
+            grp_out.add(test_row)
+
+            io_page.add(grp_out)
+
+        # =====================================================================
+        # TAB 2: Effects (Onboard Wave FX DSP for MK.2 / Wave FX Devices)
+        # =====================================================================
+        if has_wave_fx:
+            fx_page = _add_inspector_tab("effects", "Effects")
+            grp_fx = Adw.PreferencesGroup(
+                title="Onboard Wave FX DSP",
+                description="Zero-latency LEWITT hardware processing active on both monitoring and capture",
+            )
+
+            self._non_xlr_fx_row = Adw.ActionRow(
+                title="XLR Microphone Input Required",
+                subtitle="Switch Hardware Input Bus to an XLR mic channel to adjust onboard Wave FX DSP",
+            )
+            self._non_xlr_fx_row.set_visible(False)
+            grp_fx.add(self._non_xlr_fx_row)
+
+            if has_low_cut:
+                self.low_cut_switch_row = Adw.SwitchRow(
+                    title="Hardware Low-Cut Filter",
+                    subtitle="Onboard Wave FX high-pass filter removing desk rumble",
+                )
+                lc_active = str(self.hardware_mgr.low_cut_filter).strip().lower() not in ("off", "0", "false", "")
+                self.low_cut_switch_row.set_active(lc_active)
+                self._low_cut_switch_handler_id = self.low_cut_switch_row.connect(
+                    "notify::active", self._on_low_cut_switch_toggled
+                )
+                grp_fx.add(self.low_cut_switch_row)
+
+            if bool(self.elgato_caps.get("has_expander", True)):
+                self.expander_row = Adw.SwitchRow(
+                    title="Wave FX Expander",
+                    subtitle="Onboard LEWITT noise gate reducing background room noise",
+                )
+                self.expander_row.set_active(bool(getattr(self.hardware_mgr, "expander_enabled", False)))
+                self._expander_handler_id = self.expander_row.connect("notify::active", self._on_expander_toggled)
+                grp_fx.add(self.expander_row)
+
+            if bool(self.elgato_caps.get("has_voice_tune", True)):
+                vt_active = bool(getattr(self.hardware_mgr, "voice_tune_enabled", False))
+                self.voice_tune_row = Adw.SwitchRow(
+                    title="Wave FX Voice Tune",
+                    subtitle="Onboard LEWITT vocal presence &amp; tone shaping",
+                )
+                self.voice_tune_row.set_active(vt_active)
+                self._voice_tune_handler_id = self.voice_tune_row.connect("notify::active", self._on_voice_tune_toggled)
+                grp_fx.add(self.voice_tune_row)
+
+                vt_strength = int(getattr(self.hardware_mgr, "voice_tune_strength", 0))
+                self.voice_tune_strength_row = Adw.ActionRow(
+                    title="Voice Tune Strength",
+                    subtitle=f"{vt_strength}%",
+                )
+                self.vt_adj = Gtk.Adjustment(value=vt_strength, lower=0, upper=100, step_increment=1, page_increment=5)
+                self.vt_slider = Gtk.Scale(orientation=Gtk.Orientation.HORIZONTAL, adjustment=self.vt_adj)
+                self.vt_slider.set_size_request(180, -1)
+                self.vt_slider.set_valign(Gtk.Align.CENTER)
+                self.vt_slider.set_sensitive(vt_active)
+                self._vt_strength_handler_id = self.vt_slider.connect("value-changed", self._on_voice_tune_strength_changed)
+                self.voice_tune_strength_row.add_suffix(self.vt_slider)
+                grp_fx.add(self.voice_tune_strength_row)
+
+            if bool(self.elgato_caps.get("has_compressor", True)):
+                self.compressor_row = Adw.SwitchRow(
+                    title="Wave FX Compressor",
+                    subtitle="Onboard LEWITT studio dynamics compressor",
+                )
+                self.compressor_row.set_active(bool(getattr(self.hardware_mgr, "compressor_enabled", False)))
+                self._compressor_handler_id = self.compressor_row.connect("notify::active", self._on_compressor_toggled)
+                grp_fx.add(self.compressor_row)
+
+            # Wave FX 4-Band Parametric Hardware EQ
+            self.hw_eq_row = Adw.ActionRow(
+                title="Wave FX 4-Band Parametric EQ",
+                subtitle="Onboard LEWITT hardware EQ (zero-latency monitor + capture)",
+            )
+            eq_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+            eq_box.set_valign(Gtk.Align.CENTER)
+            eq_edit_btn = Gtk.Button(label="Edit EQ…")
+            eq_edit_btn.add_css_class("device-eq-btn")
+            eq_edit_btn.connect("clicked", self._on_open_hw_eq_dialog)
+            self.hw_eq_switch = Gtk.Switch(active=bool(getattr(self.hardware_mgr, "hw_eq_enabled", False)))
+            self.hw_eq_switch.set_valign(Gtk.Align.CENTER)
+            self._hw_eq_handler_id = self.hw_eq_switch.connect("notify::active", self._on_hw_eq_toggled)
+            eq_box.append(eq_edit_btn)
+            eq_box.append(self.hw_eq_switch)
+            self.hw_eq_row.add_suffix(eq_box)
+            grp_fx.add(self.hw_eq_row)
+
+            fx_page.add(grp_fx)
+
+        if self.is_elgato and has_input and len(self._input_endpoints) > 1:
+            self._sync_input_bus_controls()
+
+        # =====================================================================
+        # TAB 3: Settings (Retains exact original section order:
+        #   1. Primary Default Device
+        #   2. Device Identification & Appearance
+        #   3. Hardware LED Ring
+        #   4. Hardware Diagnostics & Specifications
+        #   5. Remove Device)
+        # =====================================================================
+        settings_page = _add_inspector_tab("settings", "Settings")
+        self.pref_page = settings_page
+
+        # Group 1: Primary Default Device
         self.grp_default = Adw.PreferencesGroup(title="Primary Default Device")
-        self.pref_page.add(self.grp_default)
+        settings_page.add(self.grp_default)
         self._default_action_row = None
         self._build_default_device_section()
 
-        # Group 1: Nickname & Identification
+        # Group 2: Device Identification & Appearance
         grp_ident = Adw.PreferencesGroup(title="Device Identification &amp; Appearance")
-        
+
         self.name_entry = Adw.EntryRow(title="Custom Device Nickname")
         curr_alias = self.hardware_mgr.get_device_display_name(self.device_key)
         raw_name = device_info.get("name", "")
@@ -168,7 +776,6 @@ class UnifiedDeviceSettingsView(Gtk.Box):
         self.name_entry.connect("entry-activated", self._on_nickname_applied)
         grp_ident.add(self.name_entry)
 
-        # Device Icon Picker Row
         icon_row = Adw.ActionRow(title="Device Icon", subtitle="Customize icon displayed across WaveController")
         curr_icon = self.hardware_mgr.get_device_icon(self.device_key)
         self.icon_btn = Gtk.MenuButton()
@@ -180,10 +787,32 @@ class UnifiedDeviceSettingsView(Gtk.Box):
         icon_row.add_suffix(self.icon_btn)
         grp_ident.add(icon_row)
 
+        if not self._is_builtin_hero:
+            self.device_image_row = Adw.ActionRow(
+                title="Device Image",
+                subtitle="Upload a custom photo or render for the device stage",
+            )
+            img_btn_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            img_btn_box.set_valign(Gtk.Align.CENTER)
+
+            self.choose_image_btn = Gtk.Button(label="Add Image")
+            self.choose_image_btn.set_valign(Gtk.Align.CENTER)
+            self.choose_image_btn.connect("clicked", self._on_choose_device_image_clicked)
+            img_btn_box.append(self.choose_image_btn)
+
+            self.remove_image_btn = Gtk.Button(label="Remove Device Image")
+            self.remove_image_btn.add_css_class("destructive-action")
+            self.remove_image_btn.set_valign(Gtk.Align.CENTER)
+            self.remove_image_btn.connect("clicked", self._on_remove_device_image_clicked)
+            img_btn_box.append(self.remove_image_btn)
+
+            self.device_image_row.add_suffix(img_btn_box)
+            grp_ident.add(self.device_image_row)
+            self._sync_device_image_settings_row()
+
         hw_row = Adw.ActionRow(title="Hardware Identifier", subtitle=str(self.device_key))
         grp_ident.add(hw_row)
 
-        # PipeWire Audio Profile Selector (Bluetooth A2DP/HFP codecs, USB/PCI/HDMI profiles)
         if hasattr(self.hardware_mgr, "get_device_profiles"):
             profs, active_idx = self.hardware_mgr.get_device_profiles(self.device_key, force_refresh=False)
             if profs:
@@ -206,324 +835,9 @@ class UnifiedDeviceSettingsView(Gtk.Box):
                 self._profile_handler_id = self.profile_row.connect("notify::selected", self._on_profile_changed)
                 grp_ident.add(self.profile_row)
 
-        pref_page.add(grp_ident)
+        settings_page.add(grp_ident)
 
-        # Group 2: Microphone (Input) Section (Duplex, Input-Only, or Bluetooth Headset with HFP mic)
-        self._input_endpoints = [
-            s for s in (self.device_info.get("sources") or [])
-            if s.get("name") and not (
-                hasattr(self.hardware_mgr, "_is_loopback_source_node")
-                and self.hardware_mgr._is_loopback_source_node(s)
-            )
-        ]
-        self._selected_input_idx = 0
-        self._selected_input_endpoint = self._input_endpoints[0]["name"] if len(self._input_endpoints) > 1 else None
-        show_bt_mic_section = bool(self.is_bluetooth and self._bt_status.get("has_hfp_profile") and not self.is_profile_off)
-        if self.device_type in ["duplex", "input"] or show_bt_mic_section:
-            grp_mic = Adw.PreferencesGroup(title="Microphone (Audio Input) &amp; Hardware DSP")
-
-            # Multi-Input Hardware Bus Selector (e.g. Wave XLR Pro: Mic 1, Mic 2, Line In, Aux In; Scarlett 2i2/4i4)
-            if len(self._input_endpoints) > 1:
-                self.input_bus_row = Adw.ComboRow(
-                    title="Hardware Input Bus",
-                    subtitle="Select which input channel on this interface to monitor & configure",
-                )
-                in_labels = [
-                    str(s.get("nick") or s.get("description") or s.get("name") or f"Input {i + 1}")
-                    for i, s in enumerate(self._input_endpoints)
-                ]
-                self.input_bus_row.set_model(Gtk.StringList.new(in_labels))
-                self.input_bus_row.set_selected(0)
-                self.input_bus_row.set_tooltip_text(in_labels[0])
-                self.input_bus_row.connect("notify::selected", self._on_input_bus_changed)
-                grp_mic.add(self.input_bus_row)
-
-            # VU Meter
-            meter_row = Adw.ActionRow(title="Vocal Input Signal", subtitle="Real-time studio audio activity")
-            meter_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
-            meter_box.set_size_request(240, -1)
-            meter_box.set_valign(Gtk.Align.CENTER)
-
-            self.meter_bar = Gtk.ProgressBar()
-            self.meter_bar.set_fraction(0.0)
-            self.meter_bar.set_size_request(160, 10)
-            self.meter_bar.add_css_class("wave-slider")
-            meter_box.append(self.meter_bar)
-
-            self.db_label = Gtk.Label(label="-∞ dB")
-            self.db_label.set_size_request(76, -1)
-            self.db_label.add_css_class("mix-header-subtitle")
-            meter_box.append(self.db_label)
-
-            meter_row.add_suffix(meter_box)
-            grp_mic.add(meter_row)
-
-            # Bluetooth A2DP vs HFP Microphone Mode Notice & One-Click Toggle
-            if show_bt_mic_section:
-                self.bt_mic_mode_row = Adw.ActionRow()
-                self.bt_mic_mode_btn = Gtk.Button()
-                self.bt_mic_mode_btn.set_valign(Gtk.Align.CENTER)
-                self.bt_mic_mode_btn.connect("clicked", self._on_bt_mic_mode_toggle_clicked)
-                self.bt_mic_mode_row.add_suffix(self.bt_mic_mode_btn)
-                self._refresh_bt_mic_mode_row()
-                grp_mic.add(self.bt_mic_mode_row)
-
-            has_phantom = bool(self.elgato_caps.get("has_phantom", False))
-            has_clipguard = bool(self.elgato_caps.get("has_clipguard", True))
-            has_low_cut = bool(self.elgato_caps.get("has_low_cut", True))
-            gain_max_db = int(round(float(self.elgato_caps.get("gain_max_db", 75.0))))
-
-            if self.is_elgato:
-                # Hardware Preamp Gain Slider (dynamically adapts: 0-40 dB Wave:3/1, 0-75 dB Wave XLR/Dock, 0-80 dB MK2/Pro)
-                curr_gain_db = max(0, min(gain_max_db, int(round(float(getattr(self.hardware_mgr, "hardware_gain_db", 45))))))
-                self.gain_row = Adw.ActionRow(
-                    title=f"Hardware Preamp Gain (0–{gain_max_db} dB)",
-                    subtitle=f"{curr_gain_db} dB"
-                )
-                self.gain_adj = Gtk.Adjustment(value=curr_gain_db, lower=0, upper=gain_max_db, step_increment=1, page_increment=5)
-                self.gain_slider = Gtk.Scale(orientation=Gtk.Orientation.HORIZONTAL, adjustment=self.gain_adj)
-                self.gain_slider.set_size_request(180, -1)
-                self.gain_slider.set_valign(Gtk.Align.CENTER)
-                self._gain_handler_id = self.gain_slider.connect("value-changed", self._on_gain_changed)
-                self.gain_row.add_suffix(self.gain_slider)
-                grp_mic.add(self.gain_row)
-
-                # 48V Phantom Power Switch (capability-gated: Wave XLR, MK2, Pro, XLR Dock)
-                if has_phantom:
-                    self.phantom_row = Adw.SwitchRow(title="48V Phantom Power", subtitle="Provides 48V DC power to XLR condenser microphones")
-                    self.phantom_row.set_active(self.hardware_mgr.phantom_power_48v)
-                    self._phantom_handler_id = self.phantom_row.connect("notify::active", self._on_phantom_toggled)
-                    grp_mic.add(self.phantom_row)
-
-                # Mic Test Direct Loopback
-                listen_row = Adw.ActionRow(title="Mic Test (Direct Loopback)", subtitle="Hear your live voice in headphones to verify levels")
-                self.listen_btn = Gtk.Button(label="Listen to Mic")
-                self.listen_btn.set_icon_name("audio-headset-symbolic")
-                self.listen_btn.set_valign(Gtk.Align.CENTER)
-                self.listen_btn.connect("clicked", self._on_toggle_mic_listen)
-                listen_row.add_suffix(self.listen_btn)
-                grp_mic.add(listen_row)
-
-                # Hardware DSP & Filters
-                has_wave_fx = bool(self.elgato_caps.get("has_wave_fx_dsp", False))
-                if has_clipguard:
-                    cg_title = "Clipguard 2.0 Protection" if has_wave_fx else "Clipguard Protection"
-                    cg_sub = "Dual-stage hardware limiter prevents vocal clipping" if has_wave_fx else "Dual-stage analog limiter prevents vocal clipping"
-                    self.clipguard_row = Adw.SwitchRow(title=cg_title, subtitle=cg_sub)
-                    self.clipguard_row.set_active(self.hardware_mgr.clipguard_enabled)
-                    self._clipguard_handler_id = self.clipguard_row.connect("notify::active", self._on_clipguard_toggled)
-                    grp_mic.add(self.clipguard_row)
-
-                if has_low_cut:
-                    if has_wave_fx:
-                        self.low_cut_switch_row = Adw.SwitchRow(
-                            title="Hardware Low-Cut Filter",
-                            subtitle="Onboard Wave FX high-pass filter removing desk rumble"
-                        )
-                        lc_active = str(self.hardware_mgr.low_cut_filter).strip().lower() not in ("off", "0", "false", "")
-                        self.low_cut_switch_row.set_active(lc_active)
-                        self._low_cut_switch_handler_id = self.low_cut_switch_row.connect(
-                            "notify::active", self._on_low_cut_switch_toggled
-                        )
-                        grp_mic.add(self.low_cut_switch_row)
-                    else:
-                        self.low_cut_row = Adw.ComboRow(title="Enhanced Low-Cut Filter", subtitle="Hardware DSP high-pass filter removing desk rumble")
-                        self.low_cut_model = Gtk.StringList.new(["Off", "80 Hz", "120 Hz"])
-                        self.low_cut_row.set_model(self.low_cut_model)
-                        self.low_cut_row.set_selected(1 if self.hardware_mgr.low_cut_filter == "80Hz" else (2 if self.hardware_mgr.low_cut_filter == "120Hz" else 0))
-                        self._low_cut_handler_id = self.low_cut_row.connect("notify::selected", self._on_low_cut_changed)
-                        grp_mic.add(self.low_cut_row)
-
-                if has_wave_fx:
-                    # Wave FX Processor — Onboard LEWITT Hardware DSP
-                    if bool(self.elgato_caps.get("has_expander", True)):
-                        self.expander_row = Adw.SwitchRow(
-                            title="Wave FX Expander",
-                            subtitle="Onboard LEWITT noise gate reducing background room noise"
-                        )
-                        self.expander_row.set_active(bool(getattr(self.hardware_mgr, "expander_enabled", False)))
-                        self._expander_handler_id = self.expander_row.connect(
-                            "notify::active", self._on_expander_toggled
-                        )
-                        grp_mic.add(self.expander_row)
-
-                    if bool(self.elgato_caps.get("has_voice_tune", True)):
-                        vt_active = bool(getattr(self.hardware_mgr, "voice_tune_enabled", False))
-                        self.voice_tune_row = Adw.SwitchRow(
-                            title="Wave FX Voice Tune",
-                            subtitle="Onboard LEWITT vocal presence &amp; tone shaping"
-                        )
-                        self.voice_tune_row.set_active(vt_active)
-                        self._voice_tune_handler_id = self.voice_tune_row.connect(
-                            "notify::active", self._on_voice_tune_toggled
-                        )
-                        grp_mic.add(self.voice_tune_row)
-
-                        vt_strength = int(getattr(self.hardware_mgr, "voice_tune_strength", 0))
-                        self.voice_tune_strength_row = Adw.ActionRow(
-                            title="Voice Tune Strength",
-                            subtitle=f"{vt_strength}%"
-                        )
-                        self.vt_adj = Gtk.Adjustment(value=vt_strength, lower=0, upper=100, step_increment=1, page_increment=5)
-                        self.vt_slider = Gtk.Scale(orientation=Gtk.Orientation.HORIZONTAL, adjustment=self.vt_adj)
-                        self.vt_slider.set_size_request(180, -1)
-                        self.vt_slider.set_valign(Gtk.Align.CENTER)
-                        self.vt_slider.set_sensitive(vt_active)
-                        self._vt_strength_handler_id = self.vt_slider.connect("value-changed", self._on_voice_tune_strength_changed)
-                        self.voice_tune_strength_row.add_suffix(self.vt_slider)
-                        grp_mic.add(self.voice_tune_strength_row)
-
-                    if bool(self.elgato_caps.get("has_compressor", True)):
-                        self.compressor_row = Adw.SwitchRow(
-                            title="Wave FX Compressor",
-                            subtitle="Onboard LEWITT studio dynamics compressor"
-                        )
-                        self.compressor_row.set_active(bool(getattr(self.hardware_mgr, "compressor_enabled", False)))
-                        self._compressor_handler_id = self.compressor_row.connect(
-                            "notify::active", self._on_compressor_toggled
-                        )
-                        grp_mic.add(self.compressor_row)
-
-                    # Wave FX 4-Band Parametric Hardware EQ
-                    self.hw_eq_row = Adw.ActionRow(
-                        title="Wave FX 4-Band Parametric EQ",
-                        subtitle="Onboard LEWITT hardware EQ (zero-latency monitor + capture)"
-                    )
-                    eq_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-                    eq_box.set_valign(Gtk.Align.CENTER)
-                    eq_edit_btn = Gtk.Button(label="Edit EQ…")
-                    eq_edit_btn.add_css_class("flat")
-                    eq_edit_btn.connect("clicked", self._on_open_hw_eq_dialog)
-                    self.hw_eq_switch = Gtk.Switch(active=bool(getattr(self.hardware_mgr, "hw_eq_enabled", False)))
-                    self.hw_eq_switch.set_valign(Gtk.Align.CENTER)
-                    self._hw_eq_handler_id = self.hw_eq_switch.connect(
-                        "notify::active", self._on_hw_eq_toggled
-                    )
-                    eq_box.append(eq_edit_btn)
-                    eq_box.append(self.hw_eq_switch)
-                    self.hw_eq_row.add_suffix(eq_box)
-                    grp_mic.add(self.hw_eq_row)
-
-                if len(self._input_endpoints) > 1:
-                    self._sync_input_bus_controls()
-            elif self.device_type in ["duplex", "input"]:
-                # Generic Device Input Capture Level (0 to 100%)
-                curr_inp_vol = self.hardware_mgr.get_input_volume(self.device_key)
-                self.gain_row = Adw.ActionRow(title="Input Capture Level", subtitle=f"{curr_inp_vol}%")
-                self.gain_adj = Gtk.Adjustment(value=curr_inp_vol, lower=0, upper=100, step_increment=1, page_increment=5)
-                self.gain_slider = Gtk.Scale(orientation=Gtk.Orientation.HORIZONTAL, adjustment=self.gain_adj)
-                self.gain_slider.set_size_request(180, -1)
-                self.gain_slider.set_valign(Gtk.Align.CENTER)
-                self._gain_handler_id = self.gain_slider.connect("value-changed", self._on_gain_changed)
-                self.gain_row.add_suffix(self.gain_slider)
-                grp_mic.add(self.gain_row)
-
-                # Per-Device Input Mute (Independent of Elgato hardware_mute)
-                in_mute_row = Adw.ActionRow(title="Input Mute", subtitle="Mute microphone capture on this device")
-                self.in_mute_btn = Gtk.Button.new_from_icon_name("audio-input-microphone-symbolic")
-                self.in_mute_btn.add_css_class("flat")
-                self.in_mute_btn.add_css_class("wave-icon-btn")
-                self.in_mute_btn.set_valign(Gtk.Align.CENTER)
-                self.in_mute_btn.connect("clicked", self._on_input_mute_clicked)
-                self._update_input_mute_button_state()
-                in_mute_row.add_suffix(self.in_mute_btn)
-                grp_mic.add(in_mute_row)
-
-                # Mic Test Direct Loopback
-                listen_row = Adw.ActionRow(title="Mic Test (Direct Loopback)", subtitle="Hear your live voice in headphones to verify levels")
-                is_mon = bool(hasattr(self.hardware_mgr, "is_mic_monitoring") and self.hardware_mgr.is_mic_monitoring(self.device_key))
-                self.listen_btn = Gtk.Button(label="Stop Listening" if is_mon else "Listen to Mic")
-                self.listen_btn.set_icon_name("audio-headset-symbolic")
-                self.listen_btn.set_valign(Gtk.Align.CENTER)
-                if is_mon:
-                    self.listen_btn.add_css_class("suggested-action")
-                self.listen_btn.connect("clicked", self._on_toggle_mic_listen)
-                listen_row.add_suffix(self.listen_btn)
-                grp_mic.add(listen_row)
-
-            pref_page.add(grp_mic)
-
-        # Group 3: Headphone Monitor (Output) Section (Duplex or Output-Only)
-        self._output_endpoints = [s for s in (self.device_info.get("sinks") or []) if s.get("name")]
-        self._selected_output_idx = 0
-        if self.device_type in ["duplex", "output"]:
-            grp_out = Adw.PreferencesGroup(title="Headphone Monitor &amp; Audio Output")
-
-            # Multi-Output Hardware Bus Selector (e.g. Wave XLR Pro: HP 1, HP 2, Line Out, Aux Out; Scarlett 4i4)
-            if len(self._output_endpoints) > 1:
-                self.output_bus_row = Adw.ComboRow(
-                    title="Hardware Output Bus",
-                    subtitle="Select which physical output on this interface to control & test",
-                )
-                out_labels = [
-                    str(s.get("nick") or s.get("description") or s.get("name") or f"Output {i + 1}")
-                    for i, s in enumerate(self._output_endpoints)
-                ]
-                self.output_bus_row.set_model(Gtk.StringList.new(out_labels))
-                self.output_bus_row.set_selected(0)
-                self.output_bus_row.set_tooltip_text(out_labels[0])
-                self.output_bus_row.connect("notify::selected", self._on_output_bus_changed)
-                grp_out.add(self.output_bus_row)
-
-            # Output Volume
-            vol_row = Adw.ActionRow(title="Output / Monitor Volume", subtitle="Adjust sound card / DAC amplifier level")
-            curr_vol = self.hardware_mgr.get_output_volume(self._get_active_output_target_key())
-            self.vol_adj = Gtk.Adjustment(value=curr_vol, lower=0, upper=100, step_increment=1, page_increment=5)
-            self.vol_slider = Gtk.Scale(orientation=Gtk.Orientation.HORIZONTAL, adjustment=self.vol_adj)
-            self.vol_slider.set_size_request(180, -1)
-            self.vol_slider.set_valign(Gtk.Align.CENTER)
-            self._vol_handler_id = self.vol_slider.connect("value-changed", self._on_output_volume_changed)
-            vol_row.add_suffix(self.vol_slider)
-            grp_out.add(vol_row)
-
-            if self.is_elgato:
-                # Direct Mic / PC Audio Crossfade (Monitor Mix) — gated on hardware capability (Wave Neo has none)
-                if bool(self.elgato_caps.get("has_monitor_mix", True)):
-                    bal_row = Adw.ActionRow(title="Mic / PC Audio Balance (Monitor Mix)", subtitle="Hardware zero-latency sidetone crossfader")
-                    curr_mix = self.hardware_mgr.get_monitor_mix()
-                    self.bal_adj = Gtk.Adjustment(value=curr_mix, lower=0, upper=100, step_increment=1, page_increment=5)
-                    self.bal_slider = Gtk.Scale(orientation=Gtk.Orientation.HORIZONTAL, adjustment=self.bal_adj)
-                    self.bal_slider.set_size_request(180, -1)
-                    self.bal_slider.set_valign(Gtk.Align.CENTER)
-                    self.bal_slider.set_draw_value(False)
-                    self.bal_slider.add_mark(50, Gtk.PositionType.BOTTOM, None)
-                    self.bal_slider.add_css_class("wave-balance-fader")
-                    self._bal_handler_id = self.bal_slider.connect("value-changed", self._on_balance_changed)
-                    bal_row.add_suffix(self.bal_slider)
-                    grp_out.add(bal_row)
-
-                # Low-Impedance Mode Switch (capability-gated: Wave XLR, MK2, Pro, XLR Dock)
-                if bool(self.elgato_caps.get("has_low_z", False)):
-                    self.low_z_row = Adw.SwitchRow(title="Low-Impedance Headphone Mode", subtitle="Optimized for sensitive In-Ear Monitors (IEMs)")
-                    self.low_z_row.set_active(self.hardware_mgr.low_impedance_mode)
-                    self._low_z_handler_id = self.low_z_row.connect("notify::active", lambda r, *a: self.hardware_mgr.toggle_low_impedance())
-                    grp_out.add(self.low_z_row)
-
-            # Output Mute
-            mute_row = Adw.ActionRow(title="Output Mute", subtitle="Mute sound output to this device")
-            self.mute_btn = Gtk.Button.new_from_icon_name("audio-volume-high-symbolic")
-            self.mute_btn.add_css_class("flat")
-            self.mute_btn.add_css_class("wave-icon-btn")
-            self.mute_btn.set_valign(Gtk.Align.CENTER)
-            self.mute_btn.connect("clicked", self._on_output_mute_clicked)
-            self._update_mute_button_state()
-            mute_row.add_suffix(self.mute_btn)
-            grp_out.add(mute_row)
-
-            # Test Sound Chime
-            test_row = Adw.ActionRow(title="Audio Test Chime", subtitle="Play clean stereo chime to verify output")
-            test_sound_btn = Gtk.Button(label="Test Output")
-            test_sound_btn.set_icon_name("media-playback-start-symbolic")
-            test_sound_btn.set_valign(Gtk.Align.CENTER)
-            test_sound_btn.connect("clicked", lambda b: self.hardware_mgr.test_output_chime(self._get_active_output_target_key()))
-            test_row.add_suffix(test_sound_btn)
-            grp_out.add(test_row)
-
-            pref_page.add(grp_out)
-
-        self._led_buttons = []
-
-        # Group 4: Hardware LED Ring Customization (Strictly for devices with controllable RGB ring LEDs)
+        # Group 3: Hardware LED Ring Customization (Strictly for devices with controllable RGB ring LEDs)
         if self.is_elgato and bool(self.elgato_caps.get("has_rgb_led", False)):
             from .led_color_picker import LEDColorButton
             has_dual_rings = bool(self.elgato_caps.get("has_dual_led_rings", False))
@@ -721,35 +1035,13 @@ class UnifiedDeviceSettingsView(Gtk.Box):
                     led_row.add_suffix(led_btn)
                     self._led_buttons.append(led_btn)
                     grp_led.add(led_row)
-            pref_page.add(grp_led)
+            settings_page.add(grp_led)
 
-        # Group 5: Exclusive Volume Guard & Protection (Strictly for Elgato Wave Devices)
-        if self.is_elgato:
-            grp_guard = Adw.PreferencesGroup(title="Exclusive Volume Guard &amp; Protection")
-            has_dial = bool(self.elgato_caps.get("has_dial_modes", False))
-            ctrl_tail = "Knob and WaveController remain active." if has_dial else "WaveController remains active."
+        # Hide tab bar cleanly when only a single tab is applicable (e.g. Profile Off devices)
+        self._tab_bar.set_visible(len(self._tab_buttons) > 1)
+        self._split_box.append(self._inspector_card)
 
-            if self.device_type in ["duplex", "input"]:
-                excl_mic_row = Adw.SwitchRow(
-                    title="Lock Microphone Gain (Exclusive Control)",
-                    subtitle=f"Blocks Discord AGC, web browsers, and voice apps from changing mic gain. {ctrl_tail}"
-                )
-                excl_mic_row.set_active(self.hardware_mgr.get_exclusive_mic_lock())
-                excl_mic_row.connect("notify::active", lambda r, *a: self.hardware_mgr.set_exclusive_mic_lock(r.get_active()))
-                grp_guard.add(excl_mic_row)
-
-            if self.device_type in ["duplex", "output"]:
-                excl_out_row = Adw.SwitchRow(
-                    title="Lock Headphone / Output Volume (Exclusive Control)",
-                    subtitle=f"Prevents external media players and desktop sliders from overriding physical DAC volume. {ctrl_tail}"
-                )
-                excl_out_row.set_active(self.hardware_mgr.get_exclusive_output_lock())
-                excl_out_row.connect("notify::active", lambda r, *a: self.hardware_mgr.set_exclusive_output_lock(r.get_active()))
-                grp_guard.add(excl_out_row)
-
-            pref_page.add(grp_guard)
-
-        # Group 6: Dynamic Hardware Diagnostics & Specifications
+        # Group 4: Dynamic Hardware Diagnostics & Specifications (inside Settings tab)
         grp_diag = Adw.PreferencesGroup(title="Hardware Diagnostics &amp; Specifications")
         
         diag = self.hardware_mgr.get_device_diagnostics(self.device_key) if hasattr(self.hardware_mgr, "get_device_diagnostics") else {}
@@ -881,14 +1173,16 @@ class UnifiedDeviceSettingsView(Gtk.Box):
             drv_row = Adw.ActionRow(title="Audio Subsystem &amp; Driver", subtitle=diag.get("driver_info", "Linux snd_hda_intel"))
             grp_diag.add(drv_row)
 
-        pref_page.add(grp_diag)
+        # Place Hardware Diagnostics & Specifications in the left column directly beneath the Device Hero
+        self._diag_group = grp_diag
+        self._left_col.append(grp_diag)
 
-        # Single, prominent text-only Remove Device button in footer group
+        # Single, prominent text-only Remove Device button in Settings footer group
         grp_remove = Adw.PreferencesGroup()
         btn_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
         btn_box.set_halign(Gtk.Align.CENTER)
-        btn_box.set_margin_top(16)
-        btn_box.set_margin_bottom(32)
+        btn_box.set_margin_top(12)
+        btn_box.set_margin_bottom(24)
 
         remove_btn = Gtk.Button(label="Remove Device")
         remove_btn.add_css_class("destructive-action")
@@ -896,9 +1190,31 @@ class UnifiedDeviceSettingsView(Gtk.Box):
         remove_btn.connect("clicked", self._on_remove_clicked)
         btn_box.append(remove_btn)
         grp_remove.add(btn_box)
-        pref_page.add(grp_remove)
+        settings_page.add(grp_remove)
 
-        self.append(pref_page)
+        # Lock & center the 2-column studio to 1280px max width on wide/ultrawide displays
+        self._layout_clamp = Adw.Clamp()
+        self._layout_clamp.set_maximum_size(1280)
+        self._layout_clamp.set_tightening_threshold(1280)
+        self._layout_clamp.set_vexpand(True)
+        self._layout_clamp.set_hexpand(True)
+        self._layout_clamp.set_child(self._split_box)
+
+        # Responsive BreakpointBin: side-by-side Studio Split on wide views, stacked on narrow views (< 1020sp)
+        if hasattr(Adw, "BreakpointBin") and hasattr(Adw, "Breakpoint"):
+            self._bp_bin = Adw.BreakpointBin()
+            self._bp_bin.set_size_request(360, 240)
+            self._bp_bin.set_vexpand(True)
+            self._bp_bin.set_hexpand(True)
+            self._bp_bin.set_child(self._layout_clamp)
+
+            bp = Adw.Breakpoint.new(Adw.BreakpointCondition.parse("max-width: 1020sp"))
+            bp.connect("apply", self._on_compact_breakpoint_apply)
+            bp.connect("unapply", self._on_compact_breakpoint_unapply)
+            self._bp_bin.add_breakpoint(bp)
+            self.append(self._bp_bin)
+        else:
+            self.append(self._layout_clamp)
 
         # Hook live state changes from physical hardware
         self._hw_listener_cb = None
@@ -941,27 +1257,231 @@ class UnifiedDeviceSettingsView(Gtk.Box):
             self.hardware_mgr.remove_hardware_listener(self._hw_listener_cb)
             self._hw_listener_cb = None
 
+    def _draw_hero_surface(self, _area, cr, width, height):
+        surf = getattr(self, "_hero_surface", None)
+        if surf is None or width <= 0 or height <= 0:
+            return
+        sw = surf.get_width()
+        sh = surf.get_height()
+        if sw <= 0 or sh <= 0:
+            return
+        scale = min(width / float(sw), height / float(sh))
+        dw = sw * scale
+        dh = sh * scale
+        ox = (width - dw) / 2.0
+        oy = (height - dh) / 2.0
+        cr.save()
+        cr.translate(ox, oy)
+        cr.scale(scale, scale)
+        cr.set_source_surface(surf, 0, 0)
+        cr.get_source().set_filter(cairo.FILTER_BEST)
+        cr.paint()
+        cr.restore()
+
+    def _get_device_images_dir(self) -> str:
+        base_dir = getattr(config_manager, "config_dir", os.path.expanduser("~/.config/WaveController"))
+        return os.path.join(base_dir, "device_images")
+
+    def _get_custom_device_image_path(self) -> str:
+        images = config_manager.get("device_images", {}) or {}
+        if not isinstance(images, dict):
+            return ""
+        path = str(images.get(self.device_key, "") or "").strip()
+        return path if (path and os.path.isfile(path)) else ""
+
+    def _sync_device_image_settings_row(self):
+        if not hasattr(self, "device_image_row"):
+            return
+        has_img = bool(self._get_custom_device_image_path())
+        if has_img:
+            self.device_image_row.set_subtitle("Custom device image active on the studio stage")
+            if hasattr(self, "choose_image_btn"):
+                self.choose_image_btn.set_label("Change…")
+            if hasattr(self, "remove_image_btn"):
+                self.remove_image_btn.set_visible(True)
+        else:
+            self.device_image_row.set_subtitle("Upload a custom photo or render for the device stage")
+            if hasattr(self, "choose_image_btn"):
+                self.choose_image_btn.set_label("Add Image")
+            if hasattr(self, "remove_image_btn"):
+                self.remove_image_btn.set_visible(False)
+
+    def _refresh_custom_device_image_ui(self):
+        if getattr(self, "_is_builtin_hero", False):
+            return
+        custom_path = self._get_custom_device_image_path()
+        if custom_path:
+            surf = _load_hero_cairo_surface(custom_path, max_px=640, trim_alpha=False)
+            if surf is not None:
+                self._hero_surface = surf
+                if hasattr(self, "_hero_drawing_area"):
+                    self._hero_drawing_area.queue_draw()
+                if hasattr(self, "_hero_stack"):
+                    self._hero_stack.set_visible_child_name("custom")
+                self._sync_device_image_settings_row()
+                return
+        self._hero_surface = None
+        if hasattr(self, "_hero_stack"):
+            self._hero_stack.set_visible_child_name("placeholder")
+        self._sync_device_image_settings_row()
+
+    def _import_custom_device_image(self, src_path: str) -> bool:
+        if not src_path or not os.path.isfile(src_path):
+            return False
+        surf = _load_hero_cairo_surface(src_path, max_px=640, trim_alpha=False)
+        if surf is None:
+            return False
+        img_dir = self._get_device_images_dir()
+        os.makedirs(img_dir, exist_ok=True)
+        key_hash = hashlib.sha1(str(self.device_key).encode("utf-8")).hexdigest()[:16]
+        dst_path = os.path.join(img_dir, f"dev_{key_hash}.png")
+        try:
+            surf.write_to_png(dst_path)
+        except Exception:
+            return False
+        images = dict(config_manager.get("device_images", {}) or {})
+        images[self.device_key] = dst_path
+        config_manager.set("device_images", images, immediate=True)
+        self._refresh_custom_device_image_ui()
+        return True
+
+    def _on_choose_device_image_clicked(self, _btn):
+        root = self.get_root()
+        win = root if isinstance(root, Gtk.Window) else None
+        dialog = Gtk.FileDialog()
+        dialog.set_title("Select Device Image")
+
+        img_filter = Gtk.FileFilter()
+        img_filter.set_name("Images (PNG, WebP, JPEG, SVG)")
+        for mime in ("image/png", "image/webp", "image/jpeg", "image/svg+xml", "image/bmp", "image/gif"):
+            img_filter.add_mime_type(mime)
+        filters = Gio.ListStore.new(Gtk.FileFilter)
+        filters.append(img_filter)
+        dialog.set_filters(filters)
+        dialog.set_default_filter(img_filter)
+
+        def _on_selected(dlg, res):
+            try:
+                gfile = dlg.open_finish(res)
+            except Exception:
+                return
+            if gfile is None:
+                return
+            path = gfile.get_path()
+            if path:
+                self._import_custom_device_image(path)
+
+        dialog.open(win, None, _on_selected)
+
+    def _on_remove_device_image_clicked(self, _btn):
+        images = dict(config_manager.get("device_images", {}) or {})
+        old_path = str(images.pop(self.device_key, "") or "")
+        config_manager.set("device_images", images, immediate=True)
+        try:
+            img_dir = os.path.abspath(self._get_device_images_dir())
+            if old_path and os.path.isfile(old_path) and os.path.abspath(old_path).startswith(img_dir + os.sep):
+                os.remove(old_path)
+        except Exception:
+            pass
+        self._refresh_custom_device_image_ui()
+
+    def _on_compact_breakpoint_apply(self, _bp):
+        self._split_box.set_orientation(Gtk.Orientation.VERTICAL)
+        if hasattr(self, "_stage_scroll"):
+            self._stage_scroll.set_vexpand(False)
+            self._stage_scroll.set_propagate_natural_height(True)
+            self._stage_scroll.set_max_content_height(380)
+            self._stage_scroll.set_min_content_width(-1)
+        self._stage_card.add_css_class("compact-stage")
+        if hasattr(self, "_inspector_card"):
+            self._inspector_card.set_size_request(-1, -1)
+            self._inspector_card.set_hexpand(True)
+        for attr in ("_hero_box", "_hero_stack", "_hero_placeholder"):
+            w = getattr(self, attr, None)
+            if w is not None:
+                w.set_size_request(176, 154)
+        if hasattr(self, "_hero_drawing_area"):
+            self._hero_drawing_area.set_content_width(176)
+            self._hero_drawing_area.set_content_height(154)
+        if hasattr(self, "stage_mute_btn"):
+            self.stage_mute_btn.set_size_request(240, 38)
+        if hasattr(self, "_vu_box"):
+            self._vu_box.set_size_request(240, -1)
+        if hasattr(self, "meter_bar"):
+            self.meter_bar.set_size_request(240, 8)
+
+    def _on_compact_breakpoint_unapply(self, _bp):
+        self._split_box.set_orientation(Gtk.Orientation.HORIZONTAL)
+        if hasattr(self, "_stage_scroll"):
+            self._stage_scroll.set_vexpand(True)
+            self._stage_scroll.set_propagate_natural_height(False)
+            self._stage_scroll.set_max_content_height(-1)
+            self._stage_scroll.set_min_content_width(360)
+        self._stage_card.remove_css_class("compact-stage")
+        if hasattr(self, "_inspector_card"):
+            self._inspector_card.set_size_request(600, -1)
+            self._inspector_card.set_hexpand(False)
+        for attr in ("_hero_box", "_hero_stack", "_hero_placeholder"):
+            w = getattr(self, attr, None)
+            if w is not None:
+                w.set_size_request(320, 280)
+        if hasattr(self, "_hero_drawing_area"):
+            self._hero_drawing_area.set_content_width(320)
+            self._hero_drawing_area.set_content_height(280)
+        if hasattr(self, "stage_mute_btn"):
+            self.stage_mute_btn.set_size_request(340, 38)
+        if hasattr(self, "_vu_box"):
+            self._vu_box.set_size_request(340, -1)
+        if hasattr(self, "meter_bar"):
+            self.meter_bar.set_size_request(340, 8)
+
     def _format_status_subtitle(self) -> str:
+        is_default = bool(
+            hasattr(self.hardware_mgr, "is_default_device") and self.hardware_mgr.is_default_device(self.device_key)
+        )
         if not self.device_info.get("connected", True) and not self.is_profile_off:
-            return "🟡 Disconnected / Offline"
+            return "Disconnected / Offline"
         if self.is_profile_off:
-            return "⚪ Profile Off (Disabled in PipeWire)"
+            return "Profile Off (Disabled)"
         if self.is_bluetooth:
             bt = self._bt_status or {}
-            parts = ["🟢 Connected"]
+            parts = ["Connected"]
             mode = bt.get("mode", "")
             codec = bt.get("codec", "")
             if mode == "a2dp":
-                parts.append(f"A2DP Stereo ({codec})" if codec else "A2DP Stereo")
+                parts.append(f"A2DP ({codec})" if codec else "A2DP Stereo")
             elif mode == "hfp":
-                parts.append(f"Headset HFP ({codec})" if codec else "Headset HFP")
+                parts.append(f"HFP ({codec})" if codec else "Headset HFP")
             elif mode == "off":
-                return "⚪ Profile Off (Disabled in PipeWire)"
+                return "Profile Off (Disabled)"
             batt = bt.get("battery_pct")
             if isinstance(batt, int):
-                parts.append(f"🔋 {batt}%")
+                parts.append(f"{batt}%")
+            if is_default:
+                parts.append("Default")
             return " • ".join(parts)
-        return "🟢 Connected"
+
+        parts = ["Connected"]
+        if self.is_elgato and bool(self.elgato_caps.get("has_wave_fx_dsp", False)):
+            parts.append("Wave FX DSP")
+        if is_default:
+            parts.append("Default")
+        return " • ".join(parts)
+
+    def _refresh_stage_status_pill(self):
+        if hasattr(self, "sub_lbl"):
+            self.sub_lbl.set_text(self._format_status_subtitle())
+        dot = getattr(self, "_stage_status_dot", None)
+        if dot is None:
+            return
+        dot.remove_css_class("online")
+        dot.remove_css_class("offline")
+        if not self.device_info.get("connected", True) and not self.is_profile_off:
+            dot.add_css_class("offline")
+        elif self.is_profile_off or (self.is_bluetooth and (self._bt_status or {}).get("mode") == "off"):
+            pass  # Neutral inactive gray dot
+        else:
+            dot.add_css_class("online")
 
     def _refresh_bt_mic_mode_row(self):
         if not hasattr(self, "bt_mic_mode_row") or not hasattr(self, "bt_mic_mode_btn"):
@@ -1080,6 +1600,8 @@ class UnifiedDeviceSettingsView(Gtk.Box):
             w = getattr(self, attr, None)
             if w is not None:
                 w.set_visible(is_xlr_bus)
+        if hasattr(self, "_non_xlr_fx_row") and self._non_xlr_fx_row is not None:
+            self._non_xlr_fx_row.set_visible(not is_xlr_bus)
 
         self._syncing_from_hw = True
         try:
@@ -1168,20 +1690,27 @@ class UnifiedDeviceSettingsView(Gtk.Box):
             self._selected_output_idx = idx
             full_desc = str(eps[idx].get("description") or eps[idx].get("nick") or eps[idx].get("name") or "")
             row.set_tooltip_text(full_desc)
+            curr_vol = int(round(float(self.hardware_mgr.get_output_volume(self._get_active_output_target_key()))))
+            if hasattr(self, "vol_adj") and hasattr(self, "vol_slider"):
+                with blocked_handler(self.vol_slider, getattr(self, "_vol_handler_id", None)):
+                    self.vol_adj.set_value(curr_vol)
+            if hasattr(self, "vol_row"):
+                self.vol_row.set_subtitle(f"{curr_vol}%")
             self._update_mute_button_state()
 
     def refresh_live_state(self):
         """Refreshes Bluetooth status, profile dropdown, and triggers an async volume/mute sync."""
         if self.is_bluetooth and hasattr(self.hardware_mgr, "get_bluetooth_status"):
             self._bt_status = self.hardware_mgr.get_bluetooth_status(self.device_key, cached_battery=True)
-            if hasattr(self, "sub_lbl"):
-                self.sub_lbl.set_text(self._format_status_subtitle())
+            self._refresh_stage_status_pill()
             self._refresh_bt_mic_mode_row()
             if hasattr(self, "_diag_batt_row"):
                 batt = self._bt_status.get("battery_pct")
                 self._diag_batt_row.set_subtitle(f"{batt}%" if isinstance(batt, int) else "Unavailable")
             if hasattr(self, "_diag_profile_row") and self._bt_status.get("profile_description"):
                 self._diag_profile_row.set_subtitle(self._bt_status["profile_description"])
+        if getattr(self, "_stage_mute_mode", None) == "input":
+            self._update_input_mute_button_state()
         if hasattr(self, "profile_row") and hasattr(self.hardware_mgr, "get_device_profiles"):
             profs, active_idx = self.hardware_mgr.get_device_profiles(self.device_key, force_refresh=False)
             if profs:
@@ -1265,7 +1794,9 @@ class UnifiedDeviceSettingsView(Gtk.Box):
                                 if int(round(self.vol_adj.get_value())) != val:
                                     with blocked_handler(self.vol_slider, getattr(self, "_vol_handler_id", None)):
                                         self.vol_adj.set_value(val)
-                        if "out_mute" in snap and hasattr(self, "mute_btn"):
+                                if hasattr(self, "vol_row"):
+                                    self.vol_row.set_subtitle(f"{val}%")
+                        if "out_mute" in snap and (hasattr(self, "mute_btn") or getattr(self, "_stage_mute_mode", None) == "output"):
                             self._apply_output_mute_button_visual(bool(snap["out_mute"]))
                         if "in_vol" in snap and hasattr(self, "gain_adj") and hasattr(self, "gain_slider"):
                             if (now - self._last_user_gain_drag_ts) >= 1.5:
@@ -1275,12 +1806,11 @@ class UnifiedDeviceSettingsView(Gtk.Box):
                                         self.gain_adj.set_value(val)
                                     if hasattr(self, "gain_row"):
                                         self.gain_row.set_subtitle(f"{val}%")
-                        if "in_mute" in snap and hasattr(self, "in_mute_btn"):
+                        if "in_mute" in snap:
                             self._apply_input_mute_button_visual(bool(snap["in_mute"]))
                         if "bt" in snap and isinstance(snap["bt"], dict):
                             self._bt_status = snap["bt"]
-                            if hasattr(self, "sub_lbl"):
-                                self.sub_lbl.set_text(self._format_status_subtitle())
+                            self._refresh_stage_status_pill()
                             self._refresh_bt_mic_mode_row()
                             if hasattr(self, "_diag_batt_row"):
                                 batt = self._bt_status.get("battery_pct")
@@ -1326,6 +1856,13 @@ class UnifiedDeviceSettingsView(Gtk.Box):
                 val = int(round(changed["hp_volume_pct"]))
                 with blocked_handler(self.vol_slider, getattr(self, "_vol_handler_id", None)):
                     self.vol_adj.set_value(val)
+                if hasattr(self, "vol_row"):
+                    self.vol_row.set_subtitle(f"{val}%")
+
+            if "mute" in in_src:
+                self._apply_input_mute_button_visual(bool(in_src["mute"]))
+            elif "mute" in changed:
+                self._apply_input_mute_button_visual(bool(changed["mute"]))
 
             if "dial_mode" in changed and hasattr(self, "dial_mode_row"):
                 from ..engine.usb_hardware import format_elgato_dial_mode
@@ -1531,6 +2068,7 @@ class UnifiedDeviceSettingsView(Gtk.Box):
             self.grp_default.add(self._default_action_row)
         else:
             self.grp_default.set_visible(False)
+        self._refresh_stage_status_pill()
 
     def _on_make_default_clicked(self, btn):
         if self.on_make_default:
@@ -1649,16 +2187,26 @@ class UnifiedDeviceSettingsView(Gtk.Box):
         self._apply_input_mute_button_visual(is_muted)
 
     def _apply_input_mute_button_visual(self, is_muted: bool):
-        if not hasattr(self, "in_mute_btn"):
-            return
-        if is_muted:
-            self.in_mute_btn.set_icon_name("microphone-sensitivity-muted-symbolic")
-            self.in_mute_btn.add_css_class("muted")
-            self.in_mute_btn.set_tooltip_text("Unmute Input")
-        else:
-            self.in_mute_btn.set_icon_name("audio-input-microphone-symbolic")
-            self.in_mute_btn.remove_css_class("muted")
-            self.in_mute_btn.set_tooltip_text("Mute Input")
+        if hasattr(self, "in_mute_btn") and self.in_mute_btn is not None:
+            if is_muted:
+                self.in_mute_btn.set_icon_name("microphone-sensitivity-muted-symbolic")
+                self.in_mute_btn.add_css_class("muted")
+                self.in_mute_btn.set_tooltip_text("Unmute Input")
+            else:
+                self.in_mute_btn.set_icon_name("audio-input-microphone-symbolic")
+                self.in_mute_btn.remove_css_class("muted")
+                self.in_mute_btn.set_tooltip_text("Mute Input")
+        if getattr(self, "_stage_mute_mode", None) == "input" and hasattr(self, "stage_mute_btn"):
+            if is_muted:
+                self._stage_mute_icon.set_from_icon_name("microphone-sensitivity-muted-symbolic")
+                self._stage_mute_label.set_text("Mic Muted")
+                self.stage_mute_btn.add_css_class("stage-mute-active")
+                self.stage_mute_btn.set_tooltip_text("Unmute Microphone")
+            else:
+                self._stage_mute_icon.set_from_icon_name("audio-input-microphone-symbolic")
+                self._stage_mute_label.set_text("Mute Mic")
+                self.stage_mute_btn.remove_css_class("stage-mute-active")
+                self.stage_mute_btn.set_tooltip_text("Mute Microphone")
 
     def _on_balance_changed(self, scale):
         if getattr(self, "_syncing_from_hw", False):
@@ -1728,6 +2276,8 @@ class UnifiedDeviceSettingsView(Gtk.Box):
             return
         self._last_user_vol_drag_ts = time.monotonic()
         val = int(self.vol_adj.get_value())
+        if hasattr(self, "vol_row"):
+            self.vol_row.set_subtitle(f"{val}%")
         self.hardware_mgr.set_output_volume(self._get_active_output_target_key(), val, transient=True)
 
     def _on_output_mute_clicked(self, btn):
@@ -1739,16 +2289,26 @@ class UnifiedDeviceSettingsView(Gtk.Box):
         self._apply_output_mute_button_visual(is_muted)
 
     def _apply_output_mute_button_visual(self, is_muted: bool):
-        if not hasattr(self, "mute_btn"):
-            return
-        if is_muted:
-            self.mute_btn.set_icon_name("audio-volume-muted-symbolic")
-            self.mute_btn.add_css_class("muted")
-            self.mute_btn.set_tooltip_text("Unmute Output")
-        else:
-            self.mute_btn.set_icon_name("audio-volume-high-symbolic")
-            self.mute_btn.remove_css_class("muted")
-            self.mute_btn.set_tooltip_text("Mute Output")
+        if hasattr(self, "mute_btn") and self.mute_btn is not None:
+            if is_muted:
+                self.mute_btn.set_icon_name("audio-volume-muted-symbolic")
+                self.mute_btn.add_css_class("muted")
+                self.mute_btn.set_tooltip_text("Unmute Output")
+            else:
+                self.mute_btn.set_icon_name("audio-volume-high-symbolic")
+                self.mute_btn.remove_css_class("muted")
+                self.mute_btn.set_tooltip_text("Mute Output")
+        if getattr(self, "_stage_mute_mode", None) == "output" and hasattr(self, "stage_mute_btn"):
+            if is_muted:
+                self._stage_mute_icon.set_from_icon_name("audio-volume-muted-symbolic")
+                self._stage_mute_label.set_text("Output Muted")
+                self.stage_mute_btn.add_css_class("stage-mute-active")
+                self.stage_mute_btn.set_tooltip_text("Unmute Output")
+            else:
+                self._stage_mute_icon.set_from_icon_name("audio-volume-high-symbolic")
+                self._stage_mute_label.set_text("Mute Output")
+                self.stage_mute_btn.remove_css_class("stage-mute-active")
+                self.stage_mute_btn.set_tooltip_text("Mute Output")
 
     def _on_meter_tick(self) -> bool:
         if getattr(self, "_meter_tick_id", None) is None:
@@ -1886,6 +2446,8 @@ class UnifiedDeviceSettingsView(Gtk.Box):
     def _on_icon_selected(self, popover, icon_name: str):
         self.hardware_mgr.set_device_custom_icon(self.device_key, icon_name)
         self.icon_btn.set_icon_name(icon_name)
+        if hasattr(self, "stage_icon_img") and self.stage_icon_img is not None:
+            self.stage_icon_img.set_from_icon_name(icon_name)
         popover.popdown()
         if self.on_device_renamed:
             self.on_device_renamed()
@@ -1894,6 +2456,8 @@ class UnifiedDeviceSettingsView(Gtk.Box):
         self.hardware_mgr.set_device_custom_icon(self.device_key, "")
         smart_icon = self.hardware_mgr.get_device_icon(self.device_key)
         self.icon_btn.set_icon_name(smart_icon)
+        if hasattr(self, "stage_icon_img") and self.stage_icon_img is not None:
+            self.stage_icon_img.set_from_icon_name(smart_icon)
         popover.popdown()
         if self.on_device_renamed:
             self.on_device_renamed()
@@ -1943,6 +2507,8 @@ class UnifiedDeviceSettingsView(Gtk.Box):
         curr_icon = self.hardware_mgr.get_device_icon(self.device_key)
         if hasattr(self, "icon_btn"):
             self.icon_btn.set_icon_name(curr_icon)
+        if hasattr(self, "stage_icon_img") and self.stage_icon_img is not None:
+            self.stage_icon_img.set_from_icon_name(curr_icon)
 
     def update_device_info(self, device_info: dict):
         """Updates connection state and live labels in-place without tearing down UI widgets."""
@@ -1951,8 +2517,7 @@ class UnifiedDeviceSettingsView(Gtk.Box):
         self.is_profile_off = bool(device_info.get("profile_off", False)) or self.device_type == "inactive"
         if self.is_bluetooth and hasattr(self.hardware_mgr, "get_bluetooth_status"):
             self._bt_status = self.hardware_mgr.get_bluetooth_status(self.device_key, cached_battery=True)
-        if hasattr(self, "sub_lbl"):
-            self.sub_lbl.set_text(self._format_status_subtitle())
+        self._refresh_stage_status_pill()
 
         display_name = self.hardware_mgr.get_device_display_name(self.device_key)
         if hasattr(self, "title_lbl"):

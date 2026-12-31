@@ -784,6 +784,267 @@ menubutton.led-color-pill > button:checked {
 }
 
 /* =========================================================================
+   Device Settings — Studio Split View & Adaptive Tabbed Inspector
+   ========================================================================= */
+
+.device-stage-scroll,
+.device-stage-scroll > viewport {
+    background-color: transparent;
+    border: none;
+}
+
+.device-stage-card {
+    background-color: @card_bg_color;
+    border: 1px solid @borders;
+    border-radius: 12px;
+    padding: 34px 24px 32px 24px;
+}
+
+window.theme-midnight .device-stage-card {
+    background-color: #1d1d24;
+    border: 1px solid rgba(255, 255, 255, 0.07);
+}
+
+.device-stage-card.compact-stage {
+    padding: 16px 18px;
+}
+
+.device-stage-medallion {
+    min-width: 82px;
+    min-height: 82px;
+    border-radius: 999px;
+    background-color: @view_bg_color;
+    border: 1px solid @borders;
+}
+
+window.theme-midnight .device-stage-medallion {
+    background-color: #25252e;
+    border-color: rgba(255, 255, 255, 0.09);
+}
+
+.device-stage-medallion image {
+    color: @accent_color;
+}
+
+window.theme-midnight .device-stage-medallion image {
+    color: #c4b5fd;
+}
+
+.device-hero-placeholder {
+    border-radius: 14px;
+    background-color: @view_bg_color;
+    border: 1.5px dashed @borders;
+    padding: 18px;
+}
+
+window.theme-midnight .device-hero-placeholder {
+    background-color: #16161c;
+    border: 1.5px dashed rgba(255, 255, 255, 0.14);
+}
+
+button.device-add-image-btn {
+    min-height: 32px;
+    padding: 4px 14px;
+    border-radius: 8px;
+    font-size: 12px;
+    font-weight: 600;
+    background-color: @card_bg_color;
+    border: 1px solid @borders;
+    color: @window_fg_color;
+    box-shadow: none;
+    transition: background-color 140ms ease, border-color 140ms ease;
+}
+
+window.theme-midnight button.device-add-image-btn {
+    background-color: #25252f;
+    border-color: rgba(255, 255, 255, 0.12);
+    color: #ececf4;
+}
+
+button.device-add-image-btn:hover {
+    border-color: @accent_color;
+    background-color: alpha(@accent_bg_color, 0.14);
+}
+
+window.theme-midnight button.device-add-image-btn:hover {
+    background-color: #2d2642;
+    border-color: #9146ff;
+}
+
+.device-stage-title {
+    font-size: 18px;
+    font-weight: 800;
+    color: @window_fg_color;
+}
+
+.device-stage-status-pill {
+    border-radius: 999px;
+    padding: 4px 12px;
+    background-color: @view_bg_color;
+    border: 1px solid @borders;
+}
+
+window.theme-midnight .device-stage-status-pill {
+    background-color: #16161b;
+    border-color: rgba(255, 255, 255, 0.08);
+}
+
+.device-stage-status-dot {
+    min-width: 8px;
+    min-height: 8px;
+    border-radius: 999px;
+    background-color: #71717a;
+}
+
+.device-stage-status-dot.online {
+    background-color: #22c55e;
+}
+
+.device-stage-status-dot.offline {
+    background-color: #f59e0b;
+}
+
+.device-stage-status-text {
+    font-size: 11.5px;
+    font-weight: 500;
+    color: alpha(@window_fg_color, 0.72);
+}
+
+button.device-stage-mute-btn {
+    min-height: 38px;
+    padding: 6px 18px;
+    border-radius: 9px;
+    font-size: 13px;
+    font-weight: 600;
+    background-color: @view_bg_color;
+    border: 1px solid @borders;
+    color: @window_fg_color;
+    box-shadow: none;
+    transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
+}
+
+window.theme-midnight button.device-stage-mute-btn {
+    background-color: #262630;
+    border-color: rgba(255, 255, 255, 0.10);
+}
+
+button.device-stage-mute-btn:hover {
+    background-color: @card_bg_color;
+    border-color: @accent_color;
+}
+
+window.theme-midnight button.device-stage-mute-btn:hover {
+    background-color: #2f2f3b;
+    border-color: rgba(255, 255, 255, 0.18);
+}
+
+button.device-stage-mute-btn.stage-mute-active {
+    background-color: #3a1f24;
+    border-color: #b91c1c;
+    color: #fca5a5;
+}
+
+button.device-stage-mute-btn.stage-mute-active:hover {
+    background-color: #48242a;
+    border-color: #ef4444;
+}
+
+progressbar.device-stage-vu > trough {
+    min-height: 8px;
+    border-radius: 999px;
+    background-color: #282832;
+    border: none;
+}
+
+progressbar.device-stage-vu > trough > progress {
+    min-height: 8px;
+    border-radius: 999px;
+    background-image: linear-gradient(
+        to right,
+        #22c55e 0%,
+        #4ade80 72%,
+        #f59e0b 90%,
+        #ef4444 100%
+    );
+}
+
+.device-stage-vu-db {
+    font-size: 11.5px;
+    font-weight: 600;
+    font-feature-settings: "tnum";
+    color: alpha(@window_fg_color, 0.74);
+}
+
+.device-inspector-card {
+    background-color: transparent;
+    border: none;
+    border-radius: 0;
+}
+
+.device-tab-bar {
+    padding: 0 12px;
+    margin-bottom: 4px;
+    border-bottom: 1px solid @borders;
+}
+
+window.theme-midnight .device-tab-bar {
+    border-bottom-color: rgba(255, 255, 255, 0.08);
+}
+
+button.device-tab-btn {
+    min-height: 36px;
+    padding: 6px 14px 9px 14px;
+    border-radius: 8px 8px 0 0;
+    border: none;
+    border-bottom: 3px solid transparent;
+    background: transparent;
+    box-shadow: none;
+    font-size: 13px;
+    font-weight: 500;
+    color: alpha(@window_fg_color, 0.60);
+    transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease;
+}
+
+button.device-tab-btn:hover {
+    color: @window_fg_color;
+    background-color: @card_bg_color;
+}
+
+window.theme-midnight button.device-tab-btn:hover {
+    background-color: #191920;
+}
+
+button.device-tab-btn:checked {
+    color: @window_fg_color;
+    font-weight: 700;
+    background-color: @card_bg_color;
+    border-bottom: 3px solid @accent_bg_color;
+}
+
+window.theme-midnight button.device-tab-btn:checked {
+    color: #f4f4f8;
+    background-color: #1d1d24;
+    border-bottom-color: #9146ff;
+}
+
+button.device-eq-btn {
+    min-height: 28px;
+    padding: 3px 12px;
+    border-radius: 7px;
+    font-size: 12px;
+    font-weight: 600;
+    background-color: #2b2140;
+    border: 1px solid #6d3cc7;
+    color: #d8b4fe;
+    box-shadow: none;
+}
+
+button.device-eq-btn:hover {
+    background-color: #362754;
+    border-color: #9146ff;
+}
+
+/* =========================================================================
    First-Time Setup Wizard (OOBE) Styling
    ========================================================================= */
 
