@@ -290,9 +290,13 @@ def test_expanded_elgato_profiles_wave3_mk2_lowcut_and_symbolic_icons_exist():
     assert st["phantom_power"] is False
     assert st["low_impedance"] is False
 
-    # Every declared symbolic icon (all Elgato models + Wave Go + Corsair Voxara) must exist & use currentColor
+    # Every declared symbolic icon (all Elgato models + Wave Go + Corsair Voxara + Desktop USB Interface) must exist & use currentColor
     icons_dir = REPO_ROOT / "assets" / "icons"
-    all_required = set(ELGATO_SYMBOLIC_ICONS) | {p.symbolic_icon for p in ELGATO_PROFILES} | {"corsair-voxara-symbolic"}
+    all_required = (
+        set(ELGATO_SYMBOLIC_ICONS)
+        | {p.symbolic_icon for p in ELGATO_PROFILES}
+        | {"corsair-voxara-symbolic", "usb-audio-interface-symbolic"}
+    )
     for icon_name in sorted(all_required):
         svg_path = icons_dir / f"{icon_name}.svg"
         assert svg_path.is_file(), f"Missing symbolic icon SVG: {svg_path}"

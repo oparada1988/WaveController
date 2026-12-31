@@ -2407,6 +2407,7 @@ class UnifiedDeviceSettingsView(Gtk.Box):
             ("audio-speakers-symbolic", "Speakers / Monitors"),
             ("video-display-symbolic", "HDMI / DisplayPort Audio"),
             ("audio-card-symbolic", "Audio Interface / DAC"),
+            ("usb-audio-interface-symbolic", "Desktop USB Audio Interface"),
             ("computer-symbolic", "Computer / Built-in Audio"),
             ("corsair-voxara-symbolic", "Corsair Voxara Microphone"),
         ]
