@@ -1407,13 +1407,35 @@ class ChannelCard(Gtk.Box):
         # Hardware LED Controls strictly for Elgato devices with customizable RGB ring LEDs
         if self.supports_rgb_led and self.hardware_mgr:
             vbox.append(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL))
-            from .led_color_picker import build_led_color_row
+            from .led_color_picker import build_dual_led_color_row, build_led_color_row
 
-            gain_led_row, gain_led_btn = build_led_color_row(
-                self.hardware_mgr, "gain", "Mic Gain Mode Ring Color:", "Mic Gain LED", parent_popover=popover
-            )
-            self.gain_led_btn = gain_led_btn
-            vbox.append(gain_led_row)
+            for prev_btn in getattr(self, "_led_buttons", ()):
+                if hasattr(prev_btn, "cleanup"):
+                    prev_btn.cleanup()
+            self._led_buttons = []
+
+            if bool(self.device_caps.get("has_dual_led_rings", False)):
+                gain_led_row, gain_led_btns = build_dual_led_color_row(
+                    self.hardware_mgr,
+                    "gain",
+                    "gain_inner",
+                    "Mic Gain LED Ring:",
+                    "Mic Gain Outer LED",
+                    "Mic Gain Inner LED",
+                    primary_chip="Outer",
+                    secondary_chip="Inner",
+                    parent_popover=popover,
+                )
+                self.gain_led_btn = gain_led_btns[0]
+                self._led_buttons = list(gain_led_btns)
+                vbox.append(gain_led_row)
+            else:
+                gain_led_row, gain_led_btn = build_led_color_row(
+                    self.hardware_mgr, "gain", "Mic Gain Mode Ring Color:", "Mic Gain LED", parent_popover=popover
+                )
+                self.gain_led_btn = gain_led_btn
+                self._led_buttons = [gain_led_btn]
+                vbox.append(gain_led_row)
 
         vbox.append(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL))
 
@@ -1740,8 +1762,13 @@ class ChannelCard(Gtk.Box):
                 except Exception:
                     pass
             self._ch_accent_color_provider = None
+        for btn in getattr(self, "_led_buttons", ()):
+            if btn is not None and hasattr(btn, "cleanup"):
+                btn.cleanup()
+        self._led_buttons = []
         if hasattr(self, "gain_led_btn") and self.gain_led_btn:
             self.gain_led_btn.cleanup()
+            self.gain_led_btn = None
 
     def _on_toggle_drawer(self, btn):
         if not hasattr(self, "drawer_revealer"):

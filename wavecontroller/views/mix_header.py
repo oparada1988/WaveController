@@ -281,6 +281,10 @@ class MixHeaderCard(Gtk.Box):
                 except Exception:
                     pass
             self._color_provider = None
+        for btn in getattr(self, "_hp_led_buttons", ()):
+            if btn is not None and hasattr(btn, "cleanup"):
+                btn.cleanup()
+        self._hp_led_buttons = []
         led_btn = getattr(self, "hp_led_btn", None)
         if led_btn is not None and hasattr(led_btn, "cleanup"):
             led_btn.cleanup()
@@ -500,27 +504,58 @@ class MixHeaderCard(Gtk.Box):
             # Hardware LED Controls strictly for output targets that physically support RGB ring LEDs
             hp_led_section = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
             hp_led_section.set_visible(False)
+            hp_led_row_single = None
+            hp_led_row_dual = None
             if self.hardware_mgr:
                 hp_led_section.append(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL))
-                from .led_color_picker import build_led_color_row
+                from .led_color_picker import build_dual_led_color_row, build_led_color_row
 
+                for prev_btn in getattr(self, "_hp_led_buttons", ()):
+                    if prev_btn is not None and hasattr(prev_btn, "cleanup"):
+                        prev_btn.cleanup()
+                self._hp_led_buttons = []
                 prev_led = getattr(self, "hp_led_btn", None)
                 if prev_led is not None and hasattr(prev_led, "cleanup"):
                     prev_led.cleanup()
-                hp_led_row, hp_led_btn = build_led_color_row(
+
+                hp_led_row_single, hp_led_btn_single = build_led_color_row(
                     self.hardware_mgr, "hp", "Headphone Mode Ring Color:", "Headphone LED", parent_popover=popover
                 )
-                self.hp_led_btn = hp_led_btn
-                hp_led_section.append(hp_led_row)
+                hp_led_row_dual, hp_led_btns_dual = build_dual_led_color_row(
+                    self.hardware_mgr,
+                    "hp",
+                    "hp_inner",
+                    "Headphone LED Ring:",
+                    "Headphone Outer LED",
+                    "Headphone Inner LED",
+                    primary_chip="Outer",
+                    secondary_chip="Inner",
+                    parent_popover=popover,
+                )
+                self.hp_led_btn = hp_led_btn_single
+                self._hp_led_buttons = [hp_led_btn_single, *hp_led_btns_dual]
+                hp_led_row_single.set_visible(False)
+                hp_led_row_dual.set_visible(False)
+                hp_led_section.append(hp_led_row_single)
+                hp_led_section.append(hp_led_row_dual)
                 box.append(hp_led_section)
+
+            def _norm_target_key(val: str) -> str:
+                return "".join(ch if ch.isalnum() else "_" for ch in str(val or "").strip().lower()).strip("_")
 
             def _update_hp_led_visibility(target_key: str):
                 show_led = False
+                is_dual = False
                 if self.hardware_mgr and target_key and target_key != "none":
                     if hasattr(self.hardware_mgr, "get_device_capabilities"):
                         caps = self.hardware_mgr.get_device_capabilities(target_key)
                         show_led = bool(caps.get("is_elgato") and caps.get("has_rgb_led"))
+                        is_dual = bool(caps.get("has_dual_led_rings", False))
                 hp_led_section.set_visible(show_led)
+                if hp_led_row_single is not None:
+                    hp_led_row_single.set_visible(show_led and not is_dual)
+                if hp_led_row_dual is not None:
+                    hp_led_row_dual.set_visible(show_led and is_dual)
 
             def refresh_header_targets():
                 nonlocal target_dev_keys
@@ -541,6 +576,7 @@ class MixHeaderCard(Gtk.Box):
                 target_dev_combo.set_model(Gtk.StringList.new(target_dev_labels))
 
                 curr_target = self.mix_info.get("target_device", "default" if is_personal_mix else "none")
+                curr_norm = _norm_target_key(curr_target)
                 sel_target_idx = 0
                 for i, k in enumerate(target_dev_keys):
                     if k == curr_target:
@@ -548,9 +584,15 @@ class MixHeaderCard(Gtk.Box):
                         break
                 else:
                     for i, k in enumerate(target_dev_keys):
-                        if curr_target and curr_target not in ("default", "none") and k not in ("default", "none") and (k in curr_target or curr_target in k):
-                            sel_target_idx = i
-                            break
+                        if curr_target and curr_target not in ("default", "none") and k not in ("default", "none"):
+                            k_norm = _norm_target_key(k)
+                            if (
+                                k in curr_target
+                                or curr_target in k
+                                or (curr_norm and k_norm and (k_norm == curr_norm or k_norm in curr_norm or curr_norm in k_norm))
+                            ):
+                                sel_target_idx = i
+                                break
                 target_dev_combo.set_selected(sel_target_idx)
                 if 0 <= sel_target_idx < len(target_dev_labels):
                     target_dev_combo.set_tooltip_text(target_dev_labels[sel_target_idx])

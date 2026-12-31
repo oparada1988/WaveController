@@ -650,11 +650,17 @@ def build_live_graph(pipewire_mgr, hardware_mgr):
         if is_source_mix and "out_virtual_stream_target" in nodes:
             matched_out = "out_virtual_stream_target"
         elif target_dev:
+            target_dev_norm = "".join(ch if ch.isalnum() else "_" for ch in target_dev_low).strip("_")
             for out in output_items:
                 if out.get("is_virtual"):
                     continue
                 for mk in out["match_keys"]:
-                    if mk.lower() in target_dev_low or target_dev_low in mk.lower():
+                    mk_low = mk.lower()
+                    mk_norm = "".join(ch if ch.isalnum() else "_" for ch in mk_low).strip("_")
+                    if (
+                        (mk_low and (mk_low in target_dev_low or target_dev_low in mk_low))
+                        or (mk_norm and target_dev_norm and (mk_norm == target_dev_norm or mk_norm in target_dev_norm or target_dev_norm in mk_norm))
+                    ):
                         matched_out = out["id"]
                         break
                 if matched_out:
@@ -1645,7 +1651,15 @@ class AudioFlowCanvas(Gtk.DrawingArea):
                 elif src_port.node.stage == "mix" and target_node.stage == "output":
                     mix_id = src_port.node.node_id.replace("mix_", "")
                     out_node_id = target_node.node_id
-                    target_device = "none" if out_node_id == "out_virtual_stream_target" else out_node_id.replace("out_", "")
+                    if out_node_id == "out_virtual_stream_target":
+                        target_device = "none"
+                    elif out_node_id == "out_default":
+                        target_device = "default"
+                    else:
+                        target_device = (
+                            str(getattr(target_node, "device_key", "") or "").strip()
+                            or out_node_id.replace("out_", "")
+                        )
                     log.info(f"[AudioFlow] Routing Mix {mix_id} to Output {target_device}")
                     if hasattr(self.view, "pipewire_mgr") and self.view.pipewire_mgr:
                         self.view.pipewire_mgr.update_mix(mix_id, target_device=target_device)

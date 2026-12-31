@@ -86,17 +86,24 @@ class USBHardwareManager:
         hw_init = config_manager.get("hardware_settings", {})
         self.led_colors = dict(hw_init.get("led_colors", {
             "gain": "#FFFFFF",
+            "gain_inner": "#00FF00",
             "hp": "#2ECC71",
+            "hp_inner": "#00FF00",
             "mix": "#FF9500",
             "voice_tune": "#FFBF0F",
+            "voice_tune_end": "#FF2B00",
             "mute": "#FF0000"
         }))
         self.led_colors.setdefault("gain", "#FFFFFF")
+        self.led_colors.setdefault("gain_inner", "#00FF00")
         self.led_colors.setdefault("hp", "#2ECC71")
+        self.led_colors.setdefault("hp_inner", "#00FF00")
         self.led_colors.setdefault("mix", "#FF9500")
         self.led_colors.setdefault("voice_tune", "#FFBF0F")
+        self.led_colors.setdefault("voice_tune_end", "#FF2B00")
         self.led_colors.setdefault("mute", "#FF0000")
         self.led_brightness_pct: int = max(5, min(100, int(round(float(hw_init.get("led_brightness_pct", 100))))))
+        self.led_inner_brightness_pct: int = max(5, min(100, int(round(float(hw_init.get("led_inner_brightness_pct", 100))))))
         self.exclusive_mic_lock: bool = bool(config_manager.get("hardware_settings", {}).get("exclusive_mic_lock", True))
         self.exclusive_output_lock: bool = bool(config_manager.get("hardware_settings", {}).get("exclusive_output_lock", True))
         self.discovered_devices: dict[str, dict] = {} # {device_key: dev_info_dict}
@@ -695,6 +702,16 @@ class USBHardwareManager:
             else:
                 notify_changed.pop("led_brightness_pct", None)
 
+        if "led_inner_brightness_pct" in changed:
+            recent_ib = (time.time() - getattr(self, "_last_led_inner_brightness_set_time", 0.0)) < 1.5
+            if not recent_ib:
+                self.led_inner_brightness_pct = max(5, min(100, int(round(float(changed["led_inner_brightness_pct"])))))
+                hw = dict(config_manager.get("hardware_settings", {}))
+                hw["led_inner_brightness_pct"] = self.led_inner_brightness_pct
+                config_manager.set("hardware_settings", hw, immediate=False)
+            else:
+                notify_changed.pop("led_inner_brightness_pct", None)
+
         if "clipguard" in changed:
             self.clipguard_enabled = bool(changed["clipguard"])
 
@@ -1115,6 +1132,8 @@ class USBHardwareManager:
                                     self.led_colors.update(init_st["led_colors"])
                                 if "led_brightness_pct" in init_st:
                                     self.led_brightness_pct = max(5, min(100, int(round(float(init_st["led_brightness_pct"])))))
+                                if "led_inner_brightness_pct" in init_st:
+                                    self.led_inner_brightness_pct = max(5, min(100, int(round(float(init_st["led_inner_brightness_pct"])))))
                                 if isinstance(init_st.get("input_channels"), list):
                                     self._input_channel_states = {}
                                     for c_idx, ch_st in enumerate(init_st["input_channels"]):
@@ -1160,6 +1179,7 @@ class USBHardwareManager:
                                     "hw_compressor_params": self.hw_compressor_params,
                                     "led_colors": dict(self.led_colors),
                                     "led_brightness_pct": self.led_brightness_pct,
+                                    "led_inner_brightness_pct": self.led_inner_brightness_pct,
                                     "last_elgato_serial": init_st.get("serial", ""),
                                 })
                                 config_manager.set("hardware_settings", hw_cfg, immediate=False)
@@ -1210,6 +1230,8 @@ class USBHardwareManager:
                     self.led_colors["mute"] = "#FF0000"
             if "led_brightness_pct" in hw_settings:
                 self.led_brightness_pct = max(5, min(100, int(round(float(hw_settings["led_brightness_pct"])))))
+            if "led_inner_brightness_pct" in hw_settings:
+                self.led_inner_brightness_pct = max(5, min(100, int(round(float(hw_settings["led_inner_brightness_pct"])))))
             if hasattr(dev, "apply_full_config"):
                 dev.apply_full_config(hw_settings, self.led_colors, self.hardware_mute)
                 # Keep internal state cache in sync
@@ -1247,6 +1269,8 @@ class USBHardwareManager:
                     dev.set_led_colors(self.led_colors)
                 if hasattr(dev, "set_led_brightness_pct"):
                     dev.set_led_brightness_pct(self.led_brightness_pct)
+                if hasattr(dev, "set_led_inner_brightness_pct"):
+                    dev.set_led_inner_brightness_pct(self.led_inner_brightness_pct)
                     
                 saved_hp = hw_settings.get("headphone_volume", self.headphone_volume)
                 self.headphone_volume = int(round(float(saved_hp)))
@@ -2646,6 +2670,25 @@ class USBHardwareManager:
         payload = {"led_brightness_pct": self.led_brightness_pct, "_source": "ui"}
         self.notify_hardware_listeners(payload, payload)
 
+    def get_led_inner_brightness_pct(self) -> int:
+        return int(getattr(self, "led_inner_brightness_pct", 100))
+
+    def set_led_inner_brightness_pct(self, pct: int):
+        clamped = max(5, min(100, int(round(float(pct)))))
+        self.led_inner_brightness_pct = clamped
+        self._last_led_inner_brightness_set_time = time.time()
+        hw = dict(config_manager.get("hardware_settings", {}))
+        hw["led_inner_brightness_pct"] = self.led_inner_brightness_pct
+        config_manager.set("hardware_settings", hw, immediate=False)
+        elgato_dev = elgato_manager.get_device()
+        if elgato_dev and hasattr(elgato_dev, "set_led_inner_brightness_pct"):
+            self._schedule_elgato_write(
+                "led_inner_brightness",
+                lambda d=elgato_dev, v=clamped: d.set_led_inner_brightness_pct(v),
+            )
+        payload = {"led_inner_brightness_pct": self.led_inner_brightness_pct, "_source": "ui"}
+        self.notify_hardware_listeners(payload, payload)
+
     def reset_led_defaults(self):
         elgato_dev = elgato_manager.get_device()
         if elgato_dev and hasattr(elgato_dev, "reset_led_defaults"):
@@ -2654,24 +2697,32 @@ class USBHardwareManager:
                 self.led_colors.update(res["led_colors"])
             if "led_brightness_pct" in res:
                 self.led_brightness_pct = max(5, min(100, int(round(float(res["led_brightness_pct"])))))
+            if "led_inner_brightness_pct" in res:
+                self.led_inner_brightness_pct = max(5, min(100, int(round(float(res["led_inner_brightness_pct"])))))
         else:
             self.led_colors = {
                 "gain": "#FFFFFF",
+                "gain_inner": "#00FF00",
                 "hp": "#2ECC71",
+                "hp_inner": "#00FF00",
                 "mix": "#FF9500",
                 "voice_tune": "#FFBF0F",
+                "voice_tune_end": "#FF2B00",
                 "mute": "#FF0000",
             }
             self.led_brightness_pct = 100
+            self.led_inner_brightness_pct = 100
             if elgato_dev:
                 elgato_dev.set_led_colors(self.led_colors)
         hw = dict(config_manager.get("hardware_settings", {}))
         hw["led_colors"] = dict(self.led_colors)
         hw["led_brightness_pct"] = self.led_brightness_pct
+        hw["led_inner_brightness_pct"] = self.led_inner_brightness_pct
         config_manager.set("hardware_settings", hw, immediate=True)
         payload = {
             "led_colors": dict(self.led_colors),
             "led_brightness_pct": self.led_brightness_pct,
+            "led_inner_brightness_pct": self.led_inner_brightness_pct,
         }
         self.notify_hardware_listeners(payload, payload)
 

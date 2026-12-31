@@ -20,9 +20,12 @@ def _ensure_led_palette_css():
 
 def _format_led_mode_label(mode_key: str) -> str:
     labels = {
-        "gain": "Mic Gain",
-        "voice_tune": "Voice Tune",
-        "hp": "Headphone",
+        "gain": "Mic Gain Outer",
+        "gain_inner": "Mic Gain Inner",
+        "voice_tune": "Voice Tune Primary",
+        "voice_tune_end": "Voice Tune Secondary",
+        "hp": "Headphone Outer",
+        "hp_inner": "Headphone Inner",
         "mix": "Monitor Mix",
         "mute": "Mute",
     }
@@ -30,35 +33,67 @@ def _format_led_mode_label(mode_key: str) -> str:
     return labels.get(key, key.replace("_", " ").title())
 
 
+def _format_led_mode_subtitle(mode_key: str) -> str:
+    subtitles = {
+        "gain": "Outer LED ring in Mic Gain mode",
+        "gain_inner": "Inner LED ring / live meter in Mic Gain mode",
+        "voice_tune": "Primary inner LED accent in Voice Tune mode",
+        "voice_tune_end": "Secondary inner LED accent in Voice Tune mode",
+        "hp": "Outer LED ring in Headphone mode",
+        "hp_inner": "Inner LED ring in Headphone mode",
+        "mix": "Inner LED ring in Monitor Mix mode",
+        "mute": "Inner LED ring while microphone is muted",
+    }
+    key = str(mode_key or "").strip().lower()
+    return subtitles.get(key, f"Active when dial is in {_format_led_mode_label(key)} mode")
+
+
 class LEDColorButton(Gtk.MenuButton):
     """
-    Compact 32px MenuButton with display-brightness-symbolic icon
-    and live color dot, opening a popover with the 8-color palette + custom picker.
+    Compact MenuButton with display-brightness-symbolic icon, live color dot,
+    and optional short chip label (e.g. 'Outer', 'Inner'), opening a popover
+    with the 8-color palette + custom picker.
     """
-    def __init__(self, hardware_mgr, mode_key: str, title: str = "Hardware LED Ring Color", parent_popover: Gtk.Popover = None):
+    def __init__(
+        self,
+        hardware_mgr,
+        mode_key: str,
+        title: str = "Hardware LED Ring Color",
+        parent_popover: Gtk.Popover = None,
+        chip_label: str = "",
+    ):
         super().__init__()
         self.hardware_mgr = hardware_mgr
-        self.mode_key = mode_key # "gain", "voice_tune", "hp", "mix", "mute"
+        self.mode_key = mode_key # "gain", "gain_inner", "voice_tune", "voice_tune_end", "hp", "hp_inner", "mix", "mute"
         self.title_text = title
+        self.chip_label = str(chip_label or "").strip()
         self.popover = None
         self._rgba_handler_id = None
 
         self.add_css_class("flat")
-        self.add_css_class("wave-icon-btn")
+        if not self.chip_label:
+            self.add_css_class("wave-icon-btn")
         mode_lbl = _format_led_mode_label(mode_key)
-        self.set_tooltip_text(f"{title} ({mode_lbl})" if mode_key == "mute" else f"{title} ({mode_lbl} Mode)")
+        self.set_tooltip_text(f"{title} ({mode_lbl})")
 
-        # Button content: Light icon + color indicator dot
-        btn_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+        # Button content: Light icon + color indicator dot (+ optional short Outer/Inner label)
+        btn_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=5)
         self.icon_img = Gtk.Image.new_from_icon_name("display-brightness-symbolic")
-        self.icon_img.set_pixel_size(16)
+        self.icon_img.set_pixel_size(15)
         btn_box.append(self.icon_img)
 
         self.color_dot = Gtk.Box()
-        self.color_dot.set_size_request(8, 8)
+        self.color_dot.set_size_request(9, 9)
         self.color_dot.set_valign(Gtk.Align.CENTER)
         self.color_dot.add_css_class("wave-color-dot")
         btn_box.append(self.color_dot)
+
+        if self.chip_label:
+            chip_lbl = Gtk.Label(label=self.chip_label)
+            chip_lbl.add_css_class("caption")
+            chip_lbl.set_valign(Gtk.Align.CENTER)
+            btn_box.append(chip_lbl)
+
         self.set_child(btn_box)
 
         self._setup_popover()
@@ -104,13 +139,7 @@ class LEDColorButton(Gtk.MenuButton):
         t_lbl.set_halign(Gtk.Align.START)
         box.append(t_lbl)
 
-        mode_lbl = _format_led_mode_label(self.mode_key)
-        sub_text = (
-            "Active while microphone is muted"
-            if self.mode_key == "mute"
-            else f"Active when dial is in {mode_lbl} mode"
-        )
-        sub_lbl = Gtk.Label(label=sub_text)
+        sub_lbl = Gtk.Label(label=_format_led_mode_subtitle(self.mode_key))
         sub_lbl.add_css_class("mix-header-subtitle")
         sub_lbl.set_halign(Gtk.Align.START)
         box.append(sub_lbl)
@@ -218,3 +247,30 @@ def build_led_color_row(hardware_mgr, mode_key: str, label_text: str, led_title:
     row.append(lbl)
     row.append(btn)
     return row, btn
+
+
+def build_dual_led_color_row(
+    hardware_mgr,
+    primary_mode: str,
+    secondary_mode: str,
+    label_text: str,
+    primary_title: str,
+    secondary_title: str,
+    primary_chip: str = "Outer",
+    secondary_chip: str = "Inner",
+    parent_popover: Gtk.Popover = None,
+):
+    """Builds a compact row pairing a subtitle Label with two side-by-side Outer/Inner LEDColorButtons."""
+    row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+    lbl = Gtk.Label(label=label_text, hexpand=True, halign=Gtk.Align.START)
+    lbl.add_css_class("mix-header-subtitle")
+    btn_a = LEDColorButton(
+        hardware_mgr, primary_mode, title=primary_title, parent_popover=parent_popover, chip_label=primary_chip
+    )
+    btn_b = LEDColorButton(
+        hardware_mgr, secondary_mode, title=secondary_title, parent_popover=parent_popover, chip_label=secondary_chip
+    )
+    row.append(lbl)
+    row.append(btn_a)
+    row.append(btn_b)
+    return row, [btn_a, btn_b]

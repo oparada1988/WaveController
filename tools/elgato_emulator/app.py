@@ -513,7 +513,7 @@ def _run_gui(model_key: str, fw_version: Optional[str], sock_path: str) -> int:
                 self.ring_row.set_visible(bool(caps.get("has_rgb_led", False)))
                 if caps.get("has_led_brightness", False):
                     self.ring_row.set_subtitle(
-                        f"Active Ring Hex: {st.get('ring_color', '#FFFFFF')} • Brightness: {st.get('led_brightness_pct', 100)}%"
+                        f"Active Ring: {st.get('ring_color', '#FFFFFF')} • Outer: {st.get('led_brightness_pct', 100)}% • Inner: {st.get('led_inner_brightness_pct', 100)}%"
                     )
                 else:
                     self.ring_row.set_subtitle(f"Active Ring Hex: {st.get('ring_color', '#FFFFFF')}")

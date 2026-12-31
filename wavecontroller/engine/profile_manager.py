@@ -44,6 +44,7 @@ _HARDWARE_PROFILE_KEYS = (
     "low_impedance",
     "led_colors",
     "led_brightness_pct",
+    "led_inner_brightness_pct",
 )
 
 
@@ -271,6 +272,9 @@ class ProfileManager:
             bri_val = getattr(hardware_mgr, "led_brightness_pct", None)
             if isinstance(bri_val, (int, float)) and not isinstance(bri_val, bool):
                 hw_snap["led_brightness_pct"] = max(5, min(100, int(round(float(bri_val)))))
+            ib_val = getattr(hardware_mgr, "led_inner_brightness_pct", None)
+            if isinstance(ib_val, (int, float)) and not isinstance(ib_val, bool):
+                hw_snap["led_inner_brightness_pct"] = max(5, min(100, int(round(float(ib_val)))))
 
         now_iso = _utc_now_iso()
         return {
@@ -396,6 +400,8 @@ class ProfileManager:
                         hardware_mgr.led_colors["mute"] = "#FF0000"
                 if "led_brightness_pct" in hardware and hasattr(hardware_mgr, "led_brightness_pct"):
                     hardware_mgr.led_brightness_pct = max(5, min(100, int(round(float(hardware["led_brightness_pct"])))))
+                if "led_inner_brightness_pct" in hardware and hasattr(hardware_mgr, "led_inner_brightness_pct"):
+                    hardware_mgr.led_inner_brightness_pct = max(5, min(100, int(round(float(hardware["led_inner_brightness_pct"])))))
                 hardware_mgr.hardware_gain_db = int(round(float(hardware.get("gain_db", getattr(hardware_mgr, "hardware_gain_db", 45)))))
                 hardware_mgr.headphone_volume = int(round(float(hardware.get("headphone_volume", getattr(hardware_mgr, "headphone_volume", 70)))))
                 hardware_mgr.monitor_mix = int(round(float(hardware.get("monitor_mix", getattr(hardware_mgr, "monitor_mix", 50)))))

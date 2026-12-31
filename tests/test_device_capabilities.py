@@ -57,6 +57,7 @@ def test_elgato_profile_capability_truth_table():
         caps = prof.capabilities
         assert caps["is_elgato"] is True
         assert caps["has_rgb_led"] is (prof.key in expected_rgb), prof.key
+        assert caps["has_dual_led_rings"] is (prof.key in expected_mk2_led), prof.key
         assert caps["has_led_brightness"] is (prof.key in expected_mk2_led), prof.key
         assert caps["has_voice_tune_led"] is (prof.key in expected_mk2_led), prof.key
         assert caps["has_custom_mute_led"] is (prof.key in expected_mk2_led), prof.key

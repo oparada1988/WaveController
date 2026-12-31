@@ -526,11 +526,17 @@ class UnifiedDeviceSettingsView(Gtk.Box):
         # Group 4: Hardware LED Ring Customization (Strictly for devices with controllable RGB ring LEDs)
         if self.is_elgato and bool(self.elgato_caps.get("has_rgb_led", False)):
             from .led_color_picker import LEDColorButton
+            has_dual_rings = bool(self.elgato_caps.get("has_dual_led_rings", False))
+            has_brightness = bool(self.elgato_caps.get("has_led_brightness", False))
             grp_led = Adw.PreferencesGroup(
                 title="Hardware LED Ring",
-                description="Customize the physical LED ring brightness and color for each operating mode"
-                if self.elgato_caps.get("has_led_brightness", False)
-                else "Customize the physical LED ring color for each operating mode",
+                description="Customize outer and inner LED ring brightness and colors for each operating mode"
+                if (has_brightness and has_dual_rings)
+                else (
+                    "Customize the physical LED ring brightness and color for each operating mode"
+                    if has_brightness
+                    else "Customize the physical LED ring color for each operating mode"
+                ),
             )
             if hasattr(grp_led, "set_header_suffix") and hasattr(self.hardware_mgr, "reset_led_defaults"):
                 reset_led_btn = Gtk.Button(label="Reset Defaults")
@@ -540,14 +546,14 @@ class UnifiedDeviceSettingsView(Gtk.Box):
                 reset_led_btn.connect("clicked", lambda _b: self.hardware_mgr.reset_led_defaults())
                 grp_led.set_header_suffix(reset_led_btn)
 
-            if bool(self.elgato_caps.get("has_led_brightness", False)):
+            if has_brightness:
                 curr_bri = (
                     self.hardware_mgr.get_led_brightness_pct()
                     if hasattr(self.hardware_mgr, "get_led_brightness_pct")
                     else 100
                 )
                 self.led_brightness_row = Adw.ActionRow(
-                    title="LED Ring Brightness",
+                    title="Outer LED Ring Brightness" if has_dual_rings else "LED Ring Brightness",
                     subtitle=f"{curr_bri}%",
                 )
                 self.led_brightness_adj = Gtk.Adjustment(
@@ -565,29 +571,104 @@ class UnifiedDeviceSettingsView(Gtk.Box):
                 self.led_brightness_row.add_suffix(self.led_brightness_slider)
                 grp_led.add(self.led_brightness_row)
 
-            led_mode_rows = [
-                ("gain", "Mic Gain Mode Color", "LED ring color when adjusting microphone preamp gain"),
-            ]
-            if bool(self.elgato_caps.get("has_voice_tune_led", False)):
-                led_mode_rows.append(
-                    ("voice_tune", "Voice Tune Mode Color", "LED ring color when adjusting onboard Voice Tune")
-                )
-            led_mode_rows.extend([
-                ("hp", "Headphone Mode Color", "LED ring color when adjusting headphone volume"),
-                ("mix", "Monitor Mix Mode Color", "LED ring color when adjusting Mic / PC balance"),
-            ])
-            if bool(self.elgato_caps.get("has_custom_mute_led", False)):
-                led_mode_rows.append(
-                    ("mute", "Mute Indicator Color", "LED ring color while microphone is muted")
-                )
+                if has_dual_rings:
+                    curr_inner_bri = (
+                        self.hardware_mgr.get_led_inner_brightness_pct()
+                        if hasattr(self.hardware_mgr, "get_led_inner_brightness_pct")
+                        else 100
+                    )
+                    self.led_inner_brightness_row = Adw.ActionRow(
+                        title="Inner LED Ring Brightness",
+                        subtitle=f"{curr_inner_bri}%",
+                    )
+                    self.led_inner_brightness_adj = Gtk.Adjustment(
+                        value=curr_inner_bri, lower=5, upper=100, step_increment=1, page_increment=5
+                    )
+                    self.led_inner_brightness_slider = Gtk.Scale(
+                        orientation=Gtk.Orientation.HORIZONTAL, adjustment=self.led_inner_brightness_adj
+                    )
+                    self.led_inner_brightness_slider.set_size_request(180, -1)
+                    self.led_inner_brightness_slider.set_valign(Gtk.Align.CENTER)
+                    self.led_inner_brightness_slider.set_draw_value(False)
+                    self._led_inner_brightness_handler_id = self.led_inner_brightness_slider.connect(
+                        "value-changed", self._on_led_inner_brightness_changed
+                    )
+                    self.led_inner_brightness_row.add_suffix(self.led_inner_brightness_slider)
+                    grp_led.add(self.led_inner_brightness_row)
 
-            for mode_key, row_title, row_sub in led_mode_rows:
-                led_row = Adw.ActionRow(title=row_title, subtitle=row_sub)
-                led_btn = LEDColorButton(self.hardware_mgr, mode_key, title=row_title)
-                led_btn.set_valign(Gtk.Align.CENTER)
-                led_row.add_suffix(led_btn)
-                self._led_buttons.append(led_btn)
-                grp_led.add(led_row)
+            if has_dual_rings:
+                dual_specs = [
+                    (
+                        "Mic Gain Mode Colors",
+                        "Outer dial ring and inner live level meter",
+                        [
+                            ("gain", "Mic Gain Outer LED", "Outer"),
+                            ("gain_inner", "Mic Gain Inner LED", "Inner"),
+                        ],
+                    ),
+                ]
+                if bool(self.elgato_caps.get("has_voice_tune_led", False)):
+                    dual_specs.append((
+                        "Voice Tune Mode Colors",
+                        "Primary and secondary inner ring accent",
+                        [
+                            ("voice_tune", "Voice Tune Primary LED", "Primary"),
+                            ("voice_tune_end", "Voice Tune Secondary LED", "Secondary"),
+                        ],
+                    ))
+                dual_specs.extend([
+                    (
+                        "Headphone Mode Colors",
+                        "Outer dial ring and inner headphone level ring",
+                        [
+                            ("hp", "Headphone Outer LED", "Outer"),
+                            ("hp_inner", "Headphone Inner LED", "Inner"),
+                        ],
+                    ),
+                    (
+                        "Monitor Mix Mode Color",
+                        "Inner ring color when adjusting Mic / PC balance",
+                        [("mix", "Monitor Mix Inner LED", "Inner")],
+                    ),
+                ])
+                if bool(self.elgato_caps.get("has_custom_mute_led", False)):
+                    dual_specs.append((
+                        "Mute Indicator Color",
+                        "Inner ring color while microphone is muted",
+                        [("mute", "Mute Indicator Inner LED", "Inner")],
+                    ))
+
+                for row_title, row_sub, btn_specs in dual_specs:
+                    led_row = Adw.ActionRow(title=row_title, subtitle=row_sub)
+                    btn_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+                    btn_box.set_valign(Gtk.Align.CENTER)
+                    for m_key, b_title, chip_lbl in btn_specs:
+                        led_btn = LEDColorButton(
+                            self.hardware_mgr, m_key, title=b_title, chip_label=chip_lbl
+                        )
+                        led_btn.set_valign(Gtk.Align.CENTER)
+                        btn_box.append(led_btn)
+                        self._led_buttons.append(led_btn)
+                    led_row.add_suffix(btn_box)
+                    grp_led.add(led_row)
+            else:
+                led_mode_rows = [
+                    ("gain", "Mic Gain Mode Color", "LED ring color when adjusting microphone preamp gain"),
+                    ("hp", "Headphone Mode Color", "LED ring color when adjusting headphone volume"),
+                    ("mix", "Monitor Mix Mode Color", "LED ring color when adjusting Mic / PC balance"),
+                ]
+                if bool(self.elgato_caps.get("has_custom_mute_led", False)):
+                    led_mode_rows.append(
+                        ("mute", "Mute Indicator Color", "LED ring color while microphone is muted")
+                    )
+
+                for mode_key, row_title, row_sub in led_mode_rows:
+                    led_row = Adw.ActionRow(title=row_title, subtitle=row_sub)
+                    led_btn = LEDColorButton(self.hardware_mgr, mode_key, title=row_title)
+                    led_btn.set_valign(Gtk.Align.CENTER)
+                    led_row.add_suffix(led_btn)
+                    self._led_buttons.append(led_btn)
+                    grp_led.add(led_row)
             pref_page.add(grp_led)
 
         # Group 5: Exclusive Volume Guard & Protection (Strictly for Elgato Wave Devices)
@@ -1206,6 +1287,14 @@ class UnifiedDeviceSettingsView(Gtk.Box):
                 if hasattr(self, "led_brightness_row"):
                     self.led_brightness_row.set_subtitle(f"{val}%")
 
+            if "led_inner_brightness_pct" in changed and hasattr(self, "led_inner_brightness_adj") and hasattr(self, "led_inner_brightness_slider"):
+                val = max(5, min(100, int(round(float(changed["led_inner_brightness_pct"])))))
+                if int(round(self.led_inner_brightness_adj.get_value())) != val:
+                    with blocked_handler(self.led_inner_brightness_slider, getattr(self, "_led_inner_brightness_handler_id", None)):
+                        self.led_inner_brightness_adj.set_value(val)
+                if hasattr(self, "led_inner_brightness_row"):
+                    self.led_inner_brightness_row.set_subtitle(f"{val}%")
+
             if active_in_idx is not None:
                 if "phantom_power" in in_src and hasattr(self, "phantom_row"):
                     val = bool(in_src["phantom_power"])
@@ -1424,6 +1513,16 @@ class UnifiedDeviceSettingsView(Gtk.Box):
                 self.led_brightness_row.set_subtitle(f"{val}%")
             if hasattr(self.hardware_mgr, "set_led_brightness_pct"):
                 self.hardware_mgr.set_led_brightness_pct(val)
+
+    def _on_led_inner_brightness_changed(self, scale):
+        if getattr(self, "_syncing_from_hw", False):
+            return
+        if hasattr(self, "led_inner_brightness_adj"):
+            val = max(5, min(100, int(round(self.led_inner_brightness_adj.get_value()))))
+            if hasattr(self, "led_inner_brightness_row"):
+                self.led_inner_brightness_row.set_subtitle(f"{val}%")
+            if hasattr(self.hardware_mgr, "set_led_inner_brightness_pct"):
+                self.hardware_mgr.set_led_inner_brightness_pct(val)
 
     def _on_gain_changed(self, scale):
         if getattr(self, "_syncing_from_hw", False):

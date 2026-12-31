@@ -63,6 +63,9 @@ from wavecontroller.engine.elgato_wave import (
     MK2_LED_LEN_FW100,
     MK2_LED_LEN_FW1015,
     MK2_LED_OFF_BRIGHTNESS,
+    MK2_LED_OFF_BRIGHTNESS_EXTRA,
+    MK2_LED_OFF_BRIGHTNESS_INNER,
+    MK2_LED_OFF_BRIGHTNESS_OUTER_2,
     MK2_LED_OFF_DIAL_MODE,
     MK2_LIMITER_OFF_MASK,
     MK2_SETTINGS_LEN,
@@ -546,7 +549,15 @@ class ElgatoProtocolSimulator:
                         if str(value) in rev:
                             led_blk[MK2_LED_OFF_DIAL_MODE] = rev[str(value)]
                 elif control == "led_brightness_pct" and MK2_BLOCK_LED in self._mk2_blocks:
-                    self._mk2_blocks[MK2_BLOCK_LED][MK2_LED_OFF_BRIGHTNESS] = mk2_brightness_pct_to_byte(int(round(float(value))))
+                    raw_b = mk2_brightness_pct_to_byte(int(round(float(value))))
+                    self._mk2_blocks[MK2_BLOCK_LED][MK2_LED_OFF_BRIGHTNESS] = raw_b
+                    self._mk2_blocks[MK2_BLOCK_LED][MK2_LED_OFF_BRIGHTNESS_OUTER_2] = raw_b
+                elif control == "led_inner_brightness_pct" and MK2_BLOCK_LED in self._mk2_blocks:
+                    raw_b = mk2_brightness_pct_to_byte(int(round(float(value))))
+                    led_blk = self._mk2_blocks[MK2_BLOCK_LED]
+                    led_blk[MK2_LED_OFF_BRIGHTNESS_INNER] = raw_b
+                    if len(led_blk) >= MK2_LED_LEN_FW1015:
+                        led_blk[MK2_LED_OFF_BRIGHTNESS_EXTRA] = raw_b
                 elif control == "ring_color" and MK2_BLOCK_LED in self._mk2_blocks:
                     led_blk = self._mk2_blocks[MK2_BLOCK_LED]
                     decoded = decode_mk2_led_block(bytes(led_blk), p.vol_select_map)
@@ -648,6 +659,7 @@ class ElgatoProtocolSimulator:
                 dial_mode = str(decoded_led.get("dial_mode", "gain"))
                 led_colors = dict(decoded_led.get("led_colors") or {})
                 led_brightness_pct = int(decoded_led.get("led_brightness_pct", 100))
+                led_inner_brightness_pct = int(decoded_led.get("led_inner_brightness_pct", 100))
                 ring_color = led_colors.get(dial_mode, "#FFFFFF")
                 base.update({
                     "windex": f"0x{self._active_mk2_windex():04X}",
@@ -659,6 +671,7 @@ class ElgatoProtocolSimulator:
                     "ring_color": ring_color,
                     "led_colors": led_colors,
                     "led_brightness_pct": led_brightness_pct,
+                    "led_inner_brightness_pct": led_inner_brightness_pct,
                     "raw_banks": {
                         f"0x{blk:04X}": bytes(buf).hex(" ").upper()
                         for blk, buf in sorted(self._mk2_blocks.items())

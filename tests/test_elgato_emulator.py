@@ -572,17 +572,21 @@ def test_wave_xlr_mk2_bgrw_and_brightness_helpers():
     assert mk2_brightness_byte_to_pct(0x00) == 5
     assert 20 <= mk2_brightness_byte_to_pct(0x40) <= 30
 
-    # Factory 61-byte dump decodes cleanly
+    # Factory 61-byte dump decodes cleanly (including independent outer/inner slots & brightness)
     assert len(MK2_LED_FACTORY_DEFAULT_61) == 61
     dec = decode_mk2_led_block(MK2_LED_FACTORY_DEFAULT_61)
     assert dec["led_brightness_pct"] == 100
+    assert dec["led_inner_brightness_pct"] == 100
     assert dec["dial_mode"] == "gain"
     assert dec["led_colors"] == {
         "mute": "#FF0000",
         "gain": "#FFFFFF",
+        "gain_inner": "#00FF00",
         "hp": "#FFFFFF",
+        "hp_inner": "#00FF00",
         "mix": "#FFFFFF",
         "voice_tune": "#FFBF0F",
+        "voice_tune_end": "#FF2B00",
     }
 
 
@@ -611,60 +615,80 @@ def test_wave_xlr_mk2_led_block_fw1015_fw100_dial_sync_and_mute_isolation():
 
                 st0 = dev.get_all_state()
                 assert st0["capabilities"]["has_rgb_led"] is True
+                assert st0["capabilities"]["has_dual_led_rings"] is True
                 assert st0["capabilities"]["has_led_brightness"] is True
                 assert st0["capabilities"]["has_voice_tune_led"] is True
                 assert st0["capabilities"]["has_custom_mute_led"] is True
                 assert st0["dial_mode"] == "gain"
                 assert st0["led_brightness_pct"] == 100
+                assert st0["led_inner_brightness_pct"] == 100
                 assert st0["led_colors"]["mute"] == "#FF0000"
+                assert st0["led_colors"]["gain"] == "#FFFFFF"
+                assert st0["led_colors"]["gain_inner"] == "#00FF00"
+                assert st0["led_colors"]["hp"] == "#FFFFFF"
+                assert st0["led_colors"]["hp_inner"] == "#00FF00"
                 assert st0["led_colors"]["voice_tune"] == "#FFBF0F"
+                assert st0["led_colors"]["voice_tune_end"] == "#FF2B00"
 
                 factory_before = bytes(sim._mk2_blocks[ew.MK2_BLOCK_LED])
 
-                # 1. Updating ONLY "mix" must preserve unedited factory two-tone gradients
-                #    (Gain VU green at 15..18, HP B green at 23..26, Voice Tune end at 55..58)
-                dev.set_led_colors({"mix": "#00E5FF"})
+                # 1. Updating ONLY outer "gain" must NOT touch inner "gain_inner" (or any other slot!)
+                dev.set_led_colors({"gain": "#00E5FF"})
                 blk = bytes(sim._mk2_blocks[ew.MK2_BLOCK_LED])
-                assert blk[27:31] == ew.encode_mk2_bgrw("#00E5FF")
-                assert blk[15:19] == factory_before[15:19]  # Gain VU factory green untouched
-                assert blk[23:27] == factory_before[23:27]  # HP B factory green untouched
-                assert blk[55:59] == factory_before[55:59]  # Voice Tune end untouched
+                assert blk[11:15] == ew.encode_mk2_bgrw("#00E5FF")
+                assert blk[15:19] == factory_before[15:19]  # Gain inner factory green untouched
+                assert blk[19:27] == factory_before[19:27]  # HP outer & inner untouched
+                assert blk[51:59] == factory_before[51:59]  # Voice Tune untouched
 
-                # 2. Customize all remaining modes + brightness
+                # 2. Customize every outer/inner zone independently + independent outer & inner brightness
                 dev.set_led_colors({
                     "gain": "#2ECC71",
+                    "gain_inner": "#00E5FF",
                     "voice_tune": "#9146FF",
+                    "voice_tune_end": "#F72585",
                     "hp": "#FFB703",
+                    "hp_inner": "#FF7800",
+                    "mix": "#00E5FF",
                     "mute": "#F72585",
                 })
                 dev.set_led_brightness_pct(25)
+                dev.set_led_inner_brightness_pct(60)
 
                 blk = bytes(sim._mk2_blocks[ew.MK2_BLOCK_LED])
                 assert len(blk) == 61
-                assert blk[0] == ew.mk2_brightness_pct_to_byte(25)
+                # Outer brightness writes BOTH byte[0] and byte[1]; Inner writes BOTH byte[2] and byte[59]
+                expected_outer_b = ew.mk2_brightness_pct_to_byte(25)
+                expected_inner_b = ew.mk2_brightness_pct_to_byte(60)
+                assert blk[0] == expected_outer_b
+                assert blk[1] == expected_outer_b
+                assert blk[2] == expected_inner_b
+                assert blk[59] == expected_inner_b
+
                 assert blk[3:7] == ew.encode_mk2_bgrw("#F72585")
                 assert blk[11:15] == ew.encode_mk2_bgrw("#2ECC71")
-                assert blk[15:19] == ew.encode_mk2_bgrw("#2ECC71")
+                assert blk[15:19] == ew.encode_mk2_bgrw("#00E5FF")
                 assert blk[19:23] == ew.encode_mk2_bgrw("#FFB703")
-                assert blk[23:27] == ew.encode_mk2_bgrw("#FFB703")
+                assert blk[23:27] == ew.encode_mk2_bgrw("#FF7800")
                 assert blk[27:31] == ew.encode_mk2_bgrw("#00E5FF")
                 assert blk[51:55] == ew.encode_mk2_bgrw("#9146FF")
-                assert blk[55:59] == ew.encode_mk2_bgrw("#9146FF")
+                assert blk[55:59] == ew.encode_mk2_bgrw("#F72585")
 
-                # Unowned firmware bytes MUST remain bit-for-bit identical to factory!
-                assert blk[1:3] == factory_before[1:3]
+                # Unowned firmware bytes (7..10 peak/clip, 31..50 system) MUST remain bit-for-bit identical!
                 assert blk[7:11] == factory_before[7:11]
                 assert blk[31:51] == factory_before[31:51]
-                assert blk[59] == factory_before[59]
 
                 st1 = dev.get_all_state()
                 assert st1["led_brightness_pct"] == 25
+                assert st1["led_inner_brightness_pct"] == 60
                 assert st1["led_colors"] == {
                     "mute": "#F72585",
                     "gain": "#2ECC71",
+                    "gain_inner": "#00E5FF",
                     "hp": "#FFB703",
+                    "hp_inner": "#FF7800",
                     "mix": "#00E5FF",
                     "voice_tune": "#9146FF",
+                    "voice_tune_end": "#F72585",
                 }
 
                 # 3. Live dial mode round-trip across all 4 hardware modes (0x01..0x04)
@@ -743,12 +767,19 @@ def test_wave_xlr_mk2_led_block_fw1015_fw100_dial_sync_and_mute_isolation():
                 assert st_old["capabilities"]["has_led_brightness"] is True
                 assert st_old["capabilities"]["has_voice_tune_led"] is False
 
-                dev_old.set_led_colors({"gain": "#00E5FF", "voice_tune": "#9146FF"})
+                dev_old.set_led_colors({"gain": "#00E5FF", "gain_inner": "#FF00FF", "voice_tune": "#9146FF"})
                 dev_old.set_led_brightness_pct(50)
+                dev_old.set_led_inner_brightness_pct(35)
                 dev_old.set_dial_mode("hp")  # Safe no-op on 51B firmware
                 assert len(sim._mk2_blocks[ew.MK2_BLOCK_LED]) == 51
+                assert bytes(sim._mk2_blocks[ew.MK2_BLOCK_LED])[0] == ew.mk2_brightness_pct_to_byte(50)
+                assert bytes(sim._mk2_blocks[ew.MK2_BLOCK_LED])[1] == ew.mk2_brightness_pct_to_byte(50)
+                assert bytes(sim._mk2_blocks[ew.MK2_BLOCK_LED])[2] == ew.mk2_brightness_pct_to_byte(35)
                 assert bytes(sim._mk2_blocks[ew.MK2_BLOCK_LED])[11:15] == ew.encode_mk2_bgrw("#00E5FF")
-                assert dev_old.get_all_state()["led_brightness_pct"] == 50
+                assert bytes(sim._mk2_blocks[ew.MK2_BLOCK_LED])[15:19] == ew.encode_mk2_bgrw("#FF00FF")
+                st_old2 = dev_old.get_all_state()
+                assert st_old2["led_brightness_pct"] == 50
+                assert st_old2["led_inner_brightness_pct"] == 35
                 dev_old.disconnect()
 
                 # 7. XLR Dock MK.2 must NOT touch Block 0x0016 and must report has_rgb_led=False
@@ -759,7 +790,44 @@ def test_wave_xlr_mk2_led_block_fw1015_fw100_dial_sync_and_mute_isolation():
                 assert dev_dock._has_led_block is False
                 st_dock = dev_dock.get_all_state()
                 assert st_dock["capabilities"]["has_rgb_led"] is False
+                assert st_dock["capabilities"]["has_dual_led_rings"] is False
                 assert st_dock["capabilities"]["has_led_brightness"] is False
                 dev_dock.disconnect()
         finally:
             srv.stop()
+
+
+def test_audio_flow_preserves_canonical_device_key_and_matches_legacy_sanitized_targets():
+    """Verifies Audio Flow uses canonical device_key (not mangled underscores) and matches legacy underscore keys."""
+    from types import SimpleNamespace
+    from wavecontroller.views.audio_flow_view import build_live_graph
+
+    real_key = "usb-Elgato_Elgato_Wave_XLR_MK.2_AAY4I62512ZC2Y-00"
+    legacy_mangled_key = "usb_Elgato_Elgato_Wave_XLR_MK_2_AAY4I62512ZC2Y_00"
+
+    pw = SimpleNamespace(
+        channels=[{"id": "mic", "name": "Elgato Wave XLR MK.2", "type": "source", "icon": "elgato-wave-xlr-mk2-symbolic"}],
+        mixes=[
+            {"id": "speaker_mix", "name": "Speaker Mix", "type": "sink", "target_device": legacy_mangled_key, "color": "#3584e4"},
+        ],
+        channel_states={"mic": {"speaker_mix": {"enabled": True, "muted": False, "volume": 100}}},
+        channel_master_states={"mic": {"muted": False, "volume": 100}},
+        mix_states={"speaker_mix": {"muted": False, "volume": 80}},
+        assigned_apps={"mic": [real_key]},
+        is_channel_mix_enabled=lambda _c, _m: True,
+    )
+    hw = SimpleNamespace(
+        get_tracked_devices=lambda: [
+            {"device_key": "usb-0c76_Fosi_Audio_K5_Pro-00", "name": "Fosi Audio K5 Pro", "display_name": "Fosi Audio K5 Pro", "type": "output", "is_elgato": False},
+            {"device_key": real_key, "name": "Elgato Wave XLR MK.2", "display_name": "Elgato Wave XLR MK.2", "type": "duplex", "is_elgato": True},
+        ]
+    )
+
+    nodes, conns = build_live_graph(pw, hw)
+    out_node = nodes[f"out_{real_key}".replace(" ", "_").replace("-", "_").replace(".", "_")]
+    assert out_node.device_key == real_key
+
+    # Legacy underscore-mangled target_device MUST still route to the Wave XLR MK.2 output node (not Fosi!)
+    mix_out_conns = [c for c in conns if c.src_port.node.node_id == "mix_speaker_mix" and c.category == "mix_to_out"]
+    assert mix_out_conns
+    assert all(c.dst_port.node.node_id == out_node.node_id for c in mix_out_conns)

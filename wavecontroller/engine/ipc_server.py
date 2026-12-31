@@ -348,6 +348,7 @@ class IPCServer:
             res["monitor_mix_pct"] = self.hardware_mgr.get_monitor_mix()
             res["led_colors"] = getattr(self.hardware_mgr, "led_colors", {})
             res["led_brightness_pct"] = getattr(self.hardware_mgr, "led_brightness_pct", 100)
+            res["led_inner_brightness_pct"] = getattr(self.hardware_mgr, "led_inner_brightness_pct", 100)
             res["elgato_info"] = self.hardware_mgr.get_elgato_device_info()
             if hasattr(self.hardware_mgr, "get_elgato_capabilities"):
                 res["capabilities"] = self.hardware_mgr.get_elgato_capabilities()
@@ -385,6 +386,11 @@ class IPCServer:
             if hasattr(self.hardware_mgr, "set_led_brightness_pct"):
                 self.hardware_mgr.set_led_brightness_pct(int(pct))
             res["led_brightness_pct"] = getattr(self.hardware_mgr, "led_brightness_pct", 100)
+        elif cmd == "set_led_inner_brightness":
+            pct = req.get("percent", req.get("pct", 100))
+            if hasattr(self.hardware_mgr, "set_led_inner_brightness_pct"):
+                self.hardware_mgr.set_led_inner_brightness_pct(int(pct))
+            res["led_inner_brightness_pct"] = getattr(self.hardware_mgr, "led_inner_brightness_pct", 100)
         elif cmd == "toggle_phantom_power":
             res["phantom_48v"] = self.hardware_mgr.toggle_phantom_power()
         elif cmd == "toggle_clipguard":
