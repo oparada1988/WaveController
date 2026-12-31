@@ -523,13 +523,13 @@ class MixHeaderCard(Gtk.Box):
                 )
                 hp_led_row_dual, hp_led_btns_dual = build_dual_led_color_row(
                     self.hardware_mgr,
-                    "hp",
                     "hp_inner",
+                    "hp",
                     "Headphone LED Ring:",
-                    "Headphone Outer LED",
-                    "Headphone Inner LED",
-                    primary_chip="Outer",
-                    secondary_chip="Inner",
+                    "Headphone Primary LED",
+                    "Headphone Secondary LED",
+                    primary_chip="Primary",
+                    secondary_chip="Secondary",
                     parent_popover=popover,
                 )
                 self.hp_led_btn = hp_led_btn_single

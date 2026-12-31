@@ -530,7 +530,7 @@ class UnifiedDeviceSettingsView(Gtk.Box):
             has_brightness = bool(self.elgato_caps.get("has_led_brightness", False))
             grp_led = Adw.PreferencesGroup(
                 title="Hardware LED Ring",
-                description="Customize outer and inner LED ring brightness and colors for each operating mode"
+                description="Customize primary (inner) and secondary (outer) LED ring brightness and colors for each operating mode"
                 if (has_brightness and has_dual_rings)
                 else (
                     "Customize the physical LED ring brightness and color for each operating mode"
@@ -547,38 +547,15 @@ class UnifiedDeviceSettingsView(Gtk.Box):
                 grp_led.set_header_suffix(reset_led_btn)
 
             if has_brightness:
-                curr_bri = (
-                    self.hardware_mgr.get_led_brightness_pct()
-                    if hasattr(self.hardware_mgr, "get_led_brightness_pct")
-                    else 100
-                )
-                self.led_brightness_row = Adw.ActionRow(
-                    title="Outer LED Ring Brightness" if has_dual_rings else "LED Ring Brightness",
-                    subtitle=f"{curr_bri}%",
-                )
-                self.led_brightness_adj = Gtk.Adjustment(
-                    value=curr_bri, lower=5, upper=100, step_increment=1, page_increment=5
-                )
-                self.led_brightness_slider = Gtk.Scale(
-                    orientation=Gtk.Orientation.HORIZONTAL, adjustment=self.led_brightness_adj
-                )
-                self.led_brightness_slider.set_size_request(180, -1)
-                self.led_brightness_slider.set_valign(Gtk.Align.CENTER)
-                self.led_brightness_slider.set_draw_value(False)
-                self._led_brightness_handler_id = self.led_brightness_slider.connect(
-                    "value-changed", self._on_led_brightness_changed
-                )
-                self.led_brightness_row.add_suffix(self.led_brightness_slider)
-                grp_led.add(self.led_brightness_row)
-
                 if has_dual_rings:
+                    # Dual-ring devices: Primary (Inner) slider first, Secondary (Outer) slider second
                     curr_inner_bri = (
                         self.hardware_mgr.get_led_inner_brightness_pct()
                         if hasattr(self.hardware_mgr, "get_led_inner_brightness_pct")
                         else 100
                     )
                     self.led_inner_brightness_row = Adw.ActionRow(
-                        title="Inner LED Ring Brightness",
+                        title="Primary LED Ring Brightness",
                         subtitle=f"{curr_inner_bri}%",
                     )
                     self.led_inner_brightness_adj = Gtk.Adjustment(
@@ -596,60 +573,135 @@ class UnifiedDeviceSettingsView(Gtk.Box):
                     self.led_inner_brightness_row.add_suffix(self.led_inner_brightness_slider)
                     grp_led.add(self.led_inner_brightness_row)
 
+                curr_bri = (
+                    self.hardware_mgr.get_led_brightness_pct()
+                    if hasattr(self.hardware_mgr, "get_led_brightness_pct")
+                    else 100
+                )
+                self.led_brightness_row = Adw.ActionRow(
+                    title="Secondary LED Ring Brightness" if has_dual_rings else "LED Ring Brightness",
+                    subtitle=f"{curr_bri}%",
+                )
+                self.led_brightness_adj = Gtk.Adjustment(
+                    value=curr_bri, lower=5, upper=100, step_increment=1, page_increment=5
+                )
+                self.led_brightness_slider = Gtk.Scale(
+                    orientation=Gtk.Orientation.HORIZONTAL, adjustment=self.led_brightness_adj
+                )
+                self.led_brightness_slider.set_size_request(180, -1)
+                self.led_brightness_slider.set_valign(Gtk.Align.CENTER)
+                self.led_brightness_slider.set_draw_value(False)
+                self._led_brightness_handler_id = self.led_brightness_slider.connect(
+                    "value-changed", self._on_led_brightness_changed
+                )
+                self.led_brightness_row.add_suffix(self.led_brightness_slider)
+                grp_led.add(self.led_brightness_row)
+
             if has_dual_rings:
+                # Shared horizontal column alignment locked to the 180px brightness sliders (84 + 12 + 84 = 180px).
+                # Crucial: hexpand=False prevents Adw.ActionRow's suffix box from stealing title space and drifting.
+                self._led_col_size_group = Gtk.SizeGroup(mode=Gtk.SizeGroupMode.HORIZONTAL)
+
+                def _build_led_columns(primary_widget, secondary_widget):
+                    cols_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+                    cols_box.set_hexpand(False)
+                    cols_box.set_halign(Gtk.Align.END)
+                    cols_box.set_valign(Gtk.Align.CENTER)
+                    cols_box.set_homogeneous(True)
+
+                    p_slot = Gtk.CenterBox()
+                    p_slot.set_size_request(84, -1)
+                    p_slot.set_hexpand(False)
+                    p_slot.set_valign(Gtk.Align.CENTER)
+                    primary_widget.set_hexpand(False)
+                    primary_widget.set_halign(Gtk.Align.CENTER)
+                    primary_widget.set_valign(Gtk.Align.CENTER)
+                    p_slot.set_center_widget(primary_widget)
+                    self._led_col_size_group.add_widget(p_slot)
+
+                    s_slot = Gtk.CenterBox()
+                    s_slot.set_size_request(84, -1)
+                    s_slot.set_hexpand(False)
+                    s_slot.set_valign(Gtk.Align.CENTER)
+                    secondary_widget.set_hexpand(False)
+                    secondary_widget.set_halign(Gtk.Align.CENTER)
+                    secondary_widget.set_valign(Gtk.Align.CENTER)
+                    s_slot.set_center_widget(secondary_widget)
+                    self._led_col_size_group.add_widget(s_slot)
+
+                    cols_box.append(p_slot)
+                    cols_box.append(s_slot)
+                    return cols_box
+
+                # Column header row separating brightness sliders from aligned Mode Color pickers
+                led_col_header_row = Adw.ActionRow(title="Mode Colors")
+                led_col_header_row.set_activatable(False)
+                led_col_header_row.set_selectable(False)
+                led_col_header_row.add_css_class("led-column-header-row")
+
+                lbl_primary_col = Gtk.Label(label="Primary")
+                lbl_primary_col.add_css_class("led-column-header-col")
+                lbl_secondary_col = Gtk.Label(label="Secondary")
+                lbl_secondary_col.add_css_class("led-column-header-col")
+                led_col_header_row.add_suffix(_build_led_columns(lbl_primary_col, lbl_secondary_col))
+                grp_led.add(led_col_header_row)
+
                 dual_specs = [
                     (
-                        "Mic Gain Mode Colors",
-                        "Outer dial ring and inner live level meter",
-                        [
-                            ("gain", "Mic Gain Outer LED", "Outer"),
-                            ("gain_inner", "Mic Gain Inner LED", "Inner"),
-                        ],
+                        "Mic Gain Mode",
+                        "Live level meter and dial ring",
+                        ("gain_inner", "Mic Gain Primary LED"),
+                        ("gain", "Mic Gain Secondary LED"),
                     ),
                 ]
                 if bool(self.elgato_caps.get("has_voice_tune_led", False)):
                     dual_specs.append((
-                        "Voice Tune Mode Colors",
-                        "Primary and secondary inner ring accent",
-                        [
-                            ("voice_tune", "Voice Tune Primary LED", "Primary"),
-                            ("voice_tune_end", "Voice Tune Secondary LED", "Secondary"),
-                        ],
+                        "Voice Tune Mode",
+                        "Primary and secondary tone ring accents",
+                        ("voice_tune", "Voice Tune Primary LED"),
+                        ("voice_tune_end", "Voice Tune Secondary LED"),
                     ))
                 dual_specs.extend([
                     (
-                        "Headphone Mode Colors",
-                        "Outer dial ring and inner headphone level ring",
-                        [
-                            ("hp", "Headphone Outer LED", "Outer"),
-                            ("hp_inner", "Headphone Inner LED", "Inner"),
-                        ],
+                        "Headphone Mode",
+                        "Headphone level ring and dial ring",
+                        ("hp_inner", "Headphone Primary LED"),
+                        ("hp", "Headphone Secondary LED"),
                     ),
                     (
-                        "Monitor Mix Mode Color",
-                        "Inner ring color when adjusting Mic / PC balance",
-                        [("mix", "Monitor Mix Inner LED", "Inner")],
+                        "Monitor Mix Mode",
+                        "Ring color when adjusting Mic / PC balance",
+                        ("mix", "Monitor Mix Primary LED"),
+                        None,
                     ),
                 ])
                 if bool(self.elgato_caps.get("has_custom_mute_led", False)):
                     dual_specs.append((
-                        "Mute Indicator Color",
-                        "Inner ring color while microphone is muted",
-                        [("mute", "Mute Indicator Inner LED", "Inner")],
+                        "Mute Indicator",
+                        "Ring color while microphone is muted",
+                        ("mute", "Mute Indicator Primary LED"),
+                        None,
                     ))
 
-                for row_title, row_sub, btn_specs in dual_specs:
+                for row_title, row_sub, primary_spec, secondary_spec in dual_specs:
                     led_row = Adw.ActionRow(title=row_title, subtitle=row_sub)
-                    btn_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-                    btn_box.set_valign(Gtk.Align.CENTER)
-                    for m_key, b_title, chip_lbl in btn_specs:
-                        led_btn = LEDColorButton(
-                            self.hardware_mgr, m_key, title=b_title, chip_label=chip_lbl
+                    p_key, p_title = primary_spec
+                    p_btn = LEDColorButton(
+                        self.hardware_mgr, p_key, title=p_title, pill_style=True
+                    )
+                    self._led_buttons.append(p_btn)
+
+                    if secondary_spec is not None:
+                        s_key, s_title = secondary_spec
+                        s_widget = LEDColorButton(
+                            self.hardware_mgr, s_key, title=s_title, pill_style=True
                         )
-                        led_btn.set_valign(Gtk.Align.CENTER)
-                        btn_box.append(led_btn)
-                        self._led_buttons.append(led_btn)
-                    led_row.add_suffix(btn_box)
+                        self._led_buttons.append(s_widget)
+                    else:
+                        s_widget = Gtk.Label(label="—")
+                        s_widget.add_css_class("led-column-placeholder")
+
+                    led_row.add_suffix(_build_led_columns(p_btn, s_widget))
                     grp_led.add(led_row)
             else:
                 led_mode_rows = [
@@ -664,7 +716,7 @@ class UnifiedDeviceSettingsView(Gtk.Box):
 
                 for mode_key, row_title, row_sub in led_mode_rows:
                     led_row = Adw.ActionRow(title=row_title, subtitle=row_sub)
-                    led_btn = LEDColorButton(self.hardware_mgr, mode_key, title=row_title)
+                    led_btn = LEDColorButton(self.hardware_mgr, mode_key, title=row_title, subtitle=row_sub)
                     led_btn.set_valign(Gtk.Align.CENTER)
                     led_row.add_suffix(led_btn)
                     self._led_buttons.append(led_btn)

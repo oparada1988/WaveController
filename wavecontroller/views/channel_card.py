@@ -1417,13 +1417,13 @@ class ChannelCard(Gtk.Box):
             if bool(self.device_caps.get("has_dual_led_rings", False)):
                 gain_led_row, gain_led_btns = build_dual_led_color_row(
                     self.hardware_mgr,
-                    "gain",
                     "gain_inner",
+                    "gain",
                     "Mic Gain LED Ring:",
-                    "Mic Gain Outer LED",
-                    "Mic Gain Inner LED",
-                    primary_chip="Outer",
-                    secondary_chip="Inner",
+                    "Mic Gain Primary LED",
+                    "Mic Gain Secondary LED",
+                    primary_chip="Primary",
+                    secondary_chip="Secondary",
                     parent_popover=popover,
                 )
                 self.gain_led_btn = gain_led_btns[0]
