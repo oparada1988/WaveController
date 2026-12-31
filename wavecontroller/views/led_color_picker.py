@@ -18,6 +18,18 @@ LED_PALETTE = [
 def _ensure_led_palette_css():
     install_palette_css(LED_PALETTE, "dot-", 7, extra_css=" border: 1px solid rgba(255,255,255,0.2);")
 
+def _format_led_mode_label(mode_key: str) -> str:
+    labels = {
+        "gain": "Mic Gain",
+        "voice_tune": "Voice Tune",
+        "hp": "Headphone",
+        "mix": "Monitor Mix",
+        "mute": "Mute",
+    }
+    key = str(mode_key or "").strip().lower()
+    return labels.get(key, key.replace("_", " ").title())
+
+
 class LEDColorButton(Gtk.MenuButton):
     """
     Compact 32px MenuButton with display-brightness-symbolic icon
@@ -26,14 +38,15 @@ class LEDColorButton(Gtk.MenuButton):
     def __init__(self, hardware_mgr, mode_key: str, title: str = "Hardware LED Ring Color", parent_popover: Gtk.Popover = None):
         super().__init__()
         self.hardware_mgr = hardware_mgr
-        self.mode_key = mode_key # "gain", "hp", "mix", "mute"
+        self.mode_key = mode_key # "gain", "voice_tune", "hp", "mix", "mute"
         self.title_text = title
         self.popover = None
         self._rgba_handler_id = None
 
         self.add_css_class("flat")
         self.add_css_class("wave-icon-btn")
-        self.set_tooltip_text(f"{title} ({mode_key.capitalize()} Mode)")
+        mode_lbl = _format_led_mode_label(mode_key)
+        self.set_tooltip_text(f"{title} ({mode_lbl})" if mode_key == "mute" else f"{title} ({mode_lbl} Mode)")
 
         # Button content: Light icon + color indicator dot
         btn_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
@@ -91,7 +104,13 @@ class LEDColorButton(Gtk.MenuButton):
         t_lbl.set_halign(Gtk.Align.START)
         box.append(t_lbl)
 
-        sub_lbl = Gtk.Label(label=f"Active when dial is in {self.mode_key.capitalize()} mode")
+        mode_lbl = _format_led_mode_label(self.mode_key)
+        sub_text = (
+            "Active while microphone is muted"
+            if self.mode_key == "mute"
+            else f"Active when dial is in {mode_lbl} mode"
+        )
+        sub_lbl = Gtk.Label(label=sub_text)
         sub_lbl.add_css_class("mix-header-subtitle")
         sub_lbl.set_halign(Gtk.Align.START)
         box.append(sub_lbl)

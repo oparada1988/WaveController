@@ -528,14 +528,60 @@ class UnifiedDeviceSettingsView(Gtk.Box):
             from .led_color_picker import LEDColorButton
             grp_led = Adw.PreferencesGroup(
                 title="Hardware LED Ring",
-                description="Customize the physical LED ring color for each operating mode"
+                description="Customize the physical LED ring brightness and color for each operating mode"
+                if self.elgato_caps.get("has_led_brightness", False)
+                else "Customize the physical LED ring color for each operating mode",
             )
-            for mode_key, row_title, row_sub in (
+            if hasattr(grp_led, "set_header_suffix") and hasattr(self.hardware_mgr, "reset_led_defaults"):
+                reset_led_btn = Gtk.Button(label="Reset Defaults")
+                reset_led_btn.add_css_class("flat")
+                reset_led_btn.set_valign(Gtk.Align.CENTER)
+                reset_led_btn.set_tooltip_text("Restore factory LED ring colors and brightness")
+                reset_led_btn.connect("clicked", lambda _b: self.hardware_mgr.reset_led_defaults())
+                grp_led.set_header_suffix(reset_led_btn)
+
+            if bool(self.elgato_caps.get("has_led_brightness", False)):
+                curr_bri = (
+                    self.hardware_mgr.get_led_brightness_pct()
+                    if hasattr(self.hardware_mgr, "get_led_brightness_pct")
+                    else 100
+                )
+                self.led_brightness_row = Adw.ActionRow(
+                    title="LED Ring Brightness",
+                    subtitle=f"{curr_bri}%",
+                )
+                self.led_brightness_adj = Gtk.Adjustment(
+                    value=curr_bri, lower=5, upper=100, step_increment=1, page_increment=5
+                )
+                self.led_brightness_slider = Gtk.Scale(
+                    orientation=Gtk.Orientation.HORIZONTAL, adjustment=self.led_brightness_adj
+                )
+                self.led_brightness_slider.set_size_request(180, -1)
+                self.led_brightness_slider.set_valign(Gtk.Align.CENTER)
+                self.led_brightness_slider.set_draw_value(False)
+                self._led_brightness_handler_id = self.led_brightness_slider.connect(
+                    "value-changed", self._on_led_brightness_changed
+                )
+                self.led_brightness_row.add_suffix(self.led_brightness_slider)
+                grp_led.add(self.led_brightness_row)
+
+            led_mode_rows = [
                 ("gain", "Mic Gain Mode Color", "LED ring color when adjusting microphone preamp gain"),
+            ]
+            if bool(self.elgato_caps.get("has_voice_tune_led", False)):
+                led_mode_rows.append(
+                    ("voice_tune", "Voice Tune Mode Color", "LED ring color when adjusting onboard Voice Tune")
+                )
+            led_mode_rows.extend([
                 ("hp", "Headphone Mode Color", "LED ring color when adjusting headphone volume"),
                 ("mix", "Monitor Mix Mode Color", "LED ring color when adjusting Mic / PC balance"),
-                ("mute", "Mute Indicator Color", "LED ring color while microphone is muted"),
-            ):
+            ])
+            if bool(self.elgato_caps.get("has_custom_mute_led", False)):
+                led_mode_rows.append(
+                    ("mute", "Mute Indicator Color", "LED ring color while microphone is muted")
+                )
+
+            for mode_key, row_title, row_sub in led_mode_rows:
                 led_row = Adw.ActionRow(title=row_title, subtitle=row_sub)
                 led_btn = LEDColorButton(self.hardware_mgr, mode_key, title=row_title)
                 led_btn.set_valign(Gtk.Align.CENTER)
@@ -1149,7 +1195,16 @@ class UnifiedDeviceSettingsView(Gtk.Box):
                     self.vol_adj.set_value(val)
 
             if "dial_mode" in changed and hasattr(self, "dial_mode_row"):
-                self.dial_mode_row.set_subtitle(f"Active Mode: {str(changed['dial_mode']).capitalize()}")
+                from ..engine.usb_hardware import format_elgato_dial_mode
+                self.dial_mode_row.set_subtitle(f"Active Mode: {format_elgato_dial_mode(changed['dial_mode'])}")
+
+            if "led_brightness_pct" in changed and hasattr(self, "led_brightness_adj") and hasattr(self, "led_brightness_slider"):
+                val = max(5, min(100, int(round(float(changed["led_brightness_pct"])))))
+                if int(round(self.led_brightness_adj.get_value())) != val:
+                    with blocked_handler(self.led_brightness_slider, getattr(self, "_led_brightness_handler_id", None)):
+                        self.led_brightness_adj.set_value(val)
+                if hasattr(self, "led_brightness_row"):
+                    self.led_brightness_row.set_subtitle(f"{val}%")
 
             if active_in_idx is not None:
                 if "phantom_power" in in_src and hasattr(self, "phantom_row"):
@@ -1359,6 +1414,16 @@ class UnifiedDeviceSettingsView(Gtk.Box):
 
         dialog.connect("response", _on_response)
         dialog.present()
+
+    def _on_led_brightness_changed(self, scale):
+        if getattr(self, "_syncing_from_hw", False):
+            return
+        if hasattr(self, "led_brightness_adj"):
+            val = max(5, min(100, int(round(self.led_brightness_adj.get_value()))))
+            if hasattr(self, "led_brightness_row"):
+                self.led_brightness_row.set_subtitle(f"{val}%")
+            if hasattr(self.hardware_mgr, "set_led_brightness_pct"):
+                self.hardware_mgr.set_led_brightness_pct(val)
 
     def _on_gain_changed(self, scale):
         if getattr(self, "_syncing_from_hw", False):

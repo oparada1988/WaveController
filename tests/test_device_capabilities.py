@@ -29,7 +29,8 @@ from wavecontroller.views.fx_sidebar import FXSidebar
 
 def test_elgato_profile_capability_truth_table():
     """Every Elgato profile must declare accurate physical hardware capabilities."""
-    expected_rgb = {PROFILE_WAVE_XLR.key}
+    expected_rgb = {PROFILE_WAVE_XLR.key, PROFILE_WAVE_XLR_MK2.key}
+    expected_mk2_led = {PROFILE_WAVE_XLR_MK2.key}
     expected_phantom = {
         PROFILE_WAVE_XLR.key,
         PROFILE_WAVE_XLR_MK2.key,
@@ -56,6 +57,9 @@ def test_elgato_profile_capability_truth_table():
         caps = prof.capabilities
         assert caps["is_elgato"] is True
         assert caps["has_rgb_led"] is (prof.key in expected_rgb), prof.key
+        assert caps["has_led_brightness"] is (prof.key in expected_mk2_led), prof.key
+        assert caps["has_voice_tune_led"] is (prof.key in expected_mk2_led), prof.key
+        assert caps["has_custom_mute_led"] is (prof.key in expected_mk2_led), prof.key
         assert caps["has_phantom"] is (prof.key in expected_phantom), prof.key
         assert caps["has_dial_modes"] is (prof.key in expected_dial), prof.key
         assert caps["has_monitor_mix"] is (prof.key not in expected_no_mix), prof.key

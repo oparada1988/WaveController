@@ -536,3 +536,230 @@ def test_wave_xlr_pro_per_input_phantom_power_gain_and_dsp_isolation():
                 dev.disconnect()
         finally:
             srv.stop()
+
+
+def test_wave_xlr_mk2_bgrw_and_brightness_helpers():
+    from wavecontroller.engine.elgato_wave import (
+        MK2_LED_FACTORY_DEFAULT_61,
+        decode_mk2_bgrw,
+        decode_mk2_led_block,
+        encode_mk2_bgrw,
+        mk2_brightness_byte_to_pct,
+        mk2_brightness_pct_to_byte,
+    )
+
+    # Pure White & neutral grayscale use the dedicated White LED die (0, 0, 0, W)
+    assert encode_mk2_bgrw("#FFFFFF") == bytes([0x00, 0x00, 0x00, 0xFF])
+    assert decode_mk2_bgrw(bytes([0x00, 0x00, 0x00, 0xFF])) == "#FFFFFF"
+    assert encode_mk2_bgrw("#000000") == bytes([0x00, 0x00, 0x00, 0x00])
+    assert decode_mk2_bgrw(bytes([0x00, 0x00, 0x00, 0x00])) == "#000000"
+
+    # Hardware-verified BGRW channel order (Cyan=FF FF 00 00, Magenta=FF 00 FF 00, Red=00 00 FF 00, Green=00 FF 00 00)
+    assert encode_mk2_bgrw("#00FFFF") == bytes([0xFF, 0xFF, 0x00, 0x00])
+    assert decode_mk2_bgrw(bytes([0xFF, 0xFF, 0x00, 0x00])) == "#00FFFF"
+    assert encode_mk2_bgrw("#FF00FF") == bytes([0xFF, 0x00, 0xFF, 0x00])
+    assert decode_mk2_bgrw(bytes([0xFF, 0x00, 0xFF, 0x00])) == "#FF00FF"
+    assert encode_mk2_bgrw("#FF0000") == bytes([0x00, 0x00, 0xFF, 0x00])
+    assert encode_mk2_bgrw("#00FF00") == bytes([0x00, 0xFF, 0x00, 0x00])
+    assert encode_mk2_bgrw("#FFBF0F") == bytes([0x0F, 0xBF, 0xFF, 0x00])
+
+    # Brightness 5..100% <-> 0x08..0xFF clamping & monotonicity
+    assert mk2_brightness_pct_to_byte(100) == 0xFF
+    assert mk2_brightness_pct_to_byte(5) == 0x08
+    assert mk2_brightness_pct_to_byte(0) == 0x08
+    assert mk2_brightness_byte_to_pct(0xFF) == 100
+    assert mk2_brightness_byte_to_pct(0x08) == 5
+    assert mk2_brightness_byte_to_pct(0x00) == 5
+    assert 20 <= mk2_brightness_byte_to_pct(0x40) <= 30
+
+    # Factory 61-byte dump decodes cleanly
+    assert len(MK2_LED_FACTORY_DEFAULT_61) == 61
+    dec = decode_mk2_led_block(MK2_LED_FACTORY_DEFAULT_61)
+    assert dec["led_brightness_pct"] == 100
+    assert dec["dial_mode"] == "gain"
+    assert dec["led_colors"] == {
+        "mute": "#FF0000",
+        "gain": "#FFFFFF",
+        "hp": "#FFFFFF",
+        "mix": "#FFFFFF",
+        "voice_tune": "#FFBF0F",
+    }
+
+
+def test_wave_xlr_mk2_led_block_fw1015_fw100_dial_sync_and_mute_isolation():
+    """
+    End-to-end register verification of Wave XLR MK.2 Block 0x0016 across:
+      - FW 1.0.15 (61 bytes): BGRW mode slots, brightness, dial mode (1..4), factory reset, unowned byte preservation
+      - FW 1.0.0 (51 bytes): 51-byte boundary safety & Voice Tune gating
+      - Dial-mode poll safety (never calls Gen-1 read_config() on MK.2)
+      - MK.2 hardware mute sync always mutes Mic (never Headphones even in HP/Mix/Voice Tune dial mode)
+      - XLR Dock MK.2 remains strictly has_rgb_led=False with no Block 0x0016 reads
+    """
+    from wavecontroller.engine import elgato_wave as ew
+
+    with tempfile.TemporaryDirectory(prefix="wc-mk2-led-") as tmpdir:
+        sock = os.path.join(tmpdir, "emu-mk2-led.sock")
+        sim = ElgatoProtocolSimulator(profile_key="wave_xlr_mk2", fw_version="1.0.15")
+        srv = ElgatoEmulatorServer(sim, sock_path=sock)
+        srv.start()
+        try:
+            with mock.patch.dict(os.environ, {"WAVECONTROLLER_EMU_SOCK": sock}):
+                dev = ew.ElgatoWaveFxMk2Device(ew.PROFILE_WAVE_XLR_MK2)
+                assert dev.connect() is True
+                assert dev._has_led_block is True
+                assert dev._led_len == 61
+
+                st0 = dev.get_all_state()
+                assert st0["capabilities"]["has_rgb_led"] is True
+                assert st0["capabilities"]["has_led_brightness"] is True
+                assert st0["capabilities"]["has_voice_tune_led"] is True
+                assert st0["capabilities"]["has_custom_mute_led"] is True
+                assert st0["dial_mode"] == "gain"
+                assert st0["led_brightness_pct"] == 100
+                assert st0["led_colors"]["mute"] == "#FF0000"
+                assert st0["led_colors"]["voice_tune"] == "#FFBF0F"
+
+                factory_before = bytes(sim._mk2_blocks[ew.MK2_BLOCK_LED])
+
+                # 1. Updating ONLY "mix" must preserve unedited factory two-tone gradients
+                #    (Gain VU green at 15..18, HP B green at 23..26, Voice Tune end at 55..58)
+                dev.set_led_colors({"mix": "#00E5FF"})
+                blk = bytes(sim._mk2_blocks[ew.MK2_BLOCK_LED])
+                assert blk[27:31] == ew.encode_mk2_bgrw("#00E5FF")
+                assert blk[15:19] == factory_before[15:19]  # Gain VU factory green untouched
+                assert blk[23:27] == factory_before[23:27]  # HP B factory green untouched
+                assert blk[55:59] == factory_before[55:59]  # Voice Tune end untouched
+
+                # 2. Customize all remaining modes + brightness
+                dev.set_led_colors({
+                    "gain": "#2ECC71",
+                    "voice_tune": "#9146FF",
+                    "hp": "#FFB703",
+                    "mute": "#F72585",
+                })
+                dev.set_led_brightness_pct(25)
+
+                blk = bytes(sim._mk2_blocks[ew.MK2_BLOCK_LED])
+                assert len(blk) == 61
+                assert blk[0] == ew.mk2_brightness_pct_to_byte(25)
+                assert blk[3:7] == ew.encode_mk2_bgrw("#F72585")
+                assert blk[11:15] == ew.encode_mk2_bgrw("#2ECC71")
+                assert blk[15:19] == ew.encode_mk2_bgrw("#2ECC71")
+                assert blk[19:23] == ew.encode_mk2_bgrw("#FFB703")
+                assert blk[23:27] == ew.encode_mk2_bgrw("#FFB703")
+                assert blk[27:31] == ew.encode_mk2_bgrw("#00E5FF")
+                assert blk[51:55] == ew.encode_mk2_bgrw("#9146FF")
+                assert blk[55:59] == ew.encode_mk2_bgrw("#9146FF")
+
+                # Unowned firmware bytes MUST remain bit-for-bit identical to factory!
+                assert blk[1:3] == factory_before[1:3]
+                assert blk[7:11] == factory_before[7:11]
+                assert blk[31:51] == factory_before[31:51]
+                assert blk[59] == factory_before[59]
+
+                st1 = dev.get_all_state()
+                assert st1["led_brightness_pct"] == 25
+                assert st1["led_colors"] == {
+                    "mute": "#F72585",
+                    "gain": "#2ECC71",
+                    "hp": "#FFB703",
+                    "mix": "#00E5FF",
+                    "voice_tune": "#9146FF",
+                }
+
+                # 3. Live dial mode round-trip across all 4 hardware modes (0x01..0x04)
+                for mode_name, expected_byte in (
+                    ("voice_tune", 0x02),
+                    ("hp", 0x03),
+                    ("mix", 0x04),
+                    ("gain", 0x01),
+                ):
+                    dev.set_dial_mode(mode_name)
+                    assert sim._mk2_blocks[ew.MK2_BLOCK_LED][60] == expected_byte
+                    assert dev.get_dial_mode() == mode_name
+                    assert dev.get_all_state()["dial_mode"] == mode_name
+
+                # Hardware-initiated dial switch reflected immediately in get_all_state()
+                sim.set_control("dial_mode", "hp")
+                assert dev.get_all_state()["dial_mode"] == "hp"
+
+                # Verify ElgatoManager._poll_loop handles MK.2 dial_mode changes without calling Gen-1 read_config()
+                poll_mgr = ew.ElgatoManager()
+                poll_mgr.active_device = dev
+                poll_events = []
+                poll_mgr.on_state_changed = lambda c, ch: poll_events.append(dict(ch))
+                calls = [0]
+
+                def _controlled_sleep(_sec):
+                    calls[0] += 1
+                    if calls[0] == 2:
+                        sim.set_control("dial_mode", "voice_tune")
+                    elif calls[0] >= 3:
+                        poll_mgr._stop_poll = True
+
+                with mock.patch("wavecontroller.engine.elgato_wave.time.sleep", side_effect=_controlled_sleep), \
+                     mock.patch.object(dev, "read_config", side_effect=AssertionError("Gen-1 read_config must NEVER run on MK.2!")):
+                    poll_mgr._poll_loop()
+                assert any(ev.get("dial_mode") == "voice_tune" for ev in poll_events)
+                assert dev._steady_dial_mode == "voice_tune"
+
+                # 4. Reset LED defaults restores exact factory colors + 100% brightness while preserving dial mode (voice_tune)
+                dev.reset_led_defaults()
+                blk_reset = bytes(sim._mk2_blocks[ew.MK2_BLOCK_LED])
+                assert blk_reset[:60] == factory_before[:60]
+                assert blk_reset[60] == 0x02  # active dial_mode "voice_tune" preserved!
+
+                # 5. USBHardwareManager integration: custom mute allowed on MK.2, hardware mute in HP mode mutes MIC only
+                mgr = uh.USBHardwareManager()
+                mgr.device_type = "elgato"
+                mgr.device_name = "Elgato Wave XLR MK.2"
+                pw_mock = mock.Mock()
+                mgr.pipewire_mgr = pw_mock
+                with mock.patch.object(uh.elgato_manager, "get_device", return_value=dev), \
+                     mock.patch.object(uh.config_manager, "set"), \
+                     mock.patch("wavecontroller.engine.usb_hardware.subprocess.run"):
+                    mgr.set_led_color("mute", "#9146FF")
+                    assert mgr.get_led_color("mute") == "#9146FF"
+                    assert bytes(sim._mk2_blocks[ew.MK2_BLOCK_LED])[3:7] == ew.encode_mk2_bgrw("#9146FF")
+
+                    # Simulate hardware mute tap while dial is in "hp" mode on MK.2 -> MUST mute mic, NOT output mix!
+                    curr_state = dev.get_all_state()
+                    curr_state["dial_mode"] = "hp"
+                    curr_state["mute"] = True
+                    mgr._on_elgato_hardware_sync(curr_state, {"mute": True})
+                    assert pw_mock.set_channel_master_mute.called
+                    assert not pw_mock.set_mix_master_mute.called
+
+                dev.disconnect()
+
+                # 6. Legacy FW 1.0.0 (51-byte Block 0x0016): safe 51B writes & Voice Tune LED gated off
+                assert sim.select_model("wave_xlr_mk2", fw_version="1.0.0") is True
+                dev_old = ew.ElgatoWaveFxMk2Device(ew.PROFILE_WAVE_XLR_MK2)
+                assert dev_old.connect() is True
+                assert dev_old._has_led_block is True
+                assert dev_old._led_len == 51
+                st_old = dev_old.get_all_state()
+                assert st_old["capabilities"]["has_rgb_led"] is True
+                assert st_old["capabilities"]["has_led_brightness"] is True
+                assert st_old["capabilities"]["has_voice_tune_led"] is False
+
+                dev_old.set_led_colors({"gain": "#00E5FF", "voice_tune": "#9146FF"})
+                dev_old.set_led_brightness_pct(50)
+                dev_old.set_dial_mode("hp")  # Safe no-op on 51B firmware
+                assert len(sim._mk2_blocks[ew.MK2_BLOCK_LED]) == 51
+                assert bytes(sim._mk2_blocks[ew.MK2_BLOCK_LED])[11:15] == ew.encode_mk2_bgrw("#00E5FF")
+                assert dev_old.get_all_state()["led_brightness_pct"] == 50
+                dev_old.disconnect()
+
+                # 7. XLR Dock MK.2 must NOT touch Block 0x0016 and must report has_rgb_led=False
+                assert sim.select_model("xlr_dock_mk2", fw_version="1.0.15") is True
+                assert ew.MK2_BLOCK_LED not in sim._mk2_blocks
+                dev_dock = ew.ElgatoWaveFxMk2Device(ew.PROFILE_XLR_DOCK_MK2)
+                assert dev_dock.connect() is True
+                assert dev_dock._has_led_block is False
+                st_dock = dev_dock.get_all_state()
+                assert st_dock["capabilities"]["has_rgb_led"] is False
+                assert st_dock["capabilities"]["has_led_brightness"] is False
+                dev_dock.disconnect()
+        finally:
+            srv.stop()

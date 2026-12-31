@@ -70,11 +70,35 @@ MK2_BLOCK_METERS = 0x0002
 MK2_BLOCK_SETTINGS = 0x0004
 MK2_BLOCK_HP = 0x0005
 MK2_BLOCK_STATUS = 0x0006
+MK2_BLOCK_LED = 0x0016
 
 MK2_IDENTITY_LEN = 117
 MK2_CROSSFADE_LEN = 6
 MK2_SETTINGS_LEN = 38
 MK2_HP_LEN = 2
+MK2_LED_LEN_FW100 = 51
+MK2_LED_LEN_FW1015 = 61
+
+# Block 0x0016 verified byte offsets (Elgato Wave XLR MK.2, 4-byte BGRW LED encoding)
+MK2_LED_BRIGHTNESS_MIN = 0x08
+MK2_LED_BRIGHTNESS_MAX = 0xFF
+MK2_LED_OFF_BRIGHTNESS = 0
+MK2_LED_OFF_MUTE = 3         # 4B BGRW: Mute indicator ring (factory #FF0000)
+MK2_LED_OFF_GAIN_ARC = 11    # 4B BGRW: Mode 1 (0x01) Mic Gain — dial arc (factory White W)
+MK2_LED_OFF_GAIN_VU = 15     # 4B BGRW: Mode 1 (0x01) Mic Gain — resting / VU meter (factory #00FF00)
+MK2_LED_OFF_HP_A = 19        # 4B BGRW: Mode 3 (0x03) Headphone — ring color A (factory White W)
+MK2_LED_OFF_HP_B = 23        # 4B BGRW: Mode 3 (0x03) Headphone — ring color B (factory #00FF00)
+MK2_LED_OFF_MIX = 27         # 4B BGRW: Mode 4 (0x04) Monitor Mix — ring color (factory White W)
+MK2_LED_OFF_VT_START = 51    # 4B BGRW: Mode 2 (0x02) Voice Tune — gradient start (FW >= 1.0.15, #FFBF0F)
+MK2_LED_OFF_VT_END = 55      # 4B BGRW: Mode 2 (0x02) Voice Tune — gradient end (FW >= 1.0.15, #FF2B00)
+MK2_LED_OFF_DIAL_MODE = 60   # 1B: Active dial mode (FW >= 1.0.15: 1=gain, 2=voice_tune, 3=hp, 4=mix)
+
+# Hardware-verified factory Block 0x0016 dump from Elgato Wave XLR MK.2 (FW 1.0.15)
+MK2_LED_FACTORY_DEFAULT_61 = bytes.fromhex(
+    "FF FF FF 00 00 FF 00 00 37 FF 00 00 00 00 FF 00 FF 00 00 00 00 00 FF 00 FF 00 00 00 00 00 FF "
+    "00 00 00 00 00 00 00 FF 00 00 00 FF 00 FF 00 00 00 00 FF 00 0F BF FF 00 00 2B FF 00 FF 01"
+)
+MK2_LED_FACTORY_DEFAULT_51 = MK2_LED_FACTORY_DEFAULT_61[:MK2_LED_LEN_FW100]
 
 # Block 0x0004 byte 1 flags
 MK2_FLAG_MUTE = 0x01
@@ -209,6 +233,105 @@ def encode_mk2_dynamics(block: bytearray, expander: Optional[Dict[str, Any]] = N
             struct.pack_into("<H", block, 15, max(10, min(2000, int(round(float(compressor["release_ms"]))))))
         if "makeup_db" in compressor:
             block[17] = max(0, min(24, int(round(float(compressor["makeup_db"])))))
+
+
+def encode_mk2_bgrw(hex_color: str) -> bytes:
+    """
+    Encodes a '#RRGGBB' hex color into the 4-byte BGRW tuple used by MK.2 Block 0x0016.
+    Neutral white/grayscale (R == G == B) drives the dedicated White LED die (0, 0, 0, W)
+    matching factory Wave XLR MK.2 firmware (`00 00 00 FF`).
+    """
+    h = str(hex_color or "#FFFFFF").strip().lstrip("#")
+    if len(h) != 6:
+        return b"\x00\x00\x00\xFF"
+    try:
+        r = max(0, min(255, int(h[0:2], 16)))
+        g = max(0, min(255, int(h[2:4], 16)))
+        b = max(0, min(255, int(h[4:6], 16)))
+    except ValueError:
+        return b"\x00\x00\x00\xFF"
+    if r == g == b:
+        return bytes((0, 0, 0, r))
+    return bytes((b, g, r, 0))
+
+
+def decode_mk2_bgrw(raw: bytes) -> str:
+    """Decodes a 4-byte BGRW LED slot from MK.2 Block 0x0016 into a '#RRGGBB' hex string."""
+    if not raw or len(raw) < 4:
+        return "#FFFFFF"
+    b, g, r, w = int(raw[0]), int(raw[1]), int(raw[2]), int(raw[3])
+    if r == 0 and g == 0 and b == 0 and w > 0:
+        return f"#{w:02X}{w:02X}{w:02X}"
+    if w > 0:
+        r = min(255, r + w)
+        g = min(255, g + w)
+        b = min(255, b + w)
+    return f"#{r:02X}{g:02X}{b:02X}"
+
+
+def mk2_brightness_pct_to_byte(pct: int) -> int:
+    """Maps UI brightness percentage (5..100%) to hardware Block 0x0016 byte[0] (0x08..0xFF)."""
+    p = max(5, min(100, int(round(float(pct)))))
+    span = float(MK2_LED_BRIGHTNESS_MAX - MK2_LED_BRIGHTNESS_MIN)
+    return max(
+        MK2_LED_BRIGHTNESS_MIN,
+        min(MK2_LED_BRIGHTNESS_MAX, int(round(MK2_LED_BRIGHTNESS_MIN + (p - 5) / 95.0 * span))),
+    )
+
+
+def mk2_brightness_byte_to_pct(raw_byte: int) -> int:
+    """Maps hardware Block 0x0016 byte[0] (0x08..0xFF) to UI brightness percentage (5..100%)."""
+    b = max(MK2_LED_BRIGHTNESS_MIN, min(MK2_LED_BRIGHTNESS_MAX, int(raw_byte)))
+    span = float(MK2_LED_BRIGHTNESS_MAX - MK2_LED_BRIGHTNESS_MIN)
+    return max(5, min(100, int(round(5.0 + (b - MK2_LED_BRIGHTNESS_MIN) / span * 95.0))))
+
+
+def decode_mk2_led_block(block: bytes, vol_select_map: Optional[Dict[int, str]] = None) -> Dict[str, Any]:
+    """Decodes LED brightness, per-mode colors, and live active dial mode from MK.2 Block 0x0016."""
+    if not block or len(block) < MK2_LED_LEN_FW100:
+        return {}
+    mode_map = vol_select_map or {0x01: "gain", 0x02: "voice_tune", 0x03: "hp", 0x04: "mix"}
+    colors: Dict[str, str] = {
+        "mute": decode_mk2_bgrw(block[MK2_LED_OFF_MUTE:MK2_LED_OFF_MUTE + 4]),
+        "gain": decode_mk2_bgrw(block[MK2_LED_OFF_GAIN_ARC:MK2_LED_OFF_GAIN_ARC + 4]),
+        "hp": decode_mk2_bgrw(block[MK2_LED_OFF_HP_A:MK2_LED_OFF_HP_A + 4]),
+        "mix": decode_mk2_bgrw(block[MK2_LED_OFF_MIX:MK2_LED_OFF_MIX + 4]),
+    }
+    dial_mode = "gain"
+    if len(block) >= MK2_LED_LEN_FW1015:
+        colors["voice_tune"] = decode_mk2_bgrw(block[MK2_LED_OFF_VT_START:MK2_LED_OFF_VT_START + 4])
+        dial_mode = mode_map.get(int(block[MK2_LED_OFF_DIAL_MODE]), "gain")
+    return {
+        "led_brightness_pct": mk2_brightness_byte_to_pct(block[MK2_LED_OFF_BRIGHTNESS]),
+        "led_colors": colors,
+        "dial_mode": dial_mode,
+    }
+
+
+def encode_mk2_led_colors(block: bytearray, colors: Dict[str, str]):
+    """
+    Updates only the requested LED mode slots inside MK.2 Block 0x0016 in-place,
+    strictly preserving all unowned firmware bytes (1..2, 7..10, 31..50, 59, 60)
+    and any unedited mode slots.
+    """
+    if len(block) < MK2_LED_LEN_FW100 or not colors:
+        return
+    if "mute" in colors:
+        block[MK2_LED_OFF_MUTE:MK2_LED_OFF_MUTE + 4] = encode_mk2_bgrw(colors["mute"])
+    if "gain" in colors:
+        bgrw = encode_mk2_bgrw(colors["gain"])
+        block[MK2_LED_OFF_GAIN_ARC:MK2_LED_OFF_GAIN_ARC + 4] = bgrw
+        block[MK2_LED_OFF_GAIN_VU:MK2_LED_OFF_GAIN_VU + 4] = bgrw
+    if "hp" in colors:
+        bgrw = encode_mk2_bgrw(colors["hp"])
+        block[MK2_LED_OFF_HP_A:MK2_LED_OFF_HP_A + 4] = bgrw
+        block[MK2_LED_OFF_HP_B:MK2_LED_OFF_HP_B + 4] = bgrw
+    if "mix" in colors:
+        block[MK2_LED_OFF_MIX:MK2_LED_OFF_MIX + 4] = encode_mk2_bgrw(colors["mix"])
+    if "voice_tune" in colors and len(block) >= MK2_LED_LEN_FW1015:
+        bgrw = encode_mk2_bgrw(colors["voice_tune"])
+        block[MK2_LED_OFF_VT_START:MK2_LED_OFF_VT_START + 4] = bgrw
+        block[MK2_LED_OFF_VT_END:MK2_LED_OFF_VT_END + 4] = bgrw
 
 # libusb C API initialization
 _lib = None
@@ -347,6 +470,7 @@ class ElgatoProfile:
     @property
     def capabilities(self) -> Dict[str, Any]:
         is_mk2_fx = bool(self.supports_hw_dsp and self.protocol == "mk2_wavefx")
+        has_mk2_led = bool(self.protocol == "mk2_wavefx" and self.off_rgb_ring is not None)
         return {
             "is_elgato": True,
             "profile_key": self.key,
@@ -362,6 +486,9 @@ class ElgatoProfile:
             "has_low_z": self.off_low_z is not None,
             "has_monitor_mix": self.off_monitor_mix is not None,
             "has_rgb_led": self.off_rgb_ring is not None,
+            "has_led_brightness": has_mk2_led,
+            "has_voice_tune_led": has_mk2_led,
+            "has_custom_mute_led": has_mk2_led,
             "has_dial_modes": self.off_vol_select is not None,
             "input_channels": int(self.input_channels),
             "output_channels": int(self.output_channels),
@@ -449,13 +576,13 @@ PROFILE_WAVE_XLR_MK2 = ElgatoProfile(
     off_hp_vol=0,
     hp_fmt="B",
     hp_scale=4.0,
-    off_vol_select=14,
-    vol_select_map={0x01: "gain", 0x02: "hp", 0x03: "mix"},
+    off_vol_select=MK2_LED_OFF_DIAL_MODE,
+    vol_select_map={0x01: "gain", 0x02: "voice_tune", 0x03: "hp", 0x04: "mix"},
     off_low_z=1,
     off_monitor_mix=0,
     mix_max=200,
-    off_rgb_mute=None,
-    off_rgb_ring=None,
+    off_rgb_mute=MK2_LED_OFF_MUTE,
+    off_rgb_ring=MK2_LED_OFF_GAIN_ARC,
     claim_interface=3,
     icon_name="ElgatoWaveXLRMK2.png",
     symbolic_icon="elgato-wave-xlr-mk2-symbolic",
@@ -900,6 +1027,9 @@ NON_ELGATO_CAPABILITIES: Dict[str, Any] = {
     "has_low_z": False,
     "has_monitor_mix": False,
     "has_rgb_led": False,
+    "has_led_brightness": False,
+    "has_voice_tune_led": False,
+    "has_custom_mute_led": False,
     "has_dial_modes": False,
     "input_channels": 1,
     "output_channels": 1,
@@ -955,8 +1085,10 @@ class ElgatoWaveDevice:
             "gain": "#FFFFFF",
             "hp": "#2ECC71",
             "mix": "#FF9500",
+            "voice_tune": "#FFBF0F",
             "mute": "#FF0000"
         }
+        self._led_brightness_pct: int = 100
         self._last_raw_hw_mute: Optional[bool] = None
         self._consecutive_errors: int = 0
         self._backoff_until: float = 0.0
@@ -1853,6 +1985,8 @@ class ElgatoWaveFxMk2Device(ElgatoWaveDevice):
         self._fw_tuple: Tuple[int, int, int] = (0, 0, 0)
         self._limiter_mode: bool = False  # True on FW >= 1.0.15 (0x10 ClipGuard OFF, 0x04 Gain Lock)
         self._hw_gain_lock: bool = False
+        self._has_led_block: bool = False
+        self._led_len: int = MK2_LED_LEN_FW1015
 
     def _vendor_transfer(self, rt: int, wvalue: int, buf, length: int, timeout_ms: int = 800) -> int:
         if self._emu_mode:
@@ -1993,6 +2127,22 @@ class ElgatoWaveFxMk2Device(ElgatoWaveDevice):
         except Exception:
             pass
 
+        # Probe Block 0x0016 LED ring / brightness / dial-mode register on verified RGB-ring MK.2 models
+        self._has_led_block = False
+        self._led_len = MK2_LED_LEN_FW1015 if self._limiter_mode else MK2_LED_LEN_FW100
+        if self.profile.off_rgb_ring is not None:
+            try:
+                led_raw = self._read_block(MK2_BLOCK_LED, self._led_len, min_used=MK2_LED_LEN_FW100, is_probing=True)
+                self._led_len = len(led_raw)
+                self._has_led_block = self._led_len >= MK2_LED_LEN_FW100
+                decoded_led = decode_mk2_led_block(led_raw, self.profile.vol_select_map)
+                if decoded_led:
+                    self._led_colors.update(decoded_led.get("led_colors") or {})
+                    self._led_brightness_pct = int(decoded_led.get("led_brightness_pct", 100))
+                    self._steady_dial_mode = str(decoded_led.get("dial_mode", "gain"))
+            except Exception as e:
+                log.debug(f"[ElgatoWave.MK2] LED Block 0x0016 probe note: {e}")
+
         self.dev_info = {
             "name": self.profile.display_name,
             "profile_key": self.profile.key,
@@ -2003,7 +2153,8 @@ class ElgatoWaveFxMk2Device(ElgatoWaveDevice):
         }
         log.info(
             f"Elgato {self.profile.display_name} (Wave FX MK.2) Info -> FW: {fw_ver}, Serial: {serial} "
-            f"(wIndex=0x{self._active_windex:04X}, limiter_mode={self._limiter_mode})"
+            f"(wIndex=0x{self._active_windex:04X}, limiter_mode={self._limiter_mode}, "
+            f"led_block={self._led_len if self._has_led_block else 0}B)"
         )
         return True
 
@@ -2350,16 +2501,112 @@ class ElgatoWaveFxMk2Device(ElgatoWaveDevice):
         except Exception as e:
             log.warning(f"Failed to set MK.2 monitor mix: {e}")
 
+    # --- LED Ring Customization, Brightness, & Active Dial Mode (Block 0x0016) ---
     def get_dial_mode(self) -> str:
-        return "gain"
+        if self._has_led_block and self._led_len >= MK2_LED_LEN_FW1015:
+            try:
+                blk = self._read_block(MK2_BLOCK_LED, self._led_len, min_used=MK2_LED_LEN_FW1015)
+                mode = self.profile.vol_select_map.get(int(blk[MK2_LED_OFF_DIAL_MODE]), self._steady_dial_mode)
+                self._steady_dial_mode = mode
+                return mode
+            except Exception:
+                pass
+        return self._steady_dial_mode
 
     def set_dial_mode(self, mode: str, permanent: bool = True):
-        pass
+        if not (self._has_led_block and self._led_len >= MK2_LED_LEN_FW1015):
+            return
+        rev = {v: k for k, v in self.profile.vol_select_map.items()}
+        code = rev.get(str(mode))
+        if code is None:
+            return
+        try:
+            self._modify_block(
+                MK2_BLOCK_LED,
+                self._led_len,
+                MK2_LED_LEN_FW1015,
+                lambda b: b.__setitem__(MK2_LED_OFF_DIAL_MODE, code),
+            )
+            if permanent:
+                self._steady_dial_mode = str(mode)
+            self._last_state["dial_mode"] = str(mode)
+        except Exception as e:
+            log.warning(f"Failed to set MK.2 dial mode: {e}")
+
+    def get_led_brightness_pct(self) -> int:
+        if self._has_led_block:
+            try:
+                blk = self._read_block(MK2_BLOCK_LED, self._led_len, min_used=MK2_LED_LEN_FW100)
+                pct = mk2_brightness_byte_to_pct(blk[MK2_LED_OFF_BRIGHTNESS])
+                self._led_brightness_pct = pct
+                return pct
+            except Exception:
+                pass
+        return int(self._led_brightness_pct)
+
+    def set_led_brightness_pct(self, pct: int):
+        clamped = max(5, min(100, int(round(float(pct)))))
+        self._led_brightness_pct = clamped
+        if not self._has_led_block:
+            return
+        raw_b = mk2_brightness_pct_to_byte(clamped)
+        try:
+            self._modify_block(
+                MK2_BLOCK_LED,
+                self._led_len,
+                MK2_LED_LEN_FW100,
+                lambda b: b.__setitem__(MK2_LED_OFF_BRIGHTNESS, raw_b),
+            )
+            self._last_state["led_brightness_pct"] = clamped
+        except Exception as e:
+            log.warning(f"Failed to set MK.2 LED brightness: {e}")
 
     def set_led_colors(self, colors: Dict[str, str]):
+        if not colors:
+            return
         self._led_colors.update(colors)
+        if not self._has_led_block:
+            return
+        try:
+            self._modify_block(
+                MK2_BLOCK_LED,
+                self._led_len,
+                MK2_LED_LEN_FW100,
+                lambda b: encode_mk2_led_colors(b, colors),
+            )
+            self._last_state["led_colors"] = dict(self._led_colors)
+        except Exception as e:
+            log.warning(f"Failed to set MK.2 LED colors: {e}")
+
+    def reset_led_defaults(self) -> Dict[str, Any]:
+        """Restores factory LED ring colors and 100% brightness while preserving live dial mode and unowned bytes."""
+        if not self._has_led_block:
+            return {"led_colors": dict(self._led_colors), "led_brightness_pct": int(self._led_brightness_pct)}
+        try:
+            def _restore(b: bytearray):
+                f = MK2_LED_FACTORY_DEFAULT_61
+                b[MK2_LED_OFF_BRIGHTNESS] = f[MK2_LED_OFF_BRIGHTNESS]
+                b[MK2_LED_OFF_MUTE:MK2_LED_OFF_MUTE + 4] = f[MK2_LED_OFF_MUTE:MK2_LED_OFF_MUTE + 4]
+                b[MK2_LED_OFF_GAIN_ARC:MK2_LED_OFF_GAIN_VU + 4] = f[MK2_LED_OFF_GAIN_ARC:MK2_LED_OFF_GAIN_VU + 4]
+                b[MK2_LED_OFF_HP_A:MK2_LED_OFF_HP_B + 4] = f[MK2_LED_OFF_HP_A:MK2_LED_OFF_HP_B + 4]
+                b[MK2_LED_OFF_MIX:MK2_LED_OFF_MIX + 4] = f[MK2_LED_OFF_MIX:MK2_LED_OFF_MIX + 4]
+                if len(b) >= MK2_LED_LEN_FW1015:
+                    b[MK2_LED_OFF_VT_START:MK2_LED_OFF_VT_END + 4] = f[MK2_LED_OFF_VT_START:MK2_LED_OFF_VT_END + 4]
+
+            updated = self._modify_block(MK2_BLOCK_LED, self._led_len, MK2_LED_LEN_FW100, _restore)
+            decoded = decode_mk2_led_block(updated, self.profile.vol_select_map)
+            if decoded:
+                self._led_colors.update(decoded.get("led_colors") or {})
+                self._led_brightness_pct = int(decoded.get("led_brightness_pct", 100))
+                self._last_state["led_colors"] = dict(self._led_colors)
+                self._last_state["led_brightness_pct"] = self._led_brightness_pct
+            return {"led_colors": dict(self._led_colors), "led_brightness_pct": int(self._led_brightness_pct)}
+        except Exception as e:
+            log.warning(f"Failed to reset MK.2 LED defaults: {e}")
+            return {"led_colors": dict(self._led_colors), "led_brightness_pct": int(self._led_brightness_pct)}
 
     def apply_mode_color(self, mode: str):
+        # MK.2 firmware stores all mode colors simultaneously in onboard flash (Block 0x0016).
         pass
 
     def turn_off_leds_for_suspend(self):
@@ -2426,6 +2673,20 @@ class ElgatoWaveFxMk2Device(ElgatoWaveDevice):
                 self._steady_mix_pct = mix_pct
                 self._write_block(MK2_BLOCK_CROSSFADE, bytes(xf))
 
+            if self._has_led_block and (led_colors or "led_brightness_pct" in hw_settings):
+                try:
+                    led_blk = self._read_block(MK2_BLOCK_LED, self._led_len, min_used=MK2_LED_LEN_FW100)
+                    if led_colors:
+                        self._led_colors.update(led_colors)
+                        encode_mk2_led_colors(led_blk, led_colors)
+                    if "led_brightness_pct" in hw_settings:
+                        bpct = max(5, min(100, int(round(float(hw_settings["led_brightness_pct"])))))
+                        self._led_brightness_pct = bpct
+                        led_blk[MK2_LED_OFF_BRIGHTNESS] = mk2_brightness_pct_to_byte(bpct)
+                    self._write_block(MK2_BLOCK_LED, bytes(led_blk))
+                except Exception as led_err:
+                    log.debug(f"[ElgatoWave.MK2] LED block apply skipped: {led_err}")
+
             st = self.get_all_state()
             if st.get("connected"):
                 self._last_state.update(st)
@@ -2442,6 +2703,13 @@ class ElgatoWaveFxMk2Device(ElgatoWaveDevice):
             hp = self._read_block(MK2_BLOCK_HP, MK2_HP_LEN, min_used=2)
             xf = self._read_block(MK2_BLOCK_CROSSFADE, MK2_CROSSFADE_LEN, min_used=1)
 
+            led_blk = None
+            if self._has_led_block:
+                try:
+                    led_blk = self._read_block(MK2_BLOCK_LED, self._led_len, min_used=MK2_LED_LEN_FW100)
+                except Exception:
+                    led_blk = None
+
             num_inputs = max(1, int(getattr(self.profile, "input_channels", 1)))
             extra_blocks = []
             for ch_idx in range(1, num_inputs):
@@ -2456,6 +2724,7 @@ class ElgatoWaveFxMk2Device(ElgatoWaveDevice):
                 bytes(s),
                 bytes(hp),
                 bytes(xf),
+                bytes(led_blk) if led_blk is not None else None,
                 tuple(bytes(b) if b is not None else None for b in extra_blocks),
                 self._limiter_mode,
             )
@@ -2469,6 +2738,16 @@ class ElgatoWaveFxMk2Device(ElgatoWaveDevice):
             low_z = bool(hp[1] & MK2_FLAG_LOW_Z) if self.profile.off_low_z is not None else False
             monitor_mix = max(0, min(100, int(round(xf[0] / 2.0))))
 
+            dial_mode = self._steady_dial_mode
+            if led_blk is not None:
+                decoded_led = decode_mk2_led_block(led_blk, self.profile.vol_select_map)
+                if decoded_led:
+                    self._led_colors.update(decoded_led.get("led_colors") or {})
+                    self._led_brightness_pct = int(decoded_led.get("led_brightness_pct", self._led_brightness_pct))
+                    if len(led_blk) >= MK2_LED_LEN_FW1015:
+                        dial_mode = str(decoded_led.get("dial_mode", dial_mode))
+                        self._steady_dial_mode = dial_mode
+
             self._last_raw_hw_mute = ch0["mute"]
             self._mode_mutes["gain"] = ch0["mute"]
 
@@ -2476,6 +2755,10 @@ class ElgatoWaveFxMk2Device(ElgatoWaveDevice):
             caps["has_hw_gain_lock"] = bool(self._limiter_mode)
             caps["has_hw_eq"] = bool(self._limiter_mode)
             caps["has_hw_dynamics_params"] = bool(self._limiter_mode)
+            caps["has_rgb_led"] = bool(self._has_led_block)
+            caps["has_led_brightness"] = bool(self._has_led_block)
+            caps["has_custom_mute_led"] = bool(self._has_led_block)
+            caps["has_voice_tune_led"] = bool(self._has_led_block and self._led_len >= MK2_LED_LEN_FW1015)
 
             input_channels_state = [ch0]
             for s_extra in extra_blocks:
@@ -2497,7 +2780,7 @@ class ElgatoWaveFxMk2Device(ElgatoWaveDevice):
                 "low_cut": ch0["low_cut"],
                 "hp_volume_pct": hp_pct,
                 "monitor_mix_pct": monitor_mix,
-                "dial_mode": "gain",
+                "dial_mode": dial_mode,
                 "low_impedance": low_z,
                 "expander": ch0["expander"],
                 "voice_tune": ch0["voice_tune"],
@@ -2509,6 +2792,7 @@ class ElgatoWaveFxMk2Device(ElgatoWaveDevice):
                 "hw_expander_params": ch0["hw_expander_params"],
                 "hw_compressor_params": ch0["hw_compressor_params"],
                 "led_colors": dict(self._led_colors),
+                "led_brightness_pct": int(self._led_brightness_pct),
                 "mode_mutes": dict(self._mode_mutes),
                 "serial": self.dev_info.get("serial", ""),
                 "fw_version": self.dev_info.get("fw_version", ""),
@@ -2724,17 +3008,18 @@ class ElgatoManager:
                                 is_peeking = False
                                 new_mode = curr["dial_mode"]
                                 dev._steady_dial_mode = new_mode
-                                is_mode_muted = dev.get_mode_mute(new_mode)
-                                try:
-                                    c = dev.read_config()
-                                    c[dev.profile.off_mute] = dev._calc_hw_mute_byte(new_mode)
-                                    dev._apply_led_colors_to_config(c, active_mode=new_mode)
-                                    dev.write_config(c)
-                                    dev._last_raw_hw_mute = bool(c[dev.profile.off_mute])
-                                    dev._last_state["mute"] = is_mode_muted
-                                    self.last_state["mute"] = is_mode_muted
-                                except Exception:
-                                    pass
+                                if getattr(dev.profile, "protocol", "mk1") != "mk2_wavefx":
+                                    is_mode_muted = dev.get_mode_mute(new_mode)
+                                    try:
+                                        c = dev.read_config()
+                                        c[dev.profile.off_mute] = dev._calc_hw_mute_byte(new_mode)
+                                        dev._apply_led_colors_to_config(c, active_mode=new_mode)
+                                        dev.write_config(c)
+                                        dev._last_raw_hw_mute = bool(c[dev.profile.off_mute])
+                                        dev._last_state["mute"] = is_mode_muted
+                                        self.last_state["mute"] = is_mode_muted
+                                    except Exception:
+                                        pass
                                 if self.on_state_changed:
                                     self.on_state_changed(curr, changed)
 
@@ -2749,17 +3034,18 @@ class ElgatoManager:
                                 # User switched mode via knob click
                                 new_mode = curr["dial_mode"]
                                 dev._steady_dial_mode = new_mode
-                                is_mode_muted = dev.get_mode_mute(new_mode)
-                                try:
-                                    c = dev.read_config()
-                                    c[dev.profile.off_mute] = dev._calc_hw_mute_byte(new_mode)
-                                    dev._apply_led_colors_to_config(c, active_mode=new_mode)
-                                    dev.write_config(c)
-                                    dev._last_raw_hw_mute = bool(c[dev.profile.off_mute])
-                                    dev._last_state["mute"] = is_mode_muted
-                                    self.last_state["mute"] = is_mode_muted
-                                except Exception:
-                                    pass
+                                if getattr(dev.profile, "protocol", "mk1") != "mk2_wavefx":
+                                    is_mode_muted = dev.get_mode_mute(new_mode)
+                                    try:
+                                        c = dev.read_config()
+                                        c[dev.profile.off_mute] = dev._calc_hw_mute_byte(new_mode)
+                                        dev._apply_led_colors_to_config(c, active_mode=new_mode)
+                                        dev.write_config(c)
+                                        dev._last_raw_hw_mute = bool(c[dev.profile.off_mute])
+                                        dev._last_state["mute"] = is_mode_muted
+                                        self.last_state["mute"] = is_mode_muted
+                                    except Exception:
+                                        pass
 
                             if self.on_state_changed:
                                 self.on_state_changed(curr, changed)

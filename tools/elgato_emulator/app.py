@@ -307,9 +307,9 @@ def _run_gui(model_key: str, fw_version: Optional[str], sock_path: str) -> int:
             self.mix_row.add_suffix(self.mix_scale)
             grp_panel.add(self.mix_row)
 
-            self._dial_modes = ["gain", "hp", "mix"]
-            self.dial_mode_row = Adw.ComboRow(title="Rotary Knob Active Mode", subtitle="Click knob to cycle Gain / Headphone / Mix")
-            self.dial_mode_row.set_model(Gtk.StringList.new(["Gain", "Headphone", "Monitor Mix"]))
+            self._dial_modes = ["gain", "voice_tune", "hp", "mix"]
+            self.dial_mode_row = Adw.ComboRow(title="Rotary Knob Active Mode", subtitle="Click knob to cycle Gain / Voice Tune / Headphone / Mix")
+            self.dial_mode_row.set_model(Gtk.StringList.new(["Gain", "Voice Tune", "Headphone", "Monitor Mix"]))
             self.dial_mode_row.connect(
                 "notify::selected",
                 lambda r, *_: self._apply_sim_control("dial_mode", self._dial_modes[r.get_selected()])
@@ -511,7 +511,12 @@ def _run_gui(model_key: str, fw_version: Optional[str], sock_path: str) -> int:
                 self.eq_row.set_active(bool(st["hw_eq_enabled"]))
 
                 self.ring_row.set_visible(bool(caps.get("has_rgb_led", False)))
-                self.ring_row.set_subtitle(f"Active Ring Hex: {st.get('ring_color', '#FFFFFF')}")
+                if caps.get("has_led_brightness", False):
+                    self.ring_row.set_subtitle(
+                        f"Active Ring Hex: {st.get('ring_color', '#FFFFFF')} • Brightness: {st.get('led_brightness_pct', 100)}%"
+                    )
+                else:
+                    self.ring_row.set_subtitle(f"Active Ring Hex: {st.get('ring_color', '#FFFFFF')}")
 
                 banks_text = "\n".join(f"{k}: {v}" for k, v in (st.get("raw_banks") or {}).items())
                 self.hex_view.get_buffer().set_text(banks_text)

@@ -41,6 +41,7 @@ from wavecontroller.engine.elgato_wave import (
     MK2_BLOCK_CROSSFADE,
     MK2_BLOCK_HP,
     MK2_BLOCK_IDENTITY,
+    MK2_BLOCK_LED,
     MK2_BLOCK_METERS,
     MK2_BLOCK_SETTINGS,
     MK2_BLOCK_STATUS,
@@ -57,6 +58,12 @@ from wavecontroller.engine.elgato_wave import (
     MK2_GAIN_LOCK_MASK,
     MK2_HP_LEN,
     MK2_IDENTITY_LEN,
+    MK2_LED_FACTORY_DEFAULT_51,
+    MK2_LED_FACTORY_DEFAULT_61,
+    MK2_LED_LEN_FW100,
+    MK2_LED_LEN_FW1015,
+    MK2_LED_OFF_BRIGHTNESS,
+    MK2_LED_OFF_DIAL_MODE,
     MK2_LIMITER_OFF_MASK,
     MK2_SETTINGS_LEN,
     RT_CLASS_IN,
@@ -66,8 +73,11 @@ from wavecontroller.engine.elgato_wave import (
     VREQ_MK2,
     decode_mk2_dynamics,
     decode_mk2_eq,
+    decode_mk2_led_block,
     encode_mk2_dynamics,
     encode_mk2_eq,
+    encode_mk2_led_colors,
+    mk2_brightness_pct_to_byte,
 )
 
 PROFILES_BY_KEY: Dict[str, ElgatoProfile] = {p.key: p for p in ELGATO_PROFILES}
@@ -262,6 +272,10 @@ class ElgatoProtocolSimulator:
                 MK2_BLOCK_HP: hp,
                 MK2_BLOCK_STATUS: status,
             }
+            if p.off_rgb_ring is not None:
+                self._mk2_blocks[MK2_BLOCK_LED] = bytearray(
+                    MK2_LED_FACTORY_DEFAULT_61 if self._mk2_limiter_mode() else MK2_LED_FACTORY_DEFAULT_51
+                )
             for ch_idx in range(1, max(1, int(getattr(p, "input_channels", 1)))):
                 self._mk2_blocks[self._mk2_settings_block_id(ch_idx)] = self._build_default_mk2_settings_block(default_gain)
             self._gen1_config = bytearray()
@@ -338,6 +352,13 @@ class ElgatoProtocolSimulator:
                 ident = self._mk2_blocks.get(MK2_BLOCK_IDENTITY)
                 if ident and len(ident) >= 8:
                     ident[5], ident[6], ident[7] = self.fw_tuple
+                if self.profile.off_rgb_ring is not None and MK2_BLOCK_LED in self._mk2_blocks:
+                    want_len = MK2_LED_LEN_FW1015 if self._mk2_limiter_mode() else MK2_LED_LEN_FW100
+                    cur = self._mk2_blocks[MK2_BLOCK_LED]
+                    if len(cur) < want_len:
+                        cur.extend(MK2_LED_FACTORY_DEFAULT_61[len(cur):want_len])
+                    elif len(cur) > want_len:
+                        self._mk2_blocks[MK2_BLOCK_LED] = bytearray(cur[:want_len])
             else:
                 if len(self._gen1_devinfo) > max(self.profile.devinfo_fw):
                     a, b, c = self.profile.devinfo_fw
@@ -518,6 +539,19 @@ class ElgatoProtocolSimulator:
                 elif control == "monitor_mix_pct":
                     pct = max(0, min(100, int(round(float(value)))))
                     xf[0] = max(0, min(200, int(round(pct * 2.0))))
+                elif control == "dial_mode" and MK2_BLOCK_LED in self._mk2_blocks:
+                    led_blk = self._mk2_blocks[MK2_BLOCK_LED]
+                    if len(led_blk) >= MK2_LED_LEN_FW1015:
+                        rev = {v: k for k, v in p.vol_select_map.items()}
+                        if str(value) in rev:
+                            led_blk[MK2_LED_OFF_DIAL_MODE] = rev[str(value)]
+                elif control == "led_brightness_pct" and MK2_BLOCK_LED in self._mk2_blocks:
+                    self._mk2_blocks[MK2_BLOCK_LED][MK2_LED_OFF_BRIGHTNESS] = mk2_brightness_pct_to_byte(int(round(float(value))))
+                elif control == "ring_color" and MK2_BLOCK_LED in self._mk2_blocks:
+                    led_blk = self._mk2_blocks[MK2_BLOCK_LED]
+                    decoded = decode_mk2_led_block(bytes(led_blk), p.vol_select_map)
+                    active_mode = decoded.get("dial_mode", "gain")
+                    encode_mk2_led_colors(led_blk, {active_mode: str(value)})
             else:
                 c = self._gen1_config
                 if control == "gain_db":
@@ -609,14 +643,22 @@ class ElgatoProtocolSimulator:
                     self._decode_mk2_input_block(self._mk2_blocks[self._mk2_settings_block_id(i)])
                     for i in range(num_inputs)
                 ]
+                led_blk = self._mk2_blocks.get(MK2_BLOCK_LED)
+                decoded_led = decode_mk2_led_block(bytes(led_blk), p.vol_select_map) if led_blk is not None else {}
+                dial_mode = str(decoded_led.get("dial_mode", "gain"))
+                led_colors = dict(decoded_led.get("led_colors") or {})
+                led_brightness_pct = int(decoded_led.get("led_brightness_pct", 100))
+                ring_color = led_colors.get(dial_mode, "#FFFFFF")
                 base.update({
                     "windex": f"0x{self._active_mk2_windex():04X}",
                     **active_in,
                     "hp_volume_pct": hp_pct,
                     "low_impedance": bool(hp[1] & MK2_FLAG_LOW_Z) if p.off_low_z is not None else False,
                     "monitor_mix_pct": max(0, min(100, int(round(xf[0] / 2.0)))),
-                    "dial_mode": "gain",
-                    "ring_color": "#FFFFFF",
+                    "dial_mode": dial_mode,
+                    "ring_color": ring_color,
+                    "led_colors": led_colors,
+                    "led_brightness_pct": led_brightness_pct,
                     "raw_banks": {
                         f"0x{blk:04X}": bytes(buf).hex(" ").upper()
                         for blk, buf in sorted(self._mk2_blocks.items())

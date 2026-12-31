@@ -43,6 +43,7 @@ _HARDWARE_PROFILE_KEYS = (
     "low_cut",
     "low_impedance",
     "led_colors",
+    "led_brightness_pct",
 )
 
 
@@ -267,6 +268,9 @@ class ProfileManager:
             hw_snap["low_impedance"] = bool(getattr(hardware_mgr, "low_impedance_mode", hw_snap.get("low_impedance", False)))
             if hasattr(hardware_mgr, "led_colors") and isinstance(hardware_mgr.led_colors, dict):
                 hw_snap["led_colors"] = copy.deepcopy(hardware_mgr.led_colors)
+            bri_val = getattr(hardware_mgr, "led_brightness_pct", None)
+            if isinstance(bri_val, (int, float)) and not isinstance(bri_val, bool):
+                hw_snap["led_brightness_pct"] = max(5, min(100, int(round(float(bri_val)))))
 
         now_iso = _utc_now_iso()
         return {
@@ -383,7 +387,15 @@ class ProfileManager:
             try:
                 if isinstance(hardware.get("led_colors"), dict):
                     hardware_mgr.led_colors = copy.deepcopy(hardware["led_colors"])
-                    hardware_mgr.led_colors["mute"] = "#FF0000"
+                    caps = (
+                        hardware_mgr.get_elgato_capabilities()
+                        if hasattr(hardware_mgr, "get_elgato_capabilities")
+                        else {}
+                    )
+                    if not isinstance(caps, dict) or not caps.get("has_custom_mute_led", False):
+                        hardware_mgr.led_colors["mute"] = "#FF0000"
+                if "led_brightness_pct" in hardware and hasattr(hardware_mgr, "led_brightness_pct"):
+                    hardware_mgr.led_brightness_pct = max(5, min(100, int(round(float(hardware["led_brightness_pct"])))))
                 hardware_mgr.hardware_gain_db = int(round(float(hardware.get("gain_db", getattr(hardware_mgr, "hardware_gain_db", 45)))))
                 hardware_mgr.headphone_volume = int(round(float(hardware.get("headphone_volume", getattr(hardware_mgr, "headphone_volume", 70)))))
                 hardware_mgr.monitor_mix = int(round(float(hardware.get("monitor_mix", getattr(hardware_mgr, "monitor_mix", 50)))))

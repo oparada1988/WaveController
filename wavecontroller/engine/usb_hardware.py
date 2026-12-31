@@ -60,6 +60,19 @@ def compact_bus_label(raw_label: str) -> str:
     return stripped or text
 
 
+def format_elgato_dial_mode(mode: str) -> str:
+    """Converts a canonical Elgato dial_mode token into a clean human-readable label."""
+    labels = {
+        "gain": "Mic Gain",
+        "voice_tune": "Voice Tune",
+        "hp": "Headphone Volume",
+        "mix": "Monitor Mix",
+        "mute": "Mute",
+    }
+    key = str(mode or "gain").strip().lower()
+    return labels.get(key, key.replace("_", " ").title())
+
+
 class USBHardwareManager:
     """
     Hardware integration layer managing physical Audio Input, Output, and Duplex devices.
@@ -75,9 +88,15 @@ class USBHardwareManager:
             "gain": "#FFFFFF",
             "hp": "#2ECC71",
             "mix": "#FF9500",
+            "voice_tune": "#FFBF0F",
             "mute": "#FF0000"
         }))
-        self.led_colors["mute"] = "#FF0000"
+        self.led_colors.setdefault("gain", "#FFFFFF")
+        self.led_colors.setdefault("hp", "#2ECC71")
+        self.led_colors.setdefault("mix", "#FF9500")
+        self.led_colors.setdefault("voice_tune", "#FFBF0F")
+        self.led_colors.setdefault("mute", "#FF0000")
+        self.led_brightness_pct: int = max(5, min(100, int(round(float(hw_init.get("led_brightness_pct", 100))))))
         self.exclusive_mic_lock: bool = bool(config_manager.get("hardware_settings", {}).get("exclusive_mic_lock", True))
         self.exclusive_output_lock: bool = bool(config_manager.get("hardware_settings", {}).get("exclusive_output_lock", True))
         self.discovered_devices: dict[str, dict] = {} # {device_key: dev_info_dict}
@@ -578,9 +597,11 @@ class USBHardwareManager:
         if "mute" in changed and "dial_mode" not in changed:
             self.hardware_mute = bool(changed["mute"])
             active_mode = curr.get("dial_mode", "gain")
+            is_mk2 = bool((curr.get("capabilities") or {}).get("has_wave_fx_dsp", False))
 
-            if active_mode == "gain":
-                # Mode 1 (LED 1): Mute / Unmute Microphone ONLY
+            if is_mk2 or active_mode in ("gain", "voice_tune"):
+                # MK.2 hardware mute (Block 0x0004 bit 0x01) is always XLR mic preamp mute regardless of dial mode;
+                # Gen-1 Mode 1 (Gain) also mutes the microphone only.
                 target_id = self._resolve_source_node_id()
                 _fire_wpctl_mute(target_id, self.hardware_mute)
                 if getattr(self, "pipewire_mgr", None):
@@ -588,7 +609,7 @@ class USBHardwareManager:
                         self.pipewire_mgr.set_channel_master_mute(ch_key, self.hardware_mute)
 
             elif active_mode == "hp":
-                # Mode 2 (LED 2): Mute / Unmute Headphone Output Mix ONLY
+                # Gen-1 Mode 2 (LED 2): Mute / Unmute Headphone Output Mix ONLY
                 target_id = self._resolve_sink_node_id()
                 _fire_wpctl_mute(target_id, self.hardware_mute)
                 if getattr(self, "pipewire_mgr", None):
@@ -596,7 +617,7 @@ class USBHardwareManager:
                     self.pipewire_mgr.set_mix_master_mute(target_mix_id, self.hardware_mute)
 
             elif active_mode == "mix":
-                # Mode 3 (LED 3): Mutes BOTH Microphone AND Headphone Output
+                # Gen-1 Mode 3 (LED 3): Mutes BOTH Microphone AND Headphone Output
                 src_id = self._resolve_source_node_id()
                 sink_id = self._resolve_sink_node_id()
                 _fire_wpctl_mute(src_id, self.hardware_mute)
@@ -661,8 +682,18 @@ class USBHardwareManager:
             else:
                 notify_changed.pop("monitor_mix_pct", None)
 
-        if "led_colors" in changed:
+        if "led_colors" in changed and isinstance(changed["led_colors"], dict):
             self.led_colors.update(changed["led_colors"])
+
+        if "led_brightness_pct" in changed:
+            recent_bri = (time.time() - getattr(self, "_last_led_brightness_set_time", 0.0)) < 1.5
+            if not recent_bri:
+                self.led_brightness_pct = max(5, min(100, int(round(float(changed["led_brightness_pct"])))))
+                hw = dict(config_manager.get("hardware_settings", {}))
+                hw["led_brightness_pct"] = self.led_brightness_pct
+                config_manager.set("hardware_settings", hw, immediate=False)
+            else:
+                notify_changed.pop("led_brightness_pct", None)
 
         if "clipguard" in changed:
             self.clipguard_enabled = bool(changed["clipguard"])
@@ -1080,6 +1111,10 @@ class USBHardwareManager:
                                     self.hw_expander_params = dict(init_st["hw_expander_params"])
                                 if init_st.get("hw_compressor_params"):
                                     self.hw_compressor_params = dict(init_st["hw_compressor_params"])
+                                if isinstance(init_st.get("led_colors"), dict) and init_st["led_colors"]:
+                                    self.led_colors.update(init_st["led_colors"])
+                                if "led_brightness_pct" in init_st:
+                                    self.led_brightness_pct = max(5, min(100, int(round(float(init_st["led_brightness_pct"])))))
                                 if isinstance(init_st.get("input_channels"), list):
                                     self._input_channel_states = {}
                                     for c_idx, ch_st in enumerate(init_st["input_channels"]):
@@ -1123,6 +1158,8 @@ class USBHardwareManager:
                                     "hw_eq_bands": self.hw_eq_bands,
                                     "hw_expander_params": self.hw_expander_params,
                                     "hw_compressor_params": self.hw_compressor_params,
+                                    "led_colors": dict(self.led_colors),
+                                    "led_brightness_pct": self.led_brightness_pct,
                                     "last_elgato_serial": init_st.get("serial", ""),
                                 })
                                 config_manager.set("hardware_settings", hw_cfg, immediate=False)
@@ -1165,9 +1202,14 @@ class USBHardwareManager:
         
         try:
             hw_settings = config_manager.get("hardware_settings", {})
+            caps = dict(getattr(getattr(dev, "profile", None), "capabilities", None) or {})
+            allow_custom_mute = bool(caps.get("has_custom_mute_led", False))
             if isinstance(hw_settings.get("led_colors"), dict) and hw_settings["led_colors"]:
                 self.led_colors = dict(hw_settings["led_colors"])
-                self.led_colors["mute"] = "#FF0000"
+                if not allow_custom_mute:
+                    self.led_colors["mute"] = "#FF0000"
+            if "led_brightness_pct" in hw_settings:
+                self.led_brightness_pct = max(5, min(100, int(round(float(hw_settings["led_brightness_pct"])))))
             if hasattr(dev, "apply_full_config"):
                 dev.apply_full_config(hw_settings, self.led_colors, self.hardware_mute)
                 # Keep internal state cache in sync
@@ -1203,6 +1245,8 @@ class USBHardwareManager:
                 
                 if self.led_colors:
                     dev.set_led_colors(self.led_colors)
+                if hasattr(dev, "set_led_brightness_pct"):
+                    dev.set_led_brightness_pct(self.led_brightness_pct)
                     
                 saved_hp = hw_settings.get("headphone_volume", self.headphone_volume)
                 self.headphone_volume = int(round(float(saved_hp)))
@@ -2563,17 +2607,73 @@ class USBHardwareManager:
         return self.led_colors.get(mode, "#FFFFFF")
 
     def set_led_color(self, mode: str, color_hex: str):
-        if mode == "mute":
+        elgato_dev = elgato_manager.get_device()
+        caps = (
+            dict(elgato_dev.profile.capabilities)
+            if (elgato_dev and getattr(elgato_dev, "profile", None))
+            else self.get_elgato_capabilities()
+        )
+        allow_custom_mute = bool(caps.get("has_custom_mute_led", False))
+        if mode == "mute" and not allow_custom_mute:
             color_hex = "#FF0000"
         self.led_colors[mode] = color_hex
-        self.led_colors["mute"] = "#FF0000"
+        if not allow_custom_mute:
+            self.led_colors["mute"] = "#FF0000"
         hw = dict(config_manager.get("hardware_settings", {}))
         hw["led_colors"] = dict(self.led_colors)
         config_manager.set("hardware_settings", hw, immediate=True)
-        elgato_dev = elgato_manager.get_device()
         if elgato_dev:
-            elgato_dev.set_led_colors(self.led_colors)
-        self.notify_hardware_listeners({"led_colors": self.led_colors}, {"led_colors": self.led_colors})
+            # Pass only the modified mode key so MK.2 hardware preserves unedited factory two-tone gradients
+            elgato_dev.set_led_colors({mode: color_hex})
+        self.notify_hardware_listeners({"led_colors": dict(self.led_colors)}, {"led_colors": dict(self.led_colors)})
+
+    def get_led_brightness_pct(self) -> int:
+        return int(getattr(self, "led_brightness_pct", 100))
+
+    def set_led_brightness_pct(self, pct: int):
+        clamped = max(5, min(100, int(round(float(pct)))))
+        self.led_brightness_pct = clamped
+        self._last_led_brightness_set_time = time.time()
+        hw = dict(config_manager.get("hardware_settings", {}))
+        hw["led_brightness_pct"] = self.led_brightness_pct
+        config_manager.set("hardware_settings", hw, immediate=False)
+        elgato_dev = elgato_manager.get_device()
+        if elgato_dev and hasattr(elgato_dev, "set_led_brightness_pct"):
+            self._schedule_elgato_write(
+                "led_brightness",
+                lambda d=elgato_dev, v=clamped: d.set_led_brightness_pct(v),
+            )
+        payload = {"led_brightness_pct": self.led_brightness_pct, "_source": "ui"}
+        self.notify_hardware_listeners(payload, payload)
+
+    def reset_led_defaults(self):
+        elgato_dev = elgato_manager.get_device()
+        if elgato_dev and hasattr(elgato_dev, "reset_led_defaults"):
+            res = elgato_dev.reset_led_defaults() or {}
+            if isinstance(res.get("led_colors"), dict) and res["led_colors"]:
+                self.led_colors.update(res["led_colors"])
+            if "led_brightness_pct" in res:
+                self.led_brightness_pct = max(5, min(100, int(round(float(res["led_brightness_pct"])))))
+        else:
+            self.led_colors = {
+                "gain": "#FFFFFF",
+                "hp": "#2ECC71",
+                "mix": "#FF9500",
+                "voice_tune": "#FFBF0F",
+                "mute": "#FF0000",
+            }
+            self.led_brightness_pct = 100
+            if elgato_dev:
+                elgato_dev.set_led_colors(self.led_colors)
+        hw = dict(config_manager.get("hardware_settings", {}))
+        hw["led_colors"] = dict(self.led_colors)
+        hw["led_brightness_pct"] = self.led_brightness_pct
+        config_manager.set("hardware_settings", hw, immediate=True)
+        payload = {
+            "led_colors": dict(self.led_colors),
+            "led_brightness_pct": self.led_brightness_pct,
+        }
+        self.notify_hardware_listeners(payload, payload)
 
     def get_mode_mute(self, mode: str) -> bool:
         elgato_dev = elgato_manager.get_device()
@@ -3558,7 +3658,7 @@ class USBHardwareManager:
                 except Exception:
                     pass
 
-            dial_mode = str(hw_info.get("dial_mode", "gain")).capitalize()
+            dial_mode = format_elgato_dial_mode(hw_info.get("dial_mode", "gain"))
             vid_pid = f"{caps.get('vid', '0x0FD9')}:{caps.get('pid', '0x007D')} (Elgato Systems GmbH)"
             fw_display = f"v{fw_ver} (USB DFU 1.10)" if fw_ver and fw_ver != "Unknown" else "USB DFU 1.10 (Pending USB Sync)"
 

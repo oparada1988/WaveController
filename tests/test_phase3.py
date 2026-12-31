@@ -49,7 +49,7 @@ class ElgatoHardwareBackendTests(unittest.TestCase):
         self.assertEqual(len(ELGATO_PROFILES), 9)
         expected = {
             0x007D: ("wave_xlr", 75.0, True, True, True, 1),
-            0x00B6: ("wave_xlr_mk2", 80.0, True, True, False, 1),
+            0x00B6: ("wave_xlr_mk2", 80.0, True, True, True, 1),
             0x00B4: ("wave_xlr_pro", 80.0, True, True, False, 2),
             0x0070: ("wave3", 40.0, False, False, False, 1),
             0x00CA: ("wave3_mk2", 40.0, False, False, False, 1),
