@@ -844,7 +844,7 @@ class UnifiedDeviceSettingsView(Gtk.Box):
             has_brightness = bool(self.elgato_caps.get("has_led_brightness", False))
             grp_led = Adw.PreferencesGroup(
                 title="Hardware LED Ring",
-                description="Customize primary (inner) and secondary (outer) LED ring brightness and colors for each operating mode"
+                description="Customize primary and secondary LED ring brightness and colors for each operating mode"
                 if (has_brightness and has_dual_rings)
                 else (
                     "Customize the physical LED ring brightness and color for each operating mode"
@@ -1055,11 +1055,6 @@ class UnifiedDeviceSettingsView(Gtk.Box):
             caps = diag.get("capabilities") or self.elgato_caps or {}
 
             fw_row = Adw.ActionRow(title="Firmware Version", subtitle=f"Installed: {fw_version}")
-            update_btn = Gtk.Button(label="Check for Updates")
-            update_btn.set_icon_name("software-update-available-symbolic")
-            update_btn.set_valign(Gtk.Align.CENTER)
-            update_btn.connect("clicked", self._on_check_firmware_updates)
-            fw_row.add_suffix(update_btn)
             grp_diag.add(fw_row)
 
             serial_row = Adw.ActionRow(title="Hardware Serial Number", subtitle=serial)
@@ -2006,16 +2001,6 @@ class UnifiedDeviceSettingsView(Gtk.Box):
                 dialog.present()
             else:
                 self.hardware_mgr.set_phantom_power(False, input_idx=in_idx)
-
-    def _on_check_firmware_updates(self, btn):
-        dialog = Adw.MessageDialog(
-            transient_for=self.get_root() if isinstance(self.get_root(), Gtk.Window) else None,
-            heading="Firmware Status",
-            body="Your Elgato Wave hardware is running the latest certified firmware version. USB DFU 1.10 bootloader is ready for future updates."
-        )
-        dialog.add_response("ok", "OK")
-        dialog.set_default_response("ok")
-        dialog.present()
 
     def _on_nickname_applied(self, row, *args):
         new_alias = self.name_entry.get_text().strip()

@@ -225,7 +225,7 @@ class FXSidebar(Gtk.Box):
                 warn_lbl.set_halign(Gtk.Align.START)
                 warn_lbl.set_hexpand(True)
                 warn_lbl.set_tooltip_text(
-                    "\n".join(f"{k}: {v}" for k, v in quarantined.items())
+                    " • ".join(f"{k}: {v}" for k, v in quarantined.items())
                 )
                 retry_btn = Gtk.Button(label="Retry")
                 retry_btn.add_css_class("flat")

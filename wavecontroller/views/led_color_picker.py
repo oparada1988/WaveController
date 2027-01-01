@@ -35,14 +35,14 @@ def _format_led_mode_label(mode_key: str) -> str:
 
 def _format_led_mode_subtitle(mode_key: str) -> str:
     subtitles = {
-        "gain_inner": "Primary (inner) LED ring / live meter in Mic Gain mode",
-        "gain": "Secondary (outer) LED ring in Mic Gain mode",
+        "gain_inner": "Primary LED ring / live meter in Mic Gain mode",
+        "gain": "Secondary LED ring in Mic Gain mode",
         "voice_tune": "Primary LED accent in Voice Tune mode",
         "voice_tune_end": "Secondary LED accent in Voice Tune mode",
-        "hp_inner": "Primary (inner) LED ring in Headphone mode",
-        "hp": "Secondary (outer) LED ring in Headphone mode",
-        "mix": "Primary (inner) LED ring in Monitor Mix mode",
-        "mute": "Primary (inner) LED ring while microphone is muted",
+        "hp_inner": "Primary LED ring in Headphone mode",
+        "hp": "Secondary LED ring in Headphone mode",
+        "mix": "Primary LED ring in Monitor Mix mode",
+        "mute": "Primary LED ring while microphone is muted",
     }
     key = str(mode_key or "").strip().lower()
     return subtitles.get(key, f"Active when dial is in {_format_led_mode_label(key)} mode")
@@ -80,7 +80,7 @@ class LEDColorButton(Gtk.MenuButton):
             self.add_css_class("flat")
             if not self.chip_label:
                 self.add_css_class("wave-icon-btn")
-        self.set_tooltip_text(f"{title}\n{self._subtitle_text}")
+        self.set_tooltip_text(self.title_text)
 
         # Button content: Light icon + color indicator dot (+ optional short Primary/Secondary label)
         btn_box = Gtk.Box(

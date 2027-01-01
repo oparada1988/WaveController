@@ -4,6 +4,29 @@ All notable changes to WaveController are documented in this file.
 
 ## [Unreleased]
 
+## [0.1.1.6] - 2026-12-31
+
+### Added
+- **Studio Split Device Settings Redesign & Custom Device Artwork (`device_settings.py`, `style.css`, `assets/icons/usb-audio-interface-symbolic.svg`)**:
+  - Redesigned Device Settings with a Studio Split layout, adaptive tabbed sections, and custom user-selected device image support.
+  - Added a desktop **USB Audio Interface** monochrome symbolic icon option (`usb-audio-interface-symbolic.svg`) for generic USB audio interfaces.
+- **Wave XLR MK.2 RGBW Primary/Secondary LED Ring & 4-Mode Dial Sync (`elgato_wave.py`, `usb_hardware.py`, `device_settings.py`, `led_color_picker.py`, `channel_card.py`, `mix_header.py`, `profile_manager.py`, `ipc_server.py`, `tools/elgato_emulator/`)**:
+  - Added full Wave XLR MK.2 RGBW **Primary & Secondary** LED ring color customization, brightness controls, and 4-mode dial synchronization across Device Settings, mixer headers, channel cards, profiles, IPC, and the standalone Elgato hardware emulator.
+  - Aligned mode color picker columns, standardized LED terminology to Primary/Secondary, and streamlined LED tooltips and descriptions.
+- **Customizable Audio Flow & Mixer Colors (`audio_flow_view.py`, `channel_card.py`, `mix_header.py`, `style.css`, PR #8)**:
+  - Added per-channel and per-mix customizable accent colors with glass tinting across Audio Flow and the mixer matrix, plus refined accent styling and unit tests.
+- **Strict Per-Device Capability Gating & Immutable OS Installer Support (`elgato_wave.py`, `usb_hardware.py`, `install.sh`, `updater.py`)**:
+  - Enforced strict per-device hardware capability gating across the Elgato/Corsair lineup and improved installer support for immutable Linux distributions.
+- **Virtual PipeWire Audio Device Support (`usb_hardware.py`, `pipewire_manager.py`, `device_settings.py`, PR #7)**:
+  - Enabled discovery, downstream routing, volume dispatch, VU metering, and diagnostics for virtual PipeWire audio devices (such as Easy Effects sinks/sources) using explicit public `media.class` allowlists (`Audio/Sink`, `Audio/Sink/Virtual`, `Audio/Source`, `Audio/Source/Virtual`) while keeping `Audio/*/Internal` nodes hidden and preserving 1:1 `wave_sink_monitor` isolation.
+
+### Fixed
+- **UI Polish, Tooltip & Popover Fixes (`device_settings.py`, `fx_sidebar.py`, `led_color_picker.py`, `channel_card.py`, `mix_header.py`, `audio_flow_view.py`, `mixer_matrix.py`)**:
+  - Fixed Audio Flow target key resolution, game banner CSS toggle & popover leaks, and a `NameError` in Game Channel tooltip rendering.
+  - Removed the placeholder firmware update check button/dialog from Device Settings and formatted quarantined FX plugin tooltips cleanly on a single line.
+- **Process Classifier Hardening (`stream_resolver.py`, `process_classifier`)**:
+  - Excluded generic desktop interpreters (`python3`, `sh`, `bash`, `node`, etc.) from dynamic `.desktop` binary matching and skipped WaveController's own PID during `/proc` scanning.
+
 ## [0.1.1.5] - 2026-12-27
 
 ### Added

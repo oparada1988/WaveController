@@ -1,5 +1,5 @@
 Name:           wavecontroller
-Version:        0.1.1.5
+Version:        0.1.1.6
 Release:        1%{?dist}
 Summary:        Elgato Wave Link & Advanced Multi-Track Virtual Mixer for Linux
 License:        GPL-3.0-or-later
@@ -149,6 +149,9 @@ fi
 %{_prefix}/lib/ladspa/*.so
 
 %changelog
+* Thu Dec 31 2026 Oscar Parada <oparada1988@gmail.com> - 0.1.1.6-1
+- Release v0.1.1.6: Studio Split Device Settings redesign with adaptive tabs, custom device images, and USB audio interface icon; Wave XLR MK.2 RGBW Primary/Secondary LED ring, brightness, and 4-mode dial sync; customizable Audio Flow & mixer colors with glass tinting; virtual PipeWire device discovery & routing (Easy Effects); strict per-device capability gating & immutable OS installer support; and UI/classifier/tooltip fixes
+
 * Sun Dec 27 2026 Oscar Parada <oparada1988@gmail.com> - 0.1.1.5-1
 - Release v0.1.1.5: Full Elgato Wave & Corsair lineup (Wave XLR Pro multi-input + per-input 48V/FX, Wave:3 MK.2, Wave:1, Wave Neo, Wave Go, Corsair Voxara) + standalone hardware emulator, native PipeWire card profile switching & Bluetooth A2DP/HFP support, universal USB mic metering, Ballista-parity multi-arch self-updater, and full 4-domain code audit & Rust fat-LTO performance optimizations
 
