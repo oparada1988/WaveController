@@ -1,53 +1,123 @@
 name: Announce Release to Discord
 
 on:
-  release:
-    types: [published]
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Version tag to announce (e.g. v0.1.1.6; defaults to version file)"
+        required: false
+        default: ""
 
 jobs:
   discord-announce:
-    name: Post Announcement to Discord
+    name: Post Release Announcement to Discord
     runs-on: ubuntu-latest
     steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
       - name: Send Discord Webhook
         env:
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          MANUAL_TAG: ${{ inputs.tag }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          ACTOR: ${{ github.actor }}
+          REPO: ${{ github.repository }}
         run: |
+          set -euo pipefail
+
           if [ -z "$DISCORD_WEBHOOK_URL" ]; then
             echo "Error: DISCORD_WEBHOOK_URL secret is not set in repository settings."
             exit 1
           fi
 
-          RELEASE_TAG="${{ github.event.release.tag_name }}"
-          RELEASE_NAME="${{ github.event.release.name }}"
-          RELEASE_URL="${{ github.event.release.html_url }}"
-          RELEASE_BODY="${{ github.event.release.body }}"
-          RELEASE_AUTHOR="${{ github.event.release.author.login }}"
-          IS_PRERELEASE="${{ github.event.release.prerelease }}"
-
-          TYPE_LABEL="Stable Release"
-          if [ "$IS_PRERELEASE" = "true" ]; then
-            TYPE_LABEL="Pre-Release / Beta"
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ -n "$MANUAL_TAG" ]; then
+            RELEASE_TAG="$MANUAL_TAG"
+          elif [ "$EVENT_NAME" = "push" ]; then
+            RELEASE_TAG="$REF_NAME"
+          else
+            VER=$(tr -d '[:space:]' < version)
+            RELEASE_TAG="v${VER#v}"
           fi
 
-          # Fallback if release notes are blank
-          if [ -z "$RELEASE_BODY" ]; then
-            RELEASE_BODY="• Bug fixes, UI improvements, and performance optimizations.\n• See full commit details on GitHub."
-          fi
+          RELEASE_TAG="v${RELEASE_TAG#v}"
+          VERSION="${RELEASE_TAG#v}"
+          RELEASE_NAME="WaveController ${RELEASE_TAG}"
+          TAG_URL="https://github.com/${REPO}/releases/tag/${RELEASE_TAG}"
+          CHANGELOG_URL="https://github.com/${REPO}/blob/main/CHANGELOG.md"
+          ISSUES_URL="https://github.com/${REPO}/issues"
+          ICON_URL="https://raw.githubusercontent.com/${REPO}/main/assets/icons/WaveController.png"
 
-          # Truncate if exceeds Discord embed limit
-          TRUNCATED_CHANGES=$(echo "$RELEASE_BODY" | head -c 1800)
+          TYPE_LABEL=$(python3 - "$VERSION" <<'PY'
+          import sys
+
+          ver = sys.argv[1].strip().lstrip("v")
+          parts = [int(p) if p.isdigit() else 0 for p in ver.split(".")]
+          public = parts[0] if len(parts) > 0 else 0
+          beta = parts[1] if len(parts) > 1 else 0
+          alpha = parts[2] if len(parts) > 2 else 0
+          pre = parts[3] if len(parts) > 3 else 0
+
+          if public >= 1:
+              print("Stable Release")
+          else:
+              labels = []
+              if beta > 0:
+                  labels.append(f"Beta {beta}")
+              if alpha > 0:
+                  labels.append(f"Alpha {alpha}")
+              if pre > 0:
+                  labels.append(f"Pre-Alpha {pre}")
+              print(" · ".join(labels) if labels else "Pre-Release")
+          PY
+          )
+
+          RELEASE_BODY=$(python3 - "$VERSION" <<'PY'
+          import re, sys
+
+          version = sys.argv[1].strip()
+          body = ""
+          try:
+              text = open("CHANGELOG.md", encoding="utf-8").read()
+              pattern = re.compile(
+                  r"^##\s+\[?v?" + re.escape(version) + r"\]?\b[^\n]*\n(.*?)(?=^##\s+|\Z)",
+                  re.M | re.S,
+              )
+              m = pattern.search(text)
+              if m:
+                  body = m.group(1).strip()
+          except FileNotFoundError:
+              pass
+
+          if not body:
+              body = "• Bug fixes, UI improvements, and performance optimizations.\n• See full commit details on GitHub."
+
+          max_len = 2200
+          if len(body) > max_len:
+              cut = body[:max_len].rsplit("\n", 1)[0].rstrip()
+              body = (cut or body[:max_len]) + "\n… *(see full changelog on GitHub)*"
+
+          print(body)
+          PY
+          )
 
           PAYLOAD=$(jq -n \
             --arg tag "$RELEASE_TAG" \
-            --arg name "${RELEASE_NAME:-$RELEASE_TAG}" \
-            --arg url "$RELEASE_URL" \
-            --arg changes "$TRUNCATED_CHANGES" \
-            --arg author "$RELEASE_AUTHOR" \
+            --arg name "$RELEASE_NAME" \
+            --arg url "$TAG_URL" \
+            --arg changelog_url "$CHANGELOG_URL" \
+            --arg issues_url "$ISSUES_URL" \
+            --arg icon_url "$ICON_URL" \
+            --arg changes "$RELEASE_BODY" \
+            --arg author "$ACTOR" \
             --arg rtype "$TYPE_LABEL" \
             '{
               username: "WaveController Releases",
-              avatar_url: "https://raw.githubusercontent.com/oparada1988/WaveController/main/assets/icons/WaveController.png",
+              avatar_url: $icon_url,
               embeds: [
                 {
                   title: ("🚀 " + $name),
@@ -72,25 +142,26 @@ jobs:
                     },
                     {
                       name: "⚡ How to Upgrade",
-                      value: "```bash\ncd ~/WaveController && ./install.sh --upgrade\n```",
+                      value: "Open **WaveController → Settings → Software Updates → Check for Updates**, or run:\n```bash\ncd ~/WaveController && ./install.sh --upgrade\n```",
                       inline: false
                     },
                     {
                       name: "🔗 Useful Links",
-                      value: ("[Release Page & Assets](" + $url + ") • [Documentation](https://github.com/oparada1988/WaveController/blob/main/docs/WaveController_Elgato_Hardware_Technical_Architecture.md) • [Report an Issue](https://github.com/oparada1988/WaveController/issues)"),
+                      value: ("[Release Page & Assets](" + $url + ") • [Full Changelog](" + $changelog_url + ") • [Report an Issue](" + $issues_url + ")"),
                       inline: false
                     }
                   ],
                   thumbnail: {
-                    url: "https://raw.githubusercontent.com/oparada1988/WaveController/main/assets/icons/WaveController.png"
+                    url: $icon_url
                   },
                   footer: {
                     text: "WaveController • Linux Multi-Track Audio Engine & Hardware Manager",
-                    icon_url: "https://raw.githubusercontent.com/oparada1988/WaveController/main/assets/icons/WaveController.png"
+                    icon_url: $icon_url
                   },
                   timestamp: (now | todate)
                 }
               ]
             }')
 
-          curl -fsS -w "\nDiscord HTTP status: %{http_code}\n" -X POST -H "Content-Type: application/json" -d "$PAYLOAD" "$DISCORD_WEBHOOK_URL"
+          curl --fail-with-body -sS -X POST -H "Content-Type: application/json" -d "$PAYLOAD" "$DISCORD_WEBHOOK_URL"
+          echo "Posted Discord release announcement for ${RELEASE_TAG}"
