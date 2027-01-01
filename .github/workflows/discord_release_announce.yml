@@ -10,6 +10,10 @@ on:
         description: "Version tag to announce (e.g. v0.1.1.6; defaults to version file)"
         required: false
         default: ""
+      note:
+        description: "Optional special note / shout-out to include in the announcement"
+        required: false
+        default: ""
 
 jobs:
   discord-announce:
@@ -23,6 +27,7 @@ jobs:
         env:
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
           MANUAL_TAG: ${{ inputs.tag }}
+          SPECIAL_NOTE: ${{ inputs.note }}
           EVENT_NAME: ${{ github.event_name }}
           REF_NAME: ${{ github.ref_name }}
           ACTOR: ${{ github.actor }}
@@ -96,7 +101,7 @@ jobs:
           if not body:
               body = "• Bug fixes, UI improvements, and performance optimizations.\n• See full commit details on GitHub."
 
-          max_len = 2200
+          max_len = 3400
           if len(body) > max_len:
               cut = body[:max_len].rsplit("\n", 1)[0].rstrip()
               body = (cut or body[:max_len]) + "\n… *(see full changelog on GitHub)*"
@@ -113,6 +118,7 @@ jobs:
             --arg issues_url "$ISSUES_URL" \
             --arg icon_url "$ICON_URL" \
             --arg changes "$RELEASE_BODY" \
+            --arg note "$SPECIAL_NOTE" \
             --arg author "$ACTOR" \
             --arg rtype "$TYPE_LABEL" \
             '{
@@ -124,33 +130,40 @@ jobs:
                   url: $url,
                   description: ("An official update for **WaveController** is now available!\n\n### 📝 What'\''s Changed\n" + $changes),
                   color: 8141549,
-                  fields: [
-                    {
-                      name: "📦 Version",
-                      value: ("`" + $tag + "`"),
-                      inline: true
-                    },
-                    {
-                      name: "🏷️ Channel",
-                      value: $rtype,
-                      inline: true
-                    },
-                    {
-                      name: "👤 Released By",
-                      value: ("@" + $author),
-                      inline: true
-                    },
-                    {
-                      name: "⚡ How to Upgrade",
-                      value: "Open **WaveController → Settings → Software Updates → Check for Updates**, or run:\n```bash\ncd ~/WaveController && ./install.sh --upgrade\n```",
+                  fields: (
+                    (if ($note | length) > 0 then [{
+                      name: "💜 Special Note",
+                      value: $note,
                       inline: false
-                    },
-                    {
-                      name: "🔗 Useful Links",
-                      value: ("[Release Page & Assets](" + $url + ") • [Full Changelog](" + $changelog_url + ") • [Report an Issue](" + $issues_url + ")"),
-                      inline: false
-                    }
-                  ],
+                    }] else [] end)
+                    + [
+                      {
+                        name: "📦 Version",
+                        value: ("`" + $tag + "`"),
+                        inline: true
+                      },
+                      {
+                        name: "🏷️ Channel",
+                        value: $rtype,
+                        inline: true
+                      },
+                      {
+                        name: "👤 Released By",
+                        value: ("@" + $author),
+                        inline: true
+                      },
+                      {
+                        name: "⚡ How to Upgrade",
+                        value: "Open **WaveController → Settings → Software Updates → Check for Updates**, or run:\n```bash\ncd ~/WaveController && ./install.sh --upgrade\n```",
+                        inline: false
+                      },
+                      {
+                        name: "🔗 Useful Links",
+                        value: ("[Release Page & Assets](" + $url + ") • [Full Changelog](" + $changelog_url + ") • [Report an Issue](" + $issues_url + ")"),
+                        inline: false
+                      }
+                    ]
+                  ),
                   thumbnail: {
                     url: $icon_url
                   },
