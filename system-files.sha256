@@ -1,0 +1,4 @@
+c6dcd0cbf31be41f894fd9a0e3355ceb71ab630a0b41178afac1a8be5c90faf9  data/99-elgato-wave.rules
+9a7dc5c121e0a83a750557308ffa92c5acbf37c25fc0fbef3cc8fd482cc9a031  scripts/wavecontroller_hw_init.py
+bd2b25abac2422539eb5ac88a66580be8b25af35b4fcc1a48f1ce5137372d9cb  data/wavecontroller-boot.service
+83d3e8d9a5b04ecb27723edb880278ac64478f6ac041c8ba717d33f3c4baf1a7  data/51-wavecontroller-wave-xlr.conf
